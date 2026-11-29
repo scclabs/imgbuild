@@ -60,6 +60,17 @@ spec:
                   destination is the repository and the tags the image is pushed to in the
                   project registry.
                 properties:
+                  credentialsSecretRef:
+                    description: |-
+                      credentialsSecretRef optionally names the kubernetes.io/dockerconfigjson Secret
+                      in the build namespace used to push this image.
+                    maxLength: 253
+                    type: string
+                  registry:
+                    description: registry optionally overrides the operator --registry
+                      domain/prefix for this build.
+                    maxLength: 256
+                    type: string
                   repository:
                     description: repository is the image repository, without the registry
                       or the project.
@@ -83,6 +94,11 @@ spec:
               source:
                 description: source is the build context and the Dockerfile.
                 properties:
+                  baseImage:
+                    description: baseImage is the base image reference used with script
+                      when no Dockerfile is provided.
+                    maxLength: 512
+                    type: string
                   dockerfile:
                     description: |-
                       dockerfile is the Dockerfile content. When set it is used instead of the
@@ -120,10 +136,17 @@ spec:
                     required:
                     - url
                     type: object
+                  script:
+                    description: script is a POSIX shell script run as root on top
+                      of baseImage when no Dockerfile is set.
+                    maxLength: 65536
+                    type: string
                 type: object
                 x-kubernetes-validations:
-                - message: a git repository or a Dockerfile is required
-                  rule: has(self.git) || has(self.dockerfile)
+                - message: a git repository, a Dockerfile, or baseImage with script
+                    is required
+                  rule: has(self.git) || has(self.dockerfile) || (has(self.baseImage)
+                    && has(self.script))
             required:
             - destination
             - source
