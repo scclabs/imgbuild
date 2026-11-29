@@ -10,5 +10,5 @@ The registry is not set: every build fails until config.registry is set.
 
 Check the operator:
 
-  kubectl -n {{ .Release.Namespace }} get deployment {{ include "imagebuild.fullname" . }}
-  kubectl get imagebuilds.imagebuild.wutz.dev -A
+  kubectl -n {{ .Release.Namespace }} get deployment {{ include "imgbuild.fullname" . }}
+  kubectl get imagebuilds.imgbuild.scclabs.dev -A

@@ -3,19 +3,19 @@
 # and allow the plugins properly work.
 # More info: https://book.kubebuilder.io/reference/project-config.html
 cliVersion: 4.16.0
-domain: wutz.dev
+domain: scclabs.dev
 layout:
 - go.kubebuilder.io/v4
-projectName: imagebuild
-repo: github.com/wutz/imagebuild
+projectName: imgbuild
+repo: github.com/scclabs/imgbuild
 resources:
 - api:
     crdVersion: v1
     namespaced: true
   controller: true
-  domain: wutz.dev
-  group: imagebuild
+  domain: scclabs.dev
+  group: imgbuild
   kind: ImageBuild
-  path: github.com/wutz/imagebuild/api/v1alpha1
+  path: github.com/scclabs/imgbuild/api/v1alpha1
   version: v1alpha1
 version: "3"

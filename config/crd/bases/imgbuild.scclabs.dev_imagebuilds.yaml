@@ -4,12 +4,12 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     controller-gen.kubebuilder.io/version: v0.22.0
-  name: imagebuilds.imagebuild.wutz.dev
+  name: imagebuilds.imgbuild.scclabs.dev
 spec:
-  group: imagebuild.wutz.dev
+  group: imgbuild.scclabs.dev
   names:
     categories:
-    - imagebuild
+    - imgbuild
     kind: ImageBuild
     listKind: ImageBuildList
     plural: imagebuilds

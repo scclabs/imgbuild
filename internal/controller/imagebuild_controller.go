@@ -40,9 +40,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	v1 "github.com/wutz/imagebuild/api/v1alpha1"
-	"github.com/wutz/imagebuild/pkg/imagebuild"
-	"github.com/wutz/imagebuild/pkg/naming"
+	v1 "github.com/scclabs/imgbuild/api/v1alpha1"
+	"github.com/scclabs/imgbuild/pkg/imagebuild"
+	"github.com/scclabs/imgbuild/pkg/naming"
 )
 
 const (
@@ -51,7 +51,7 @@ const (
 	// waitInterval is how often a build waiting for its registry credentials is checked.
 	waitInterval = 10 * time.Second
 	// fieldOwner is the server-side apply manager of the objects the operator writes.
-	fieldOwner = "imagebuild"
+	fieldOwner = "imgbuild"
 	// podSecurityEnforce is the label that sets the Pod Security level of a namespace.
 	podSecurityEnforce = "pod-security.kubernetes.io/enforce"
 )
@@ -66,9 +66,9 @@ type ImageBuildReconciler struct {
 	Config imagebuild.Config
 }
 
-// +kubebuilder:rbac:groups=imagebuild.wutz.dev,resources=imagebuilds,verbs=get;list;watch;update;patch
-// +kubebuilder:rbac:groups=imagebuild.wutz.dev,resources=imagebuilds/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=imagebuild.wutz.dev,resources=imagebuilds/finalizers,verbs=update
+// +kubebuilder:rbac:groups=imgbuild.scclabs.dev,resources=imagebuilds,verbs=get;list;watch;update;patch
+// +kubebuilder:rbac:groups=imgbuild.scclabs.dev,resources=imagebuilds/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=imgbuild.scclabs.dev,resources=imagebuilds/finalizers,verbs=update
 // +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods/log,verbs=get
@@ -485,6 +485,6 @@ func (r *ImageBuildReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&batchv1.Job{}, byBuild, managed).
 		Watches(&corev1.Pod{}, byBuild, managed).
 		Watches(&rbacv1.RoleBinding{}, byMember, members).
-		Named("imagebuild").
+		Named("imgbuild").
 		Complete(r)
 }

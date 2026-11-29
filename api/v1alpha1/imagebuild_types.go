@@ -139,7 +139,7 @@ type ImageBuildStatus struct {
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
-// +kubebuilder:resource:shortName=imb,categories=imagebuild
+// +kubebuilder:resource:shortName=imb,categories=imgbuild
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="Repository",type=string,JSONPath=`.spec.destination.repository`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`

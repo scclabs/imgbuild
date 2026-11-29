@@ -1,7 +1,7 @@
 # This rule is not used by the project imagebuild itself.
 # It is provided to allow the cluster admin to help manage permissions for users.
 #
-# Grants full permissions ('*') over imagebuild.wutz.dev.
+# Grants full permissions ('*') over imgbuild.scclabs.dev.
 # This role is intended for users authorized to modify roles and bindings within the cluster,
 # enabling them to delegate specific permissions to other users or groups as needed.
 
@@ -9,19 +9,19 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
   labels:
-    app.kubernetes.io/name: imagebuild
+    app.kubernetes.io/name: imgbuild
     app.kubernetes.io/managed-by: kustomize
-  name: imagebuild-admin-role
+  name: imgbuild-admin-role
 rules:
 - apiGroups:
-  - imagebuild.wutz.dev
+  - imgbuild.scclabs.dev
   resources:
-  - imagebuilds
+  - imgbuilds
   verbs:
   - '*'
 - apiGroups:
-  - imagebuild.wutz.dev
+  - imgbuild.scclabs.dev
   resources:
-  - imagebuilds/status
+  - imgbuilds/status
   verbs:
   - get

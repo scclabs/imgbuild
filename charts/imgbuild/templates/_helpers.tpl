@@ -1,10 +1,10 @@
 {{/* Expand the name of the chart. */}}
-{{- define "imagebuild.name" -}}
+{{- define "imgbuild.name" -}}
 {{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" }}
 {{- end }}
 
 {{/* Fully qualified app name, unique per release. */}}
-{{- define "imagebuild.fullname" -}}
+{{- define "imgbuild.fullname" -}}
 {{- if .Values.fullnameOverride }}
 {{- .Values.fullnameOverride | trunc 63 | trimSuffix "-" }}
 {{- else }}
@@ -17,16 +17,16 @@
 {{- end }}
 {{- end }}
 
-{{- define "imagebuild.labels" -}}
+{{- define "imgbuild.labels" -}}
 helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
-app.kubernetes.io/name: {{ include "imagebuild.name" . }}
+app.kubernetes.io/name: {{ include "imgbuild.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end }}
 
-{{- define "imagebuild.selectorLabels" -}}
-app.kubernetes.io/name: {{ include "imagebuild.name" . }}
+{{- define "imgbuild.selectorLabels" -}}
+app.kubernetes.io/name: {{ include "imgbuild.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 control-plane: controller-manager
 {{- end }}

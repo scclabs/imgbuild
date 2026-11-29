@@ -12,30 +12,30 @@ const (
 	// LabelManagedBy is set on every object the operator creates.
 	LabelManagedBy = "app.kubernetes.io/managed-by"
 	// ManagedBy is the LabelManagedBy value of every object the operator creates.
-	ManagedBy = "imagebuild"
+	ManagedBy = "imgbuild"
 
 	// LabelWorkspace is the canonical Workspace label set on workspace namespaces and build objects.
-	LabelWorkspace = "workspace.wutz.dev/name"
+	LabelWorkspace = "workspace.scclabs.dev/name"
 	// LabelProject is the legacy project label set on project namespaces by older workspace operators.
-	LabelProject = "workspace.wutz.dev/project"
+	LabelProject = "workspace.scclabs.dev/project"
 	// LabelMember is set on member bindings by the workspace operator.
-	LabelMember = "workspace.wutz.dev/member"
+	LabelMember = "workspace.scclabs.dev/member"
 	// LabelAggregateToMember aggregates a ClusterRole into the project-edit or
 	// project-view role of the workspace operator (value = edit or view).
-	LabelAggregateToMember = "workspace.wutz.dev/aggregate-to-member"
+	LabelAggregateToMember = "workspace.scclabs.dev/aggregate-to-member"
 
 	// LabelImageBuild is set on the Job, the pods and the Dockerfile ConfigMap of
 	// an ImageBuild (value = ImageBuild name).
-	LabelImageBuild = "imagebuild.wutz.dev/image-build"
+	LabelImageBuild = "imgbuild.scclabs.dev/image-build"
 	// LabelMemberBinding marks the RoleBindings the operator copies into a build
 	// namespace for the members of its project.
-	LabelMemberBinding = "imagebuild.wutz.dev/member-binding"
+	LabelMemberBinding = "imgbuild.scclabs.dev/member-binding"
 	// FinalizerImageBuild keeps an ImageBuild until its build objects in the
 	// build namespace are deleted, since owner references cannot cross namespaces.
-	FinalizerImageBuild = "imagebuild.wutz.dev/finalizer"
+	FinalizerImageBuild = "imgbuild.scclabs.dev/finalizer"
 
 	// DefaultRegistrySecretName is the standalone imagebuild registry Secret name probed first.
-	DefaultRegistrySecretName = "imagebuild-registry"
+	DefaultRegistrySecretName = "imgbuild-registry"
 	// RegistrySecretName is the registry robot Secret copied into the build namespace.
 	RegistrySecretName = "workspace-registry"
 	// LegacyRegistrySecretName is the legacy project registry Secret name kept for compatibility.
@@ -46,7 +46,7 @@ const (
 	ProjectMemberBindingPrefix = "project-member-"
 	// BuildViewRole is the ClusterRole that members get in a build namespace: read
 	// access to the builds' Jobs, pods and logs, without the registry credentials.
-	BuildViewRole = "imagebuild-build-view"
+	BuildViewRole = "imgbuild-build-view"
 	// BuildNamespaceSuffix names the build namespace of a project namespace.
 	BuildNamespaceSuffix = "-build"
 )
@@ -62,7 +62,7 @@ func ProjectOfBuildNamespace(buildNamespace string) string {
 }
 
 // MemberBinding is the build-namespace RoleBinding of a project member.
-func MemberBinding(member string) string { return "imagebuild-member-" + member }
+func MemberBinding(member string) string { return "imgbuild-member-" + member }
 
 // WorkspaceOfNamespace resolves the workspace or project identifier for ns,
 // falling back to ns.Name so builds also run in unlabeled standalone namespaces.

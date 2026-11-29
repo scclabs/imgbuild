@@ -17,8 +17,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
 
-	v1 "github.com/wutz/imagebuild/api/v1alpha1"
-	"github.com/wutz/imagebuild/pkg/naming"
+	v1 "github.com/scclabs/imgbuild/api/v1alpha1"
+	"github.com/scclabs/imgbuild/pkg/naming"
 )
 
 const (
@@ -29,7 +29,7 @@ const (
 
 	workspaceSrc    = "/workspace/src"
 	dockerfileMount = "/workspace/dockerfile"
-	dockerConfigDir = "/var/run/imagebuild/docker"
+	dockerConfigDir = "/var/run/imgbuild/docker"
 	// builderUID runs the rootless BuildKit of the image. Its rootlesskit maps this
 	// uid to root in a user namespace of its own; the pod stays in the host user
 	// namespace, because hostUsers false leaves no subuid range for that mapping.
@@ -75,7 +75,7 @@ var (
 // DefaultSeccompProfile is the Localhost seccomp profile of the build pods,
 // relative to the seccomp directory of the kubelet. The Security Profiles
 // Operator installs the SeccompProfile named imagebuild there.
-const DefaultSeccompProfile = "operator/imagebuild.json"
+const DefaultSeccompProfile = "operator/imgbuild.json"
 
 // Config is the platform configuration a build needs.
 type Config struct {

@@ -1,4 +1,4 @@
-module github.com/wutz/imagebuild
+module github.com/scclabs/imgbuild
 
 go 1.26.0
 

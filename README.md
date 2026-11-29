@@ -15,7 +15,7 @@ access to it: the Jobs, pods and logs of the builds, never the registry credenti
 Create an `ImageBuild` in a project namespace:
 
 ```yaml
-apiVersion: imagebuild.wutz.dev/v1alpha1
+apiVersion: imgbuild.scclabs.dev/v1alpha1
 kind: ImageBuild
 metadata:
   name: fileserver
@@ -23,7 +23,7 @@ metadata:
 spec:
   source:
     git:
-      url: https://github.com/wutz/fileserver.git
+      url: https://github.com/scclabs/fileserver.git
       revision: main
       contextPath: .
       dockerfilePath: Dockerfile
@@ -46,8 +46,8 @@ to `<registry>/<project namespace>/<repository>:<tag>`.
 The operator is published as a Helm chart and an image:
 
 ```sh
-helm install imagebuild oci://ghcr.io/wutz/charts/imagebuild --version 0.1.0 \
-  --namespace imagebuild-system --create-namespace \
+helm install imgbuild oci://ghcr.io/scclabs/charts/imgbuild --version 0.1.0 \
+  --namespace imgbuild-system --create-namespace \
   --set config.registry=harbor.example.com
 ```
 
@@ -57,18 +57,18 @@ with a message that says so.
 
 ### Seccomp profile
 
-The build pods run with the Localhost seccomp profile `operator/imagebuild.json`
+The build pods run with the Localhost seccomp profile `operator/imgbuild.json`
 (`config.seccompProfile`). The default profile of the container runtime blocks
 the namespace calls that rootlesskit makes, and the baseline Pod Security level
 rejects Unconfined. The profile is the runtime default plus those calls, minus the
-syscalls BuildKit never needs; `charts/imagebuild/files/seccomp/imagebuild.json`
+syscalls BuildKit never needs; `charts/imgbuild/files/seccomp/imgbuild.json`
 is its source.
 
 The kubelet loads the profile from its seccomp directory, so the file must exist
 on every node a build can run on. A node without it leaves the build pod stuck, and
 the `ImageBuild` message says that the container cannot start. The chart can
 install the profile with the [Security Profiles Operator](https://github.com/kubernetes-sigs/security-profiles-operator),
-which writes it to `/var/lib/kubelet/seccomp/operator/imagebuild.json`:
+which writes it to `/var/lib/kubelet/seccomp/operator/imgbuild.json`:
 
 ```sh
 --set seccompProfile.install=true
@@ -102,15 +102,15 @@ mirrors only apply to pulls, not to the push to `config.registry`. BuildKit fall
 back to the original registry when a mirror fails. The default is no mirrors.
 
 The chart also creates the ClusterRoles that the workspace operator aggregates into the
-project roles: `imagebuild-member-edit` and `imagebuild-member-view`. It creates
-`imagebuild-build-view`, the role members are bound to in a build namespace.
+project roles: `imgbuild-member-edit` and `imgbuild-member-view`. It creates
+`imgbuild-build-view`, the role members are bound to in a build namespace.
 
 ## Namespace & Workspace contract
 
 imagebuild works in any Kubernetes Namespace, with optional Workspace/Project integration:
 
-- Workspace identifier resolution prefers `workspace.wutz.dev/name`, then legacy `workspace.wutz.dev/project`, and otherwise falls back to the Namespace name itself;
-- Registry credentials default to `imagebuild-registry`, then `workspace-registry`, then legacy `project-registry` (or `spec.destination.credentialsSecretRef` when explicitly specified);
+- Workspace identifier resolution prefers `workspace.scclabs.dev/name`, then legacy `workspace.scclabs.dev/project`, and otherwise falls back to the Namespace name itself;
+- Registry credentials default to `imgbuild-registry`, then `workspace-registry`, then legacy `project-registry` (or `spec.destination.credentialsSecretRef` when explicitly specified);
 - Member RoleBindings prefixed `project-member-<member>` matching the workspace/project label are mirrored read-only into `<namespace>-build`.
 
 The operator copies the credentials and binds the members into the build
@@ -126,17 +126,17 @@ make helm-lint     # lint the chart
 make helm-template # render the chart with its default values
 ```
 
-`charts/imagebuild/templates/crd.yaml` is a copy of
-`config/crd/bases/imagebuild.wutz.dev_imagebuilds.yaml`. `make manifests` keeps
-the two in step. `charts/imagebuild/templates/clusterrole.yaml` mirrors the
+`charts/imgbuild/templates/crd.yaml` is a copy of
+`config/crd/bases/imgbuild.scclabs.dev_imagebuilds.yaml`. `make manifests` keeps
+the two in step. `charts/imgbuild/templates/clusterrole.yaml` mirrors the
 generated `config/rbac/role.yaml` and is kept in step by hand.
 
 ## Release
 
 Pushing a `v<major>.<minor>.<patch>` tag publishes the image
-`ghcr.io/wutz/imagebuild:<version>` and the chart
-`oci://ghcr.io/wutz/charts/imagebuild:<version>`. Set the chart version in
-`CHART_VERSION` and `charts/imagebuild/Chart.yaml` to the tag first.
+`ghcr.io/scclabs/imgbuild:<version>` and the chart
+`oci://ghcr.io/scclabs/charts/imgbuild:<version>`. Set the chart version in
+`CHART_VERSION` and `charts/imgbuild/Chart.yaml` to the tag first.
 
 ## License
 

@@ -46,7 +46,7 @@ help: ## Display this help.
 .PHONY: manifests
 manifests: controller-gen ## Generate WebhookConfiguration, ClusterRole and CustomResourceDefinition objects.
 	"$(CONTROLLER_GEN)" rbac:roleName=manager-role crd webhook paths="./..." output:crd:artifacts:config=config/crd/bases
-	cp config/crd/bases/imagebuild.wutz.dev_imagebuilds.yaml charts/imagebuild/templates/crd.yaml
+	cp config/crd/bases/imgbuild.scclabs.dev_imagebuilds.yaml charts/imgbuild/templates/crd.yaml
 
 .PHONY: generate
 generate: controller-gen ## Generate code containing DeepCopy, DeepCopyInto, and DeepCopyObject method implementations.
@@ -70,7 +70,7 @@ test: manifests generate fmt vet setup-envtest ## Run tests.
 # - KUBECTL_KUBERC=true
 # CertManager is installed by default; skip with:
 # - CERT_MANAGER_INSTALL_SKIP=true
-KIND_CLUSTER ?= imagebuild-test-e2e
+KIND_CLUSTER ?= imgbuild-test-e2e
 
 .PHONY: setup-test-e2e
 setup-test-e2e: ## Set up a Kind cluster for e2e tests if it does not exist
@@ -141,10 +141,10 @@ PLATFORMS ?= linux/arm64,linux/amd64,linux/s390x,linux/ppc64le
 docker-buildx: ## Build and push docker image for the manager for cross-platform support
 	# copy existing Dockerfile and insert --platform=${BUILDPLATFORM} into Dockerfile.cross, and preserve the original Dockerfile
 	sed -e '1 s/\(^FROM\)/FROM --platform=\$$\{BUILDPLATFORM\}/; t' -e ' 1,// s//FROM --platform=\$$\{BUILDPLATFORM\}/' Dockerfile > Dockerfile.cross
-	- $(CONTAINER_TOOL) buildx create --name imagebuild-builder
-	$(CONTAINER_TOOL) buildx use imagebuild-builder
+	- $(CONTAINER_TOOL) buildx create --name imgbuild-builder
+	$(CONTAINER_TOOL) buildx use imgbuild-builder
 	- $(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) --tag ${IMG} -f Dockerfile.cross .
-	- $(CONTAINER_TOOL) buildx rm imagebuild-builder
+	- $(CONTAINER_TOOL) buildx rm imgbuild-builder
 	rm Dockerfile.cross
 
 .PHONY: build-installer
@@ -181,9 +181,9 @@ undeploy: kustomize ## Undeploy controller from the K8s cluster specified in ~/.
 ##@ Helm
 
 HELM ?= helm
-CHART_DIR ?= charts/imagebuild
+CHART_DIR ?= charts/imgbuild
 CHART_VERSION ?= 0.1.0
-CHART_REPO ?= oci://ghcr.io/wutz/charts
+CHART_REPO ?= oci://ghcr.io/scclabs/charts
 
 .PHONY: helm-lint
 helm-lint: ## Lint the Helm chart.
@@ -191,7 +191,7 @@ helm-lint: ## Lint the Helm chart.
 
 .PHONY: helm-template
 helm-template: ## Render the Helm chart with its default values.
-	$(HELM) template imagebuild $(CHART_DIR) --namespace imagebuild-system --set config.registry=registry.example.com
+	$(HELM) template imgbuild $(CHART_DIR) --namespace imgbuild-system --set config.registry=registry.example.com
 
 .PHONY: helm-package
 helm-package: ## Package the Helm chart into dist/.
@@ -200,7 +200,7 @@ helm-package: ## Package the Helm chart into dist/.
 
 .PHONY: helm-push
 helm-push: ## Push the packaged Helm chart to the OCI registry.
-	$(HELM) push dist/imagebuild-$(CHART_VERSION).tgz $(CHART_REPO)
+	$(HELM) push dist/imgbuild-$(CHART_VERSION).tgz $(CHART_REPO)
 
 ##@ Dependencies
 

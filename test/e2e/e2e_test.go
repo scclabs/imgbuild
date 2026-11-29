@@ -30,20 +30,20 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	"github.com/wutz/imagebuild/test/utils"
+	"github.com/scclabs/imgbuild/test/utils"
 )
 
 // namespace where the project is deployed in
-const namespace = "imagebuild-system"
+const namespace = "imgbuild-system"
 
 // serviceAccountName created for the project
-const serviceAccountName = "imagebuild-controller-manager"
+const serviceAccountName = "imgbuild-controller-manager"
 
 // metricsServiceName is the name of the metrics service of the project
-const metricsServiceName = "imagebuild-controller-manager-metrics-service"
+const metricsServiceName = "imgbuild-controller-manager-metrics-service"
 
 // metricsRoleBindingName is the name of the RBAC that will be created to allow get the metrics data
-const metricsRoleBindingName = "imagebuild-metrics-binding"
+const metricsRoleBindingName = "imgbuild-metrics-binding"
 
 var _ = Describe("Manager", Ordered, func() {
 	var controllerPodName string
@@ -176,7 +176,7 @@ var _ = Describe("Manager", Ordered, func() {
 		It("should ensure the metrics endpoint is serving metrics", func() {
 			By("creating a ClusterRoleBinding for the service account to allow access to metrics")
 			cmd := exec.Command("kubectl", "create", "clusterrolebinding", metricsRoleBindingName,
-				"--clusterrole=imagebuild-metrics-reader",
+				"--clusterrole=imgbuild-metrics-reader",
 				fmt.Sprintf("--serviceaccount=%s:%s", namespace, serviceAccountName),
 			)
 			_, err := utils.Run(cmd)

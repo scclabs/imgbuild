@@ -2,9 +2,9 @@
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: {{ include "imagebuild.fullname" . }}
+  name: {{ include "imgbuild.fullname" . }}
   labels:
-    {{- include "imagebuild.labels" . | nindent 4 }}
+    {{- include "imgbuild.labels" . | nindent 4 }}
 rules:
 - apiGroups:
   - ""
@@ -55,7 +55,7 @@ rules:
   - list
   - watch
 - apiGroups:
-  - imagebuild.wutz.dev
+  - imgbuild.scclabs.dev
   resources:
   - imagebuilds
   verbs:
@@ -65,13 +65,13 @@ rules:
   - update
   - watch
 - apiGroups:
-  - imagebuild.wutz.dev
+  - imgbuild.scclabs.dev
   resources:
   - imagebuilds/finalizers
   verbs:
   - update
 - apiGroups:
-  - imagebuild.wutz.dev
+  - imgbuild.scclabs.dev
   resources:
   - imagebuilds/status
   verbs:

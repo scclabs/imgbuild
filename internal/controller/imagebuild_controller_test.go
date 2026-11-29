@@ -28,9 +28,9 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	v1 "github.com/wutz/imagebuild/api/v1alpha1"
-	"github.com/wutz/imagebuild/pkg/imagebuild"
-	"github.com/wutz/imagebuild/pkg/naming"
+	v1 "github.com/scclabs/imgbuild/api/v1alpha1"
+	"github.com/scclabs/imgbuild/pkg/imagebuild"
+	"github.com/scclabs/imgbuild/pkg/naming"
 )
 
 const (
@@ -287,7 +287,7 @@ var _ = Describe("ImageBuild controller", Ordered, func() {
 					Script:    "echo custom build step\n",
 				},
 				Destination: v1.ImageBuildDestination{
-					Registry:             "ghcr.io/wutz",
+					Registry:             "ghcr.io/scclabs",
 					CredentialsSecretRef: customSecret,
 					Repository:           "demo/tool",
 					Tags:                 []v1.ImageBuildTag{"v1"},
@@ -303,7 +303,7 @@ var _ = Describe("ImageBuild controller", Ordered, func() {
 		job := &batchv1.Job{}
 		Eventually(get(job, plainBuildNS, "script-build"), timeout, interval).Should(Succeed())
 		Expect(job.Spec.Template.Spec.Containers[0].Args).To(ContainElement(HavePrefix(
-			`--output=type=image,"name=ghcr.io/wutz/standalone-team/demo/tool:v1",push=true`)))
+			`--output=type=image,"name=ghcr.io/scclabs/standalone-team/demo/tool:v1",push=true`)))
 
 		cm := &corev1.ConfigMap{}
 		Expect(get(cm, plainBuildNS, "script-build")()).To(Succeed())
@@ -323,10 +323,10 @@ var _ = Describe("ImageBuild controller", Ordered, func() {
 			cur := &v1.ImageBuild{}
 			_ = get(cur, plainNS, "script-build")()
 			return cur.Status.Images
-		}, timeout, interval).Should(Equal([]string{"ghcr.io/wutz/standalone-team/demo/tool:v1"}))
+		}, timeout, interval).Should(Equal([]string{"ghcr.io/scclabs/standalone-team/demo/tool:v1"}))
 	})
 
-	It("supports workspace v2 label workspace.wutz.dev/name and imagebuild-registry Secret", func() {
+	It("supports workspace v2 label workspace.scclabs.dev/name and imgbuild-registry Secret", func() {
 		const v2NS = "ws-v2-ns"
 		const v2BuildNS = "ws-v2-ns-build"
 

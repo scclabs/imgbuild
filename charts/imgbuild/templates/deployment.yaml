@@ -1,23 +1,23 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "imagebuild.fullname" . }}
+  name: {{ include "imgbuild.fullname" . }}
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "imagebuild.labels" . | nindent 4 }}
+    {{- include "imgbuild.labels" . | nindent 4 }}
     control-plane: controller-manager
 spec:
   replicas: {{ .Values.replicas }}
   selector:
     matchLabels:
-      {{- include "imagebuild.selectorLabels" . | nindent 6 }}
+      {{- include "imgbuild.selectorLabels" . | nindent 6 }}
   # Only one manager may run without leader election, so replace it in place.
   strategy:
     type: Recreate
   template:
     metadata:
       labels:
-        {{- include "imagebuild.labels" . | nindent 8 }}
+        {{- include "imgbuild.labels" . | nindent 8 }}
         control-plane: controller-manager
         {{- with .Values.podLabels }}
         {{- toYaml . | nindent 8 }}
@@ -27,7 +27,7 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
     spec:
-      serviceAccountName: {{ include "imagebuild.fullname" . }}
+      serviceAccountName: {{ include "imgbuild.fullname" . }}
       securityContext:
         runAsNonRoot: true
         seccompProfile:

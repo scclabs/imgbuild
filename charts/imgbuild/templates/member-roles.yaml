@@ -4,15 +4,15 @@
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: imagebuild-member-edit
+  name: imgbuild-member-edit
   labels:
-    {{- include "imagebuild.labels" . | nindent 4 }}
-    workspace.wutz.dev/aggregate-to-member: edit
+    {{- include "imgbuild.labels" . | nindent 4 }}
+    workspace.scclabs.dev/aggregate-to-member: edit
 rules:
 - apiGroups:
-  - imagebuild.wutz.dev
+  - imgbuild.scclabs.dev
   resources:
-  - imagebuilds
+  - imgbuilds
   verbs:
   - create
   - delete
@@ -25,15 +25,15 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: imagebuild-member-view
+  name: imgbuild-member-view
   labels:
-    {{- include "imagebuild.labels" . | nindent 4 }}
-    workspace.wutz.dev/aggregate-to-member: view
+    {{- include "imgbuild.labels" . | nindent 4 }}
+    workspace.scclabs.dev/aggregate-to-member: view
 rules:
 - apiGroups:
-  - imagebuild.wutz.dev
+  - imgbuild.scclabs.dev
   resources:
-  - imagebuilds
+  - imgbuilds
   verbs:
   - get
   - list
@@ -44,9 +44,9 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: imagebuild-build-view
+  name: imgbuild-build-view
   labels:
-    {{- include "imagebuild.labels" . | nindent 4 }}
+    {{- include "imgbuild.labels" . | nindent 4 }}
 rules:
 - apiGroups:
   - batch
