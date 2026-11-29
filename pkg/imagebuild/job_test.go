@@ -507,3 +507,70 @@ func TestShippedSeccompProfile(t *testing.T) {
 		}
 	}
 }
+
+func TestBaseImageScriptSynthesisAndOverrideRegistry(t *testing.T) {
+	d := dest("v2")
+	d.Registry = "override.example.com/custom"
+	o := testOptions(v1.ImageBuildSpec{
+		Source: v1.ImageBuildSource{
+			BaseImage: "ubuntu:24.04",
+			Script:    "apt-get update && apt-get install -y curl\n",
+		},
+		Destination: d,
+	})
+	o.Config.Registry = ""
+
+	cm := DockerfileConfigMap(o)
+	if cm == nil {
+		t.Fatal("DockerfileConfigMap() = nil, want synthesized ConfigMap")
+	}
+	df := cm.Data[DockerfileKey]
+	if !strings.HasPrefix(df, "FROM ubuntu:24.04\nUSER root\nRUN printf '%s' '") ||
+		!strings.Contains(df, "| base64 -d | sh -eu") {
+		t.Errorf("unexpected synthesized Dockerfile:\n%s", df)
+	}
+	if cm.Labels[naming.LabelWorkspace] != "proj" || cm.Labels[naming.LabelProject] != "proj" {
+		t.Errorf("ConfigMap labels = %v, want workspace and project labels", cm.Labels)
+	}
+
+	job, err := Job(o)
+	if err != nil {
+		t.Fatalf("Job() error = %v", err)
+	}
+	out := job.Spec.Template.Spec.Containers[0].Args[len(job.Spec.Template.Spec.Containers[0].Args)-1]
+	if !strings.Contains(out, `"name=override.example.com/custom/proj/team/app:v2"`) {
+		t.Errorf("output = %q, want override registry image ref", out)
+	}
+
+	invalidCases := []struct {
+		name string
+		spec v1.ImageBuildSpec
+	}{
+		{
+			name: "baseImage missing script",
+			spec: v1.ImageBuildSpec{Source: v1.ImageBuildSource{BaseImage: "alpine:3.20"}, Destination: dest("v1")},
+		},
+		{
+			name: "script missing baseImage",
+			spec: v1.ImageBuildSpec{Source: v1.ImageBuildSource{Script: "echo hi"}, Destination: dest("v1")},
+		},
+		{
+			name: "baseImage with whitespace",
+			spec: v1.ImageBuildSpec{Source: v1.ImageBuildSource{BaseImage: "alpine 3.20", Script: "echo hi"}, Destination: dest("v1")},
+		},
+		{
+			name: "invalid destination registry",
+			spec: v1.ImageBuildSpec{
+				Source:      v1.ImageBuildSource{Dockerfile: "FROM alpine"},
+				Destination: v1.ImageBuildDestination{Registry: "https://bad.registry", Repository: "a", Tags: []v1.ImageBuildTag{"v1"}},
+			},
+		},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := Validate("app", tc.spec); err == nil {
+				t.Errorf("Validate() succeeded for %s, want error", tc.name)
+			}
+		})
+	}
+}

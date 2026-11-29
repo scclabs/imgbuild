@@ -33,7 +33,7 @@ type ImageBuildSpec struct {
 }
 
 // ImageBuildSource is where the build context and the Dockerfile come from.
-// +kubebuilder:validation:XValidation:rule="has(self.git) || has(self.dockerfile)",message="a git repository or a Dockerfile is required"
+// +kubebuilder:validation:XValidation:rule="has(self.git) || has(self.dockerfile) || (has(self.baseImage) && has(self.script))",message="a git repository, a Dockerfile, or baseImage with script is required"
 type ImageBuildSource struct {
 	// git is the repository the build context is cloned from. Without it the
 	// context is empty and the Dockerfile must not copy files from it.
@@ -44,6 +44,14 @@ type ImageBuildSource struct {
 	// +optional
 	// +kubebuilder:validation:MaxLength=65536
 	Dockerfile string `json:"dockerfile,omitempty"`
+	// baseImage is the base image reference used with script when no Dockerfile is provided.
+	// +optional
+	// +kubebuilder:validation:MaxLength=512
+	BaseImage string `json:"baseImage,omitempty"`
+	// script is a POSIX shell script run as root on top of baseImage when no Dockerfile is set.
+	// +optional
+	// +kubebuilder:validation:MaxLength=65536
+	Script string `json:"script,omitempty"`
 }
 
 // GitSource is a repository cloned over HTTPS for the build.
@@ -72,6 +80,15 @@ type GitSource struct {
 
 // ImageBuildDestination is the image repository and its tags in the project registry.
 type ImageBuildDestination struct {
+	// registry optionally overrides the operator --registry domain/prefix for this build.
+	// +optional
+	// +kubebuilder:validation:MaxLength=256
+	Registry string `json:"registry,omitempty"`
+	// credentialsSecretRef optionally names the kubernetes.io/dockerconfigjson Secret
+	// in the build namespace used to push this image.
+	// +optional
+	// +kubebuilder:validation:MaxLength=253
+	CredentialsSecretRef string `json:"credentialsSecretRef,omitempty"`
 	// repository is the image repository, without the registry or the project.
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]+([._-][a-z0-9]+)*(/[a-z0-9]+([._-][a-z0-9]+)*)*$`
 	// +kubebuilder:validation:MaxLength=200

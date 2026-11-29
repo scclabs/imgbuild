@@ -2,7 +2,11 @@
 // imagebuild operator and its clients share.
 package naming
 
-import "strings"
+import (
+	"strings"
+
+	corev1 "k8s.io/api/core/v1"
+)
 
 const (
 	// LabelManagedBy is set on every object the operator creates.
@@ -10,8 +14,9 @@ const (
 	// ManagedBy is the LabelManagedBy value of every object the operator creates.
 	ManagedBy = "imagebuild"
 
-	// LabelProject is set on project namespaces by the workspace operator. The build
-	// objects carry it too (value = Project name).
+	// LabelWorkspace is the canonical Workspace label set on workspace namespaces and build objects.
+	LabelWorkspace = "workspace.wutz.dev/name"
+	// LabelProject is the legacy project label set on project namespaces by older workspace operators.
 	LabelProject = "workspace.wutz.dev/project"
 	// LabelMember is set on member bindings by the workspace operator.
 	LabelMember = "workspace.wutz.dev/member"
@@ -29,9 +34,12 @@ const (
 	// build namespace are deleted, since owner references cannot cross namespaces.
 	FinalizerImageBuild = "imagebuild.wutz.dev/finalizer"
 
-	// RegistrySecretName is the registry robot Secret that the workspace operator keeps in
-	// each project namespace. Builds copy it into the build namespace.
+	// DefaultRegistrySecretName is the standalone imagebuild registry Secret name probed first.
+	DefaultRegistrySecretName = "imagebuild-registry"
+	// RegistrySecretName is the registry robot Secret copied into the build namespace.
 	RegistrySecretName = "workspace-registry"
+	// LegacyRegistrySecretName is the legacy project registry Secret name kept for compatibility.
+	LegacyRegistrySecretName = "project-registry"
 
 	// ProjectMemberBindingPrefix starts the name of the RoleBinding that the workspace operator
 	// creates for each member in the project namespace.
@@ -55,3 +63,18 @@ func ProjectOfBuildNamespace(buildNamespace string) string {
 
 // MemberBinding is the build-namespace RoleBinding of a project member.
 func MemberBinding(member string) string { return "imagebuild-member-" + member }
+
+// WorkspaceOfNamespace resolves the workspace or project identifier for ns,
+// falling back to ns.Name so builds also run in unlabeled standalone namespaces.
+func WorkspaceOfNamespace(ns *corev1.Namespace) string {
+	if ns == nil {
+		return ""
+	}
+	if ws := strings.TrimSpace(ns.Labels[LabelWorkspace]); ws != "" {
+		return ws
+	}
+	if proj := strings.TrimSpace(ns.Labels[LabelProject]); proj != "" {
+		return proj
+	}
+	return ns.Name
+}

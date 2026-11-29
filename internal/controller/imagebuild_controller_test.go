@@ -264,4 +264,95 @@ var _ = Describe("ImageBuild controller", Ordered, func() {
 		Eventually(func() bool { return apierrors.IsNotFound(get(&v1.ImageBuild{}, ibNS, "app")()) },
 			timeout, interval).Should(BeTrue())
 	})
+
+	It("runs script builds in unlabeled standalone namespaces with custom registry and secret", func() {
+		const plainNS = "standalone-team"
+		const plainBuildNS = "standalone-team-build"
+		const customSecret = "my-docker-creds"
+
+		Expect(k8sClient.Create(ctx, &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{Name: plainNS},
+		})).To(Succeed())
+		Expect(k8sClient.Create(ctx, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: customSecret, Namespace: plainNS},
+			Type:       corev1.SecretTypeDockerConfigJson,
+			Data:       map[string][]byte{corev1.DockerConfigJsonKey: []byte(`{"auths":{}}`)},
+		})).To(Succeed())
+
+		b := &v1.ImageBuild{
+			ObjectMeta: metav1.ObjectMeta{Name: "script-build", Namespace: plainNS},
+			Spec: v1.ImageBuildSpec{
+				Source: v1.ImageBuildSource{
+					BaseImage: "ubuntu:24.04",
+					Script:    "echo custom build step\n",
+				},
+				Destination: v1.ImageBuildDestination{
+					Registry:             "ghcr.io/wutz",
+					CredentialsSecretRef: customSecret,
+					Repository:           "demo/tool",
+					Tags:                 []v1.ImageBuildTag{"v1"},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, b)).To(Succeed())
+
+		bns := &corev1.Namespace{}
+		Eventually(get(bns, "", plainBuildNS), timeout, interval).Should(Succeed())
+		Expect(bns.Labels[naming.LabelWorkspace]).To(Equal(plainNS))
+
+		job := &batchv1.Job{}
+		Eventually(get(job, plainBuildNS, "script-build"), timeout, interval).Should(Succeed())
+		Expect(job.Spec.Template.Spec.Containers[0].Args).To(ContainElement(HavePrefix(
+			`--output=type=image,"name=ghcr.io/wutz/standalone-team/demo/tool:v1",push=true`)))
+
+		cm := &corev1.ConfigMap{}
+		Expect(get(cm, plainBuildNS, "script-build")()).To(Succeed())
+		Expect(cm.Data[imagebuild.DockerfileKey]).To(ContainSubstring("FROM ubuntu:24.04"))
+
+		now := metav1.Now()
+		job.Status.StartTime = &now
+		job.Status.CompletionTime = &now
+		job.Status.Succeeded = 1
+		job.Status.Conditions = []batchv1.JobCondition{
+			{Type: batchv1.JobSuccessCriteriaMet, Status: corev1.ConditionTrue, LastTransitionTime: now},
+			{Type: batchv1.JobComplete, Status: corev1.ConditionTrue, LastTransitionTime: now},
+		}
+		Expect(k8sClient.Status().Update(ctx, job)).To(Succeed())
+
+		Eventually(func() []string {
+			cur := &v1.ImageBuild{}
+			_ = get(cur, plainNS, "script-build")()
+			return cur.Status.Images
+		}, timeout, interval).Should(Equal([]string{"ghcr.io/wutz/standalone-team/demo/tool:v1"}))
+	})
+
+	It("supports workspace v2 label workspace.wutz.dev/name and imagebuild-registry Secret", func() {
+		const v2NS = "ws-v2-ns"
+		const v2BuildNS = "ws-v2-ns-build"
+
+		Expect(k8sClient.Create(ctx, &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   v2NS,
+				Labels: map[string]string{naming.LabelWorkspace: "team-v2"},
+			},
+		})).To(Succeed())
+		Expect(k8sClient.Create(ctx, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: naming.DefaultRegistrySecretName, Namespace: v2NS},
+			Type:       corev1.SecretTypeDockerConfigJson,
+			Data:       map[string][]byte{corev1.DockerConfigJsonKey: []byte(`{"auths":{}}`)},
+		})).To(Succeed())
+
+		b := &v1.ImageBuild{
+			ObjectMeta: metav1.ObjectMeta{Name: "v2-build", Namespace: v2NS},
+			Spec: v1.ImageBuildSpec{
+				Source:      v1.ImageBuildSource{Dockerfile: "FROM alpine\n"},
+				Destination: v1.ImageBuildDestination{Repository: "svc/app", Tags: []v1.ImageBuildTag{"latest"}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, b)).To(Succeed())
+
+		job := &batchv1.Job{}
+		Eventually(get(job, v2BuildNS, "v2-build"), timeout, interval).Should(Succeed())
+		Expect(job.Labels[naming.LabelWorkspace]).To(Equal("team-v2"))
+	})
 })

@@ -3,6 +3,7 @@
 package imagebuild
 
 import (
+	"encoding/base64"
 	"fmt"
 	"maps"
 	"path"
@@ -150,10 +151,29 @@ func Validate(name string, spec v1.ImageBuildSpec) error {
 	if errs := validation.IsDNS1123Label(name); len(errs) > 0 {
 		return fmt.Errorf("name %q is not a DNS label: %s", name, strings.Join(errs, "; "))
 	}
+	if reg := strings.TrimRight(strings.TrimSpace(spec.Destination.Registry), "/"); reg != "" {
+		if !mirrorPattern.MatchString(reg) {
+			return fmt.Errorf("destination registry %q is not a domain with an optional path", spec.Destination.Registry)
+		}
+	}
 	if _, _, _, err := layout(spec.Source); err != nil {
 		return err
 	}
 	return nil
+}
+
+// EffectiveDockerfile returns src.Dockerfile when set, or synthesizes one from
+// src.BaseImage and src.Script when both are provided.
+func EffectiveDockerfile(src v1.ImageBuildSource) string {
+	if src.Dockerfile != "" {
+		return src.Dockerfile
+	}
+	base := strings.TrimSpace(src.BaseImage)
+	if base == "" || strings.TrimSpace(src.Script) == "" {
+		return ""
+	}
+	encoded := base64.StdEncoding.EncodeToString([]byte(src.Script))
+	return fmt.Sprintf("FROM %s\nUSER root\nRUN printf '%%s' '%s' | base64 -d | sh -eu\n", base, encoded)
 }
 
 // CleanPath returns p relative to the repository root, or an error when p is
@@ -173,12 +193,25 @@ func CleanPath(p string) (string, error) {
 }
 
 // layout returns the build context, the directory of the Dockerfile and the
-// Dockerfile name inside the builder. An inline Dockerfile wins over the one in
-// the repository, and without a repository the context is empty.
+// Dockerfile name inside the builder. An inline Dockerfile or synthesized
+// baseImage+script wins over the one in the repository, and without a
+// repository the context is empty.
 func layout(src v1.ImageBuildSource) (contextDir, dockerfileDir, dockerfileName string, err error) {
+	if base := strings.TrimSpace(src.BaseImage); base != "" {
+		if strings.ContainsAny(base, " \t\r\n") {
+			return "", "", "", fmt.Errorf("baseImage %q must not contain whitespace", src.BaseImage)
+		}
+		if strings.TrimSpace(src.Script) == "" {
+			return "", "", "", fmt.Errorf("source.script is required when source.baseImage is set")
+		}
+	}
+	if strings.TrimSpace(src.Script) != "" && src.Dockerfile == "" && strings.TrimSpace(src.BaseImage) == "" {
+		return "", "", "", fmt.Errorf("source.baseImage is required when source.script is set")
+	}
+	inlineDF := EffectiveDockerfile(src)
 	if src.Git == nil {
-		if src.Dockerfile == "" {
-			return "", "", "", fmt.Errorf("a git repository or a Dockerfile is required")
+		if inlineDF == "" {
+			return "", "", "", fmt.Errorf("a git repository, a Dockerfile, or baseImage with script is required")
 		}
 		return workspaceSrc, dockerfileMount, DockerfileKey, nil
 	}
@@ -187,7 +220,7 @@ func layout(src v1.ImageBuildSource) (contextDir, dockerfileDir, dockerfileName 
 		return "", "", "", fmt.Errorf("contextPath: %w", err)
 	}
 	contextDir = path.Join(workspaceSrc, ctx)
-	if src.Dockerfile != "" {
+	if inlineDF != "" {
 		return contextDir, dockerfileMount, DockerfileKey, nil
 	}
 	df, err := CleanPath(src.Git.DockerfilePath)
@@ -233,20 +266,22 @@ func ParseDigest(msg string) string {
 func Labels(o Options) map[string]string {
 	return map[string]string{
 		naming.LabelManagedBy:  naming.ManagedBy,
+		naming.LabelWorkspace:  o.Project,
 		naming.LabelProject:    o.Project,
 		naming.LabelImageBuild: o.Name,
 	}
 }
 
-// DockerfileConfigMap holds the inline Dockerfile of an ImageBuild. It is named
-// like the Job. The ConfigMap is nil when the Dockerfile is in the repository.
+// DockerfileConfigMap holds the inline or synthesized Dockerfile of an ImageBuild.
+// It is named like the Job. The ConfigMap is nil when the Dockerfile is in the repository.
 func DockerfileConfigMap(o Options) *corev1.ConfigMap {
-	if o.Spec.Source.Dockerfile == "" {
+	df := EffectiveDockerfile(o.Spec.Source)
+	if df == "" {
 		return nil
 	}
 	return &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: o.Name, Namespace: o.Namespace, Labels: Labels(o)},
-		Data:       map[string]string{DockerfileKey: o.Spec.Source.Dockerfile},
+		Data:       map[string]string{DockerfileKey: df},
 	}
 }
 
@@ -262,7 +297,11 @@ func Job(o Options) (*batchv1.Job, error) {
 		return nil, err
 	}
 	labels := Labels(o)
-	refs := ImageRefs(o.Config.Registry, o.HarborProject, o.Spec.Destination)
+	registry := strings.TrimRight(strings.TrimSpace(o.Spec.Destination.Registry), "/")
+	if registry == "" {
+		registry = o.Config.Registry
+	}
+	refs := ImageRefs(registry, o.HarborProject, o.Spec.Destination)
 
 	mounts := []corev1.VolumeMount{
 		{Name: volSrc, MountPath: workspaceSrc},
@@ -275,7 +314,7 @@ func Job(o Options) (*batchv1.Job, error) {
 			Items:      []corev1.KeyToPath{{Key: corev1.DockerConfigJsonKey, Path: "config.json"}},
 		}}},
 	}
-	if o.Spec.Source.Dockerfile != "" {
+	if EffectiveDockerfile(o.Spec.Source) != "" {
 		volumes = append(volumes, corev1.Volume{Name: volDockerfile, VolumeSource: corev1.VolumeSource{
 			ConfigMap: &corev1.ConfigMapVolumeSource{
 				LocalObjectReference: corev1.LocalObjectReference{Name: o.Name},

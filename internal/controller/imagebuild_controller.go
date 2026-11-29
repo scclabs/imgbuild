@@ -121,7 +121,11 @@ func (r *ImageBuildReconciler) reconcileBuild(ctx context.Context, b *v1.ImageBu
 	if b.Status.Phase == v1.ImageBuildSucceeded || b.Status.Phase == v1.ImageBuildFailed {
 		return ctrl.Result{}, nil
 	}
-	if r.Config.Registry == "" {
+	effectiveCfg := r.Config
+	if reg := strings.TrimRight(strings.TrimSpace(b.Spec.Destination.Registry), "/"); reg != "" {
+		effectiveCfg.Registry = reg
+	}
+	if effectiveCfg.Registry == "" {
 		failBuild(b, "the operator has no image registry configured")
 		return ctrl.Result{}, nil
 	}
@@ -133,18 +137,14 @@ func (r *ImageBuildReconciler) reconcileBuild(ctx context.Context, b *v1.ImageBu
 	if err := r.APIReader.Get(ctx, types.NamespacedName{Name: b.Namespace}, pns); err != nil {
 		return ctrl.Result{}, err
 	}
-	project := pns.Labels[naming.LabelProject]
-	if project == "" {
-		failBuild(b, "the namespace is not a project namespace")
-		return ctrl.Result{}, nil
-	}
+	project := naming.WorkspaceOfNamespace(pns)
 	opts := imagebuild.Options{
 		Name:          b.Name,
 		Namespace:     bns,
 		Project:       project,
 		HarborProject: b.Namespace,
 		Spec:          b.Spec,
-		Config:        r.Config,
+		Config:        effectiveCfg,
 	}
 
 	job := &batchv1.Job{}
@@ -170,7 +170,7 @@ func (r *ImageBuildReconciler) startBuild(ctx context.Context, b *v1.ImageBuild,
 		return ctrl.Result{}, err
 	}
 	// The copy is made per build so a rotated robot secret reaches new builds.
-	found, err := copyRegistrySecret(ctx, r.Client, r.APIReader, b.Namespace, opts.Namespace)
+	found, err := copyRegistrySecret(ctx, r.Client, r.APIReader, b.Namespace, opts.Namespace, b.Spec.Destination.CredentialsSecretRef)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -203,6 +203,7 @@ func (r *ImageBuildReconciler) ensureBuildNamespace(ctx context.Context, project
 	if err := apply(ctx, r.Client, &corev1.Namespace{
 		ObjectMeta: metav1.ObjectMeta{Name: bns, Labels: map[string]string{
 			naming.LabelManagedBy: naming.ManagedBy,
+			naming.LabelWorkspace: project,
 			naming.LabelProject:   project,
 			podSecurityEnforce:    "baseline",
 		}},
@@ -221,7 +222,9 @@ func (r *ImageBuildReconciler) syncMemberBindings(ctx context.Context, projectNS
 	}
 	want := map[string]bool{}
 	for _, rb := range rbs.Items {
-		if !strings.HasPrefix(rb.Name, naming.ProjectMemberBindingPrefix) || rb.Labels[naming.LabelProject] != project {
+		ws := rb.Labels[naming.LabelWorkspace]
+		proj := rb.Labels[naming.LabelProject]
+		if !strings.HasPrefix(rb.Name, naming.ProjectMemberBindingPrefix) || (ws != project && proj != project) {
 			continue
 		}
 		name := naming.MemberBinding(strings.TrimPrefix(rb.Name, naming.ProjectMemberBindingPrefix))
@@ -229,7 +232,12 @@ func (r *ImageBuildReconciler) syncMemberBindings(ctx context.Context, projectNS
 		if err := apply(ctx, r.Client, &rbacv1.RoleBinding{
 			ObjectMeta: metav1.ObjectMeta{
 				Name: name, Namespace: bns,
-				Labels: map[string]string{naming.LabelManagedBy: naming.ManagedBy, naming.LabelProject: project, naming.LabelMemberBinding: "true"},
+				Labels: map[string]string{
+					naming.LabelManagedBy:     naming.ManagedBy,
+					naming.LabelWorkspace:     project,
+					naming.LabelProject:       project,
+					naming.LabelMemberBinding: "true",
+				},
 			},
 			RoleRef:  rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: naming.BuildViewRole},
 			Subjects: rb.Subjects,
@@ -259,7 +267,7 @@ func (r *ImageBuildReconciler) observeBuild(ctx context.Context, b *v1.ImageBuil
 	if c := jobCondition(job, batchv1.JobComplete); c != nil || job.Status.Succeeded > 0 {
 		b.Status.Phase = v1.ImageBuildSucceeded
 		b.Status.Message = ""
-		b.Status.Images = imagebuild.ImageRefs(r.Config.Registry, opts.HarborProject, b.Spec.Destination)
+		b.Status.Images = imagebuild.ImageRefs(opts.Config.Registry, opts.HarborProject, b.Spec.Destination)
 		b.Status.CompletionTime = job.Status.CompletionTime
 		// The digest is informational: the image is pushed without it.
 		if pod, err := r.buildPod(ctx, opts.Namespace, b.Name); err == nil && pod != nil {
@@ -354,16 +362,37 @@ func terminationMessage(pod *corev1.Pod) string {
 	return ""
 }
 
-// copyRegistrySecret copies the registry Secret of a project into its build
-// namespace. It reports false when the project has none yet.
-func copyRegistrySecret(ctx context.Context, c client.Client, reader client.Reader, ns, bns string) (bool, error) {
-	src := &corev1.Secret{}
-	err := reader.Get(ctx, types.NamespacedName{Namespace: ns, Name: naming.RegistrySecretName}, src)
-	if apierrors.IsNotFound(err) {
-		return false, nil
+// copyRegistrySecret copies the registry Secret of a namespace into its build
+// namespace. It reports false when no matching Secret exists yet.
+func copyRegistrySecret(
+	ctx context.Context,
+	c client.Client,
+	reader client.Reader,
+	ns, bns, secretRef string,
+) (bool, error) {
+	candidates := []string{
+		naming.DefaultRegistrySecretName,
+		naming.RegistrySecretName,
+		naming.LegacyRegistrySecretName,
 	}
-	if err != nil {
-		return false, err
+	if name := strings.TrimSpace(secretRef); name != "" {
+		candidates = []string{name}
+	}
+	src := &corev1.Secret{}
+	found := false
+	for _, name := range candidates {
+		err := reader.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, src)
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		found = true
+		break
+	}
+	if !found {
+		return false, nil
 	}
 	return true, apply(ctx, c, &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Name: naming.RegistrySecretName, Namespace: bns, Labels: src.Labels},
@@ -448,7 +477,8 @@ func (r *ImageBuildReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return reqs
 	})
 	members := builder.WithPredicates(predicate.NewPredicateFuncs(func(o client.Object) bool {
-		return strings.HasPrefix(o.GetName(), naming.ProjectMemberBindingPrefix) && o.GetLabels()[naming.LabelProject] != ""
+		return strings.HasPrefix(o.GetName(), naming.ProjectMemberBindingPrefix) &&
+			(o.GetLabels()[naming.LabelWorkspace] != "" || o.GetLabels()[naming.LabelProject] != "")
 	}))
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&v1.ImageBuild{}).

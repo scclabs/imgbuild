@@ -33,9 +33,9 @@ spec:
       - v1
 ```
 
-The source is either `git` or `dockerfile`. A `dockerfile` is inline and wins
-over a Dockerfile in the repository. Paths are relative to the repository and
-cannot leave it.
+The source is `git`, inline `dockerfile`, or `baseImage` + `script` (which generates a `Dockerfile` that runs the shell script on top of `baseImage`). An inline `dockerfile` wins over a Dockerfile in the repository. Paths are relative to the repository and cannot leave it.
+
+The destination may also set `registry` and `credentialsSecretRef` to push using a per-build registry host and dockerconfigjson Secret instead of operator defaults.
 
 The status reports the `phase` (`Pending`, `Running`, `Succeeded` or `Failed`),
 the `images` pushed, the `digest` and the times of the build. The image is pushed
@@ -105,13 +105,13 @@ The chart also creates the ClusterRoles that the workspace operator aggregates i
 project roles: `imagebuild-member-edit` and `imagebuild-member-view`. It creates
 `imagebuild-build-view`, the role members are bound to in a build namespace.
 
-## Project contract
+## Namespace & Workspace contract
 
-imagebuild relies on the workspace operator for the project itself:
+imagebuild works in any Kubernetes Namespace, with optional Workspace/Project integration:
 
-- the project namespace carries the label `workspace.wutz.dev/project`;
-- the registry credentials are the Secret `workspace-registry` in the project namespace;
-- each member has a RoleBinding `project-member-<member>` in the project namespace.
+- Workspace identifier resolution prefers `workspace.wutz.dev/name`, then legacy `workspace.wutz.dev/project`, and otherwise falls back to the Namespace name itself;
+- Registry credentials default to `imagebuild-registry`, then `workspace-registry`, then legacy `project-registry` (or `spec.destination.credentialsSecretRef` when explicitly specified);
+- Member RoleBindings prefixed `project-member-<member>` matching the workspace/project label are mirrored read-only into `<namespace>-build`.
 
 The operator copies the credentials and binds the members into the build
 namespace, so a build can push without the project's secrets being readable by
