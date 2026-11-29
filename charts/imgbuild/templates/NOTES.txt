@@ -1,4 +1,4 @@
-imagebuild {{ .Chart.AppVersion }} is installed in namespace {{ .Release.Namespace }}.
+imgbuild {{ .Chart.AppVersion }} is installed in namespace {{ .Release.Namespace }}.
 
 Each ImageBuild is created in a project namespace and runs in its build
 namespace, <project>-build. Members of the project read the builds there.
