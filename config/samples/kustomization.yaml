@@ -1,4 +1,4 @@
 ## Append samples of your project ##
 resources:
-- imagebuild_v1alpha1_imagebuild.yaml
+- imgbuild_v1alpha1_imagebuild.yaml
 # +kubebuilder:scaffold:manifestskustomizesamples

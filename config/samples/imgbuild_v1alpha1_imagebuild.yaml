@@ -1,12 +1,12 @@
-apiVersion: imagebuild.wutz.dev/v1alpha1
+apiVersion: imgbuild.scclabs.dev/v1alpha1
 kind: ImageBuild
 metadata:
-  name: imagebuild-sample
+  name: imgbuild-sample
   namespace: default
 spec:
   source:
     git:
-      url: https://github.com/wutz/fileserver.git
+      url: https://github.com/scclabs/fileserver.git
       revision: main
       contextPath: .
       dockerfilePath: Dockerfile

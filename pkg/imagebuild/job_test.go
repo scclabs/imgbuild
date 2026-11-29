@@ -11,8 +11,8 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 
-	v1 "github.com/wutz/imagebuild/api/v1alpha1"
-	"github.com/wutz/imagebuild/pkg/naming"
+	v1 "github.com/scclabs/imgbuild/api/v1alpha1"
+	"github.com/scclabs/imgbuild/pkg/naming"
 )
 
 const testDigest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -463,7 +463,7 @@ func TestJobExcludeNodes(t *testing.T) {
 // The chart ships the profile the build pods run with. Keep it from drifting to
 // a profile that allows everything or that blocks what BuildKit needs.
 func TestShippedSeccompProfile(t *testing.T) {
-	data, err := os.ReadFile("../../charts/imagebuild/files/seccomp/imagebuild.json")
+	data, err := os.ReadFile("../../charts/imgbuild/files/seccomp/imgbuild.json")
 	if err != nil {
 		t.Fatal(err)
 	}

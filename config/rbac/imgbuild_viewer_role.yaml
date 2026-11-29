@@ -1,7 +1,7 @@
 # This rule is not used by the project imagebuild itself.
 # It is provided to allow the cluster admin to help manage permissions for users.
 #
-# Grants read-only access to imagebuild.wutz.dev resources.
+# Grants read-only access to imgbuild.scclabs.dev resources.
 # This role is intended for users who need visibility into these resources
 # without permissions to modify them. It is ideal for monitoring purposes and limited-access viewing.
 
@@ -9,21 +9,21 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
   labels:
-    app.kubernetes.io/name: imagebuild
+    app.kubernetes.io/name: imgbuild
     app.kubernetes.io/managed-by: kustomize
-  name: imagebuild-viewer-role
+  name: imgbuild-viewer-role
 rules:
 - apiGroups:
-  - imagebuild.wutz.dev
+  - imgbuild.scclabs.dev
   resources:
-  - imagebuilds
+  - imgbuilds
   verbs:
   - get
   - list
   - watch
 - apiGroups:
-  - imagebuild.wutz.dev
+  - imgbuild.scclabs.dev
   resources:
-  - imagebuilds/status
+  - imgbuilds/status
   verbs:
   - get

@@ -53,7 +53,7 @@ rules:
   - list
   - watch
 - apiGroups:
-  - imagebuild.wutz.dev
+  - imgbuild.scclabs.dev
   resources:
   - imagebuilds
   verbs:
@@ -63,13 +63,13 @@ rules:
   - update
   - watch
 - apiGroups:
-  - imagebuild.wutz.dev
+  - imgbuild.scclabs.dev
   resources:
   - imagebuilds/finalizers
   verbs:
   - update
 - apiGroups:
-  - imagebuild.wutz.dev
+  - imgbuild.scclabs.dev
   resources:
   - imagebuilds/status
   verbs:

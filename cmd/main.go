@@ -37,9 +37,9 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
-	imagebuildv1alpha1 "github.com/wutz/imagebuild/api/v1alpha1"
-	"github.com/wutz/imagebuild/internal/controller"
-	"github.com/wutz/imagebuild/pkg/imagebuild"
+	imgbuildv1alpha1 "github.com/scclabs/imgbuild/api/v1alpha1"
+	"github.com/scclabs/imgbuild/internal/controller"
+	"github.com/scclabs/imgbuild/pkg/imagebuild"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -51,7 +51,7 @@ var (
 func init() {
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 
-	utilruntime.Must(imagebuildv1alpha1.AddToScheme(scheme))
+	utilruntime.Must(imgbuildv1alpha1.AddToScheme(scheme))
 	// +kubebuilder:scaffold:scheme
 }
 
@@ -216,7 +216,7 @@ func main() {
 		WebhookServer:          webhookServer,
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,
-		LeaderElectionID:       "c6d90216.wutz.dev",
+		LeaderElectionID:       "imgbuild.scclabs.dev",
 		// LeaderElectionReleaseOnCancel defines if the leader should step down voluntarily
 		// when the Manager ends. This requires the binary to immediately end when the
 		// Manager is stopped, otherwise, this setting is unsafe. Setting this significantly
@@ -239,7 +239,7 @@ func main() {
 		APIReader: mgr.GetAPIReader(),
 		Config:    buildConfig,
 	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "Failed to create controller", "controller", "imagebuild")
+		setupLog.Error(err, "Failed to create controller", "controller", "imgbuild")
 		os.Exit(1)
 	}
 	// +kubebuilder:scaffold:builder

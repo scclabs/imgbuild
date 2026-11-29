@@ -1,7 +1,7 @@
 # Default values for imagebuild.
 
 image:
-  repository: ghcr.io/wutz/imagebuild
+  repository: ghcr.io/scclabs/imgbuild
   # Defaults to the chart appVersion.
   tag: ""
   pullPolicy: IfNotPresent
@@ -44,7 +44,7 @@ config:
   gitImage: alpine/git:v2.54.0
   # The Localhost seccomp profile of the build pods, relative to the seccomp
   # directory of the kubelet. It must exist on every node a build can run on.
-  seccompProfile: operator/imagebuild.json
+  seccompProfile: operator/imgbuild.json
   # Mirrors the builds pull from, by registry domain. Pushes are not affected.
   # registryMirrors:
   #   docker.io: mirror.example.com/docker.io
@@ -58,4 +58,4 @@ seccompProfile:
   install: false
   # The name of the SeccompProfile. The file on the nodes is named after it, so it
   # has to match config.seccompProfile.
-  name: imagebuild
+  name: imgbuild

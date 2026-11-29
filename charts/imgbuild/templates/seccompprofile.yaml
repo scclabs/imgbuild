@@ -6,7 +6,7 @@ kind: SeccompProfile
 metadata:
   name: {{ .Values.seccompProfile.name }}
   labels:
-    {{- include "imagebuild.labels" . | nindent 4 }}
+    {{- include "imgbuild.labels" . | nindent 4 }}
 spec:
-  {{- .Files.Get "files/seccomp/imagebuild.json" | nindent 2 }}
+  {{- .Files.Get "files/seccomp/imgbuild.json" | nindent 2 }}
 {{- end }}

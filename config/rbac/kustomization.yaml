@@ -22,7 +22,7 @@ resources:
 # default, aiding admins in cluster management. Those roles are
 # not used by the imagebuild itself. You can comment the following lines
 # if you do not want those helpers be installed with your Project.
-- imagebuild_admin_role.yaml
-- imagebuild_editor_role.yaml
-- imagebuild_viewer_role.yaml
+- imgbuild_admin_role.yaml
+- imgbuild_editor_role.yaml
+- imgbuild_viewer_role.yaml
 
