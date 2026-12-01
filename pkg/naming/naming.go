@@ -27,6 +27,10 @@ const (
 	// LabelImageBuild is set on the Job, the pods and the Dockerfile ConfigMap of
 	// an ImageBuild (value = ImageBuild name).
 	LabelImageBuild = "imgbuild.scclabs.dev/image-build"
+	// LabelPullSecret marks a kubernetes.io/dockerconfigjson Secret in a project
+	// namespace whose pull credentials are merged into BuildKit's runtime Docker
+	// config so builds can pull private base images (value = "true").
+	LabelPullSecret = "imgbuild.scclabs.dev/pull-secret"
 	// LabelMemberBinding marks the RoleBindings the operator copies into a build
 	// namespace for the members of its project.
 	LabelMemberBinding = "imgbuild.scclabs.dev/member-binding"
@@ -63,6 +67,10 @@ func ProjectOfBuildNamespace(buildNamespace string) string {
 
 // MemberBinding is the build-namespace RoleBinding of a project member.
 func MemberBinding(member string) string { return "imgbuild-member-" + member }
+
+// BuildRegistrySecret is the per-build runtime Docker config Secret created in
+// the build namespace for one ImageBuild.
+func BuildRegistrySecret(buildName string) string { return buildName + "-registry" }
 
 // WorkspaceOfNamespace resolves the workspace or project identifier for ns,
 // falling back to ns.Name so builds also run in unlabeled standalone namespaces.

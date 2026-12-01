@@ -146,8 +146,8 @@ var _ = Describe("ImageBuild controller", Ordered, func() {
 			Expect(rb.Subjects[0].Name).To(Equal(ibProject + "." + member))
 		}
 
-		// The registry credentials are copied in for the builds to push with.
-		Eventually(get(&corev1.Secret{}, ibBuildNS, naming.RegistrySecretName), timeout, interval).Should(Succeed())
+		// The per-build runtime registry credentials are created in the build namespace.
+		Eventually(get(&corev1.Secret{}, ibBuildNS, naming.BuildRegistrySecret("app")), timeout, interval).Should(Succeed())
 
 		job := &batchv1.Job{}
 		Eventually(get(job, ibBuildNS, "app"), timeout, interval).Should(Succeed())
@@ -254,13 +254,16 @@ var _ = Describe("ImageBuild controller", Ordered, func() {
 		Expect(apierrors.IsNotFound(get(&batchv1.Job{}, ibBuildNS, "a.b")())).To(BeTrue())
 	})
 
-	It("deletes the Job and the Dockerfile ConfigMap with the ImageBuild", func() {
+	It("deletes the Job, the Dockerfile ConfigMap and the runtime registry Secret with the ImageBuild", func() {
 		Expect(k8sClient.Delete(ctx, getImageBuild("app"))).To(Succeed())
 
 		Eventually(func() bool { return apierrors.IsNotFound(get(&batchv1.Job{}, ibBuildNS, "app")()) },
 			timeout, interval).Should(BeTrue())
 		Eventually(func() bool { return apierrors.IsNotFound(get(&corev1.ConfigMap{}, ibBuildNS, "app")()) },
 			timeout, interval).Should(BeTrue())
+		Eventually(func() bool {
+			return apierrors.IsNotFound(get(&corev1.Secret{}, ibBuildNS, naming.BuildRegistrySecret("app"))())
+		}, timeout, interval).Should(BeTrue())
 		Eventually(func() bool { return apierrors.IsNotFound(get(&v1.ImageBuild{}, ibNS, "app")()) },
 			timeout, interval).Should(BeTrue())
 	})
@@ -354,5 +357,72 @@ var _ = Describe("ImageBuild controller", Ordered, func() {
 		job := &batchv1.Job{}
 		Eventually(get(job, v2BuildNS, "v2-build"), timeout, interval).Should(Succeed())
 		Expect(job.Labels[naming.LabelWorkspace]).To(Equal("team-v2"))
+	})
+
+	It("reads push credentials directly from the build namespace and merges external pull secrets", func() {
+		const isoNS = "ws-isolated"
+		const isoBuildNS = "ws-isolated-build"
+
+		Expect(k8sClient.Create(ctx, &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   isoNS,
+				Labels: map[string]string{naming.LabelWorkspace: "isolated"},
+			},
+		})).To(Succeed())
+		// Pre-create build namespace with push Secret provisioned directly by workspace operator
+		// (no push Secret exists in the business namespace isoNS).
+		Expect(k8sClient.Create(ctx, &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{Name: isoBuildNS},
+		})).To(Succeed())
+		Expect(k8sClient.Create(ctx, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: naming.RegistrySecretName, Namespace: isoBuildNS},
+			Type:       corev1.SecretTypeDockerConfigJson,
+			Data: map[string][]byte{
+				corev1.DockerConfigJsonKey: []byte(`{"auths":{"cr.example.com:7443":{"auth":"cHVzaA=="}}}`),
+			},
+		})).To(Succeed())
+		// External pull Secret in business namespace with both a new registry and a colliding host.
+		Expect(k8sClient.Create(ctx, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "ext-ghcr-pull",
+				Namespace: isoNS,
+				Labels:    map[string]string{naming.LabelPullSecret: "true"},
+			},
+			Type: corev1.SecretTypeDockerConfigJson,
+			Data: map[string][]byte{
+				corev1.DockerConfigJsonKey: []byte(`{"auths":{"ghcr.io":{"auth":"cHVsbA=="},"cr.example.com:7443":{"auth":"bG93"}}}`),
+			},
+		})).To(Succeed())
+
+		b := &v1.ImageBuild{
+			ObjectMeta: metav1.ObjectMeta{Name: "iso-build", Namespace: isoNS},
+			Spec: v1.ImageBuildSpec{
+				Source:      v1.ImageBuildSource{Dockerfile: "FROM ghcr.io/org/base:v1\n"},
+				Destination: v1.ImageBuildDestination{Repository: "svc/app", Tags: []v1.ImageBuildTag{"v1"}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, b)).To(Succeed())
+
+		job := &batchv1.Job{}
+		Eventually(get(job, isoBuildNS, "iso-build"), timeout, interval).Should(Succeed())
+
+		var mountedSecret string
+		for _, v := range job.Spec.Template.Spec.Volumes {
+			if v.Secret != nil {
+				mountedSecret = v.Secret.SecretName
+			}
+		}
+		Expect(mountedSecret).To(Equal(naming.BuildRegistrySecret("iso-build")))
+
+		runtimeSec := &corev1.Secret{}
+		Expect(get(runtimeSec, isoBuildNS, naming.BuildRegistrySecret("iso-build"))()).To(Succeed())
+		cfg := string(runtimeSec.Data[corev1.DockerConfigJsonKey])
+		Expect(cfg).To(ContainSubstring(`"ghcr.io":{"auth":"cHVsbA=="}`))
+		Expect(cfg).To(ContainSubstring(`"cr.example.com:7443":{"auth":"cHVzaA=="}`))
+
+		// Ensure the workspace operator's push Secret in isoBuildNS was not modified.
+		origPush := &corev1.Secret{}
+		Expect(get(origPush, isoBuildNS, naming.RegistrySecretName)()).To(Succeed())
+		Expect(string(origPush.Data[corev1.DockerConfigJsonKey])).NotTo(ContainSubstring("ghcr.io"))
 	})
 })

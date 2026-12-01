@@ -141,8 +141,11 @@ type Options struct {
 	Project string
 	// HarborProject is the registry project, the project namespace.
 	HarborProject string
-	Spec          v1.ImageBuildSpec
-	Config        Config
+	// RegistrySecretName is the Secret in Namespace mounted as DOCKER_CONFIG.
+	// When empty, naming.RegistrySecretName is used.
+	RegistrySecretName string
+	Spec               v1.ImageBuildSpec
+	Config             Config
 }
 
 // Validate reports whether the build can run. The CRD checks the shape of the
@@ -307,10 +310,14 @@ func Job(o Options) (*batchv1.Job, error) {
 		{Name: volSrc, MountPath: workspaceSrc},
 		{Name: volRegistry, MountPath: dockerConfigDir, ReadOnly: true},
 	}
+	registrySecretName := o.RegistrySecretName
+	if registrySecretName == "" {
+		registrySecretName = naming.RegistrySecretName
+	}
 	volumes := []corev1.Volume{
 		{Name: volSrc, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
 		{Name: volRegistry, VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
-			SecretName: naming.RegistrySecretName,
+			SecretName: registrySecretName,
 			Items:      []corev1.KeyToPath{{Key: corev1.DockerConfigJsonKey, Path: "config.json"}},
 		}}},
 	}

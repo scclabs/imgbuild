@@ -17,8 +17,10 @@ limitations under the License.
 package controller
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -31,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -54,6 +57,8 @@ const (
 	fieldOwner = "imgbuild"
 	// podSecurityEnforce is the label that sets the Pod Security level of a namespace.
 	podSecurityEnforce = "pod-security.kubernetes.io/enforce"
+	// labelTrue is the string value used for boolean Kubernetes labels.
+	labelTrue = "true"
 )
 
 // ImageBuildReconciler builds the images of ImageBuilds with a Job in the build
@@ -62,6 +67,8 @@ type ImageBuildReconciler struct {
 	client.Client
 	// APIReader reads objects outside the label-filtered cache.
 	APIReader client.Reader
+	// Recorder emits Kubernetes events for ImageBuild lifecycle and deprecation notices.
+	Recorder events.EventRecorder
 	// Config is the registry and builder images the operator runs with.
 	Config imagebuild.Config
 }
@@ -75,6 +82,7 @@ type ImageBuildReconciler struct {
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=rolebindings,verbs=get;list;watch;create;update;patch;delete
 
 func (r *ImageBuildReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -169,14 +177,14 @@ func (r *ImageBuildReconciler) startBuild(ctx context.Context, b *v1.ImageBuild,
 	if err := r.ensureBuildNamespace(ctx, b.Namespace, opts.Namespace, opts.Project); err != nil {
 		return ctrl.Result{}, err
 	}
-	// The copy is made per build so a rotated robot secret reaches new builds.
-	found, err := copyRegistrySecret(ctx, r.Client, r.APIReader, b.Namespace, opts.Namespace, b.Spec.Destination.CredentialsSecretRef)
+	secretName, found, err := r.prepareRegistrySecret(ctx, b, opts)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 	if !found {
 		return waitBuild(b, "waiting for the registry credentials")
 	}
+	opts.RegistrySecretName = secretName
 	if cm := imagebuild.DockerfileConfigMap(opts); cm != nil {
 		if err := apply(ctx, r.Client, cm); err != nil {
 			return ctrl.Result{}, err
@@ -236,7 +244,7 @@ func (r *ImageBuildReconciler) syncMemberBindings(ctx context.Context, projectNS
 					naming.LabelManagedBy:     naming.ManagedBy,
 					naming.LabelWorkspace:     project,
 					naming.LabelProject:       project,
-					naming.LabelMemberBinding: "true",
+					naming.LabelMemberBinding: labelTrue,
 				},
 			},
 			RoleRef:  rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: naming.BuildViewRole},
@@ -246,7 +254,7 @@ func (r *ImageBuildReconciler) syncMemberBindings(ctx context.Context, projectNS
 		}
 	}
 	stale := &rbacv1.RoleBindingList{}
-	if err := r.List(ctx, stale, client.InNamespace(bns), client.MatchingLabels{naming.LabelMemberBinding: "true"}); err != nil {
+	if err := r.List(ctx, stale, client.InNamespace(bns), client.MatchingLabels{naming.LabelMemberBinding: labelTrue}); err != nil {
 		return err
 	}
 	for i := range stale.Items {
@@ -362,53 +370,128 @@ func terminationMessage(pod *corev1.Pod) string {
 	return ""
 }
 
-// copyRegistrySecret copies the registry Secret of a namespace into its build
-// namespace. It reports false when no matching Secret exists yet.
-func copyRegistrySecret(
+// prepareRegistrySecret locates the push registry Secret (preferring the build
+// namespace over the deprecated project namespace fallback), merges any external
+// pull Secrets labeled imgbuild.scclabs.dev/pull-secret=true from the project
+// namespace, and writes a per-build runtime Secret in the build namespace.
+func (r *ImageBuildReconciler) prepareRegistrySecret(
 	ctx context.Context,
-	c client.Client,
-	reader client.Reader,
-	ns, bns, secretRef string,
-) (bool, error) {
+	b *v1.ImageBuild,
+	opts imagebuild.Options,
+) (string, bool, error) {
+	log := logf.FromContext(ctx)
 	candidates := []string{
 		naming.DefaultRegistrySecretName,
 		naming.RegistrySecretName,
 		naming.LegacyRegistrySecretName,
 	}
-	if name := strings.TrimSpace(secretRef); name != "" {
+	if name := strings.TrimSpace(b.Spec.Destination.CredentialsSecretRef); name != "" {
 		candidates = []string{name}
 	}
-	src := &corev1.Secret{}
-	found := false
+
+	pushSecret, found, err := findRegistrySecret(ctx, r.APIReader, opts.Namespace, candidates)
+	if err != nil {
+		return "", false, err
+	}
+	fromProjectNS := false
+	if !found {
+		pushSecret, found, err = findRegistrySecret(ctx, r.APIReader, b.Namespace, candidates)
+		if err != nil {
+			return "", false, err
+		}
+		if !found {
+			return "", false, nil
+		}
+		fromProjectNS = true
+		log.Info("Deprecated push registry secret in project namespace; provision it directly in the build namespace",
+			"imagebuild", b.Name, "namespace", b.Namespace, "secret", pushSecret.Name, "buildNamespace", opts.Namespace)
+		if r.Recorder != nil {
+			r.Recorder.Eventf(b, nil, corev1.EventTypeWarning, "DeprecatedPushSecretLocation", "Reconcile",
+				"Push registry Secret %s/%s should be provisioned in build namespace %s instead of the project namespace",
+				b.Namespace, pushSecret.Name, opts.Namespace)
+		}
+	}
+
+	pullSecrets := &corev1.SecretList{}
+	if err := r.APIReader.List(ctx, pullSecrets,
+		client.InNamespace(b.Namespace),
+		client.MatchingLabels{naming.LabelPullSecret: labelTrue},
+	); err != nil {
+		return "", false, err
+	}
+	slices.SortFunc(pullSecrets.Items, func(a, b corev1.Secret) int {
+		return cmp.Compare(a.Name, b.Name)
+	})
+	var pullCfgs [][]byte
+	for i := range pullSecrets.Items {
+		s := &pullSecrets.Items[i]
+		if fromProjectNS && s.Name == pushSecret.Name {
+			continue
+		}
+		if s.Type != corev1.SecretTypeDockerConfigJson {
+			continue
+		}
+		if raw := s.Data[corev1.DockerConfigJsonKey]; len(raw) > 0 {
+			pullCfgs = append(pullCfgs, raw)
+		}
+	}
+
+	merged, err := imagebuild.MergeDockerConfigJSON(pushSecret.Data[corev1.DockerConfigJsonKey], pullCfgs...)
+	if err != nil {
+		return "", false, err
+	}
+	secretName := naming.BuildRegistrySecret(b.Name)
+	data := map[string][]byte{corev1.DockerConfigJsonKey: merged}
+	if len(pullCfgs) == 0 && len(pushSecret.Data) > 0 {
+		data = pushSecret.Data
+	}
+	if err := apply(ctx, r.Client, &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      secretName,
+			Namespace: opts.Namespace,
+			Labels:    imagebuild.Labels(opts),
+		},
+		Type: pushSecret.Type,
+		Data: data,
+	}); err != nil {
+		return "", false, err
+	}
+	return secretName, true, nil
+}
+
+func findRegistrySecret(
+	ctx context.Context,
+	reader client.Reader,
+	ns string,
+	candidates []string,
+) (*corev1.Secret, bool, error) {
 	for _, name := range candidates {
-		err := reader.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, src)
+		s := &corev1.Secret{}
+		err := reader.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, s)
 		if apierrors.IsNotFound(err) {
 			continue
 		}
 		if err != nil {
-			return false, err
+			return nil, false, err
 		}
-		found = true
-		break
+		return s, true, nil
 	}
-	if !found {
-		return false, nil
-	}
-	return true, apply(ctx, c, &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: naming.RegistrySecretName, Namespace: bns, Labels: src.Labels},
-		Type:       src.Type,
-		Data:       src.Data,
-	})
+	return nil, false, nil
 }
 
-// deleteBuildObjects deletes the Job, with its pods, and the Dockerfile ConfigMap.
+// deleteBuildObjects deletes the Job, with its pods, the Dockerfile ConfigMap,
+// and the per-build runtime registry Secret.
 func (r *ImageBuildReconciler) deleteBuildObjects(ctx context.Context, name, bns string) error {
 	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: bns}}
 	if err := client.IgnoreNotFound(r.Delete(ctx, job, client.PropagationPolicy(metav1.DeletePropagationBackground))); err != nil {
 		return err
 	}
 	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: bns}}
-	return client.IgnoreNotFound(r.Delete(ctx, cm))
+	if err := client.IgnoreNotFound(r.Delete(ctx, cm)); err != nil {
+		return err
+	}
+	sec := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: naming.BuildRegistrySecret(name), Namespace: bns}}
+	return client.IgnoreNotFound(r.Delete(ctx, sec))
 }
 
 // apply server-side applies obj as the operator's field owner, taking over its fields.

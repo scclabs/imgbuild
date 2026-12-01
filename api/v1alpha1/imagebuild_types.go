@@ -85,7 +85,9 @@ type ImageBuildDestination struct {
 	// +kubebuilder:validation:MaxLength=256
 	Registry string `json:"registry,omitempty"`
 	// credentialsSecretRef optionally names the kubernetes.io/dockerconfigjson Secret
-	// in the build namespace used to push this image.
+	// used to push this image (for example to an external registry). The controller
+	// looks for it in the build namespace first, falling back to the ImageBuild's
+	// namespace for backwards compatibility.
 	// +optional
 	// +kubebuilder:validation:MaxLength=253
 	CredentialsSecretRef string `json:"credentialsSecretRef,omitempty"`

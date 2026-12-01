@@ -95,6 +95,7 @@ var _ = BeforeSuite(func() {
 	Expect((&ImageBuildReconciler{
 		Client:    mgr.GetClient(),
 		APIReader: mgr.GetAPIReader(),
+		Recorder:  mgr.GetEventRecorder("imgbuild"),
 		Config: imagebuild.Config{
 			BuilderImage: "moby/buildkit:v0.34.1-rootless",
 			GitImage:     "alpine/git:v2.54.0",
