@@ -237,6 +237,7 @@ func main() {
 	if err := (&controller.ImageBuildReconciler{
 		Client:    mgr.GetClient(),
 		APIReader: mgr.GetAPIReader(),
+		Recorder:  mgr.GetEventRecorder("imgbuild"),
 		Config:    buildConfig,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "imgbuild")

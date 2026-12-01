@@ -80,6 +80,10 @@ Chart 同时创建供 `workspace` 算子自动聚合的成员角色：`imgbuild-
 - Push 凭证按 `imgbuild-registry` → `workspace-registry` → `project-registry` 顺序自动查找（亦可由 `spec.destination.credentialsSecretRef` 显式指定）；
 - 带 workspace/project 标签且前缀为 `project-member-` 的成员角色绑定会自动只读投影至 `<namespace>-build` 隔离构建命名空间。
 
+## 设计文档
+
+- [训推平台镜像管理设计（Harbor 集成）](docs/design/image-management.md)
+
 ## 开发与校验
 
 ```sh
