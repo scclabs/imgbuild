@@ -75,7 +75,7 @@ func main() {
 	var probeAddr string
 	var secureMetrics bool
 	var enableHTTP2 bool
-	var registry, builderImage, gitImage string
+	var registry, registryProjectPrefix, builderImage, gitImage string
 	var registryInsecure bool
 	var seccompProfile string
 	var registryMirrors, excludeNodes stringList
@@ -100,6 +100,8 @@ func main() {
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
 	flag.StringVar(&registry, "registry", "", "The domain of the registry the builds push to. Builds fail without it.")
+	flag.StringVar(&registryProjectPrefix, "registry-project-prefix", "ws-",
+		"Prefix prepended to the namespace to form the default Harbor project name (matches workspace and kubeport).")
 	flag.BoolVar(&registryInsecure, "registry-insecure", false, "Push to the registry over plain HTTP.")
 	flag.StringVar(&seccompProfile, "seccomp-profile", imagebuild.DefaultSeccompProfile,
 		"The Localhost seccomp profile of the build pods, relative to the seccomp directory of the kubelet. "+
@@ -121,13 +123,14 @@ func main() {
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
 
 	buildConfig := imagebuild.Config{
-		BuilderImage:     builderImage,
-		GitImage:         gitImage,
-		Registry:         registry,
-		RegistryInsecure: registryInsecure,
-		SeccompProfile:   seccompProfile,
-		RegistryMirrors:  map[string]string{},
-		ExcludeNodes:     excludeNodes,
+		BuilderImage:          builderImage,
+		GitImage:              gitImage,
+		Registry:              registry,
+		RegistryProjectPrefix: registryProjectPrefix,
+		RegistryInsecure:      registryInsecure,
+		SeccompProfile:        seccompProfile,
+		RegistryMirrors:       map[string]string{},
+		ExcludeNodes:          excludeNodes,
 	}
 	for _, m := range registryMirrors {
 		host, mirror, ok := strings.Cut(m, "=")
