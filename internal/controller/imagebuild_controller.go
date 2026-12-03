@@ -150,7 +150,7 @@ func (r *ImageBuildReconciler) reconcileBuild(ctx context.Context, b *v1.ImageBu
 		Name:          b.Name,
 		Namespace:     bns,
 		Project:       project,
-		HarborProject: b.Namespace,
+		HarborProject: effectiveCfg.ProjectFor(b.Namespace, b.Spec.Destination),
 		Spec:          b.Spec,
 		Config:        effectiveCfg,
 	}

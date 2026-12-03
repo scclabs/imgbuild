@@ -85,6 +85,10 @@ type Config struct {
 	GitImage string
 	// Registry is the domain of the registry the image is pushed to.
 	Registry string
+	// RegistryProjectPrefix is prepended to the build namespace when forming the
+	// default Harbor project name (e.g. "ws-" maps "team-a" to "ws-team-a").
+	// Ignored when ImageBuild.spec.destination.registry overrides the default registry.
+	RegistryProjectPrefix string
 	// RegistryInsecure pushes over plain HTTP.
 	RegistryInsecure bool
 	// SeccompProfile is the Localhost seccomp profile of the build pods, relative
@@ -234,6 +238,16 @@ func layout(src v1.ImageBuildSource) (contextDir, dockerfileDir, dockerfileName 
 		return "", "", "", fmt.Errorf("dockerfilePath %q is not a file", src.Git.DockerfilePath)
 	}
 	return contextDir, path.Join(workspaceSrc, path.Dir(df)), path.Base(df), nil
+}
+
+// ProjectFor returns the Harbor project name for a build in namespace.
+// When dest.Registry overrides the operator's default registry, the Harbor
+// project prefix is not applied.
+func (c Config) ProjectFor(namespace string, dest v1.ImageBuildDestination) string {
+	if strings.TrimSpace(dest.Registry) != "" || c.RegistryProjectPrefix == "" {
+		return namespace
+	}
+	return strings.ToLower(c.RegistryProjectPrefix + namespace)
 }
 
 // ImageRefs returns the references the tags are pushed to in the registry project.

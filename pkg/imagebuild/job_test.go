@@ -135,6 +135,22 @@ func TestImageRefs(t *testing.T) {
 	}
 }
 
+func TestConfigProjectFor(t *testing.T) {
+	cfg := Config{Registry: "harbor.example.com", RegistryProjectPrefix: "ws-"}
+	if got := cfg.ProjectFor("team-a", dest("v1")); got != "ws-team-a" {
+		t.Fatalf("ProjectFor default registry = %q, want ws-team-a", got)
+	}
+	override := dest("v1")
+	override.Registry = "ghcr.io/scclabs"
+	if got := cfg.ProjectFor("team-a", override); got != "team-a" {
+		t.Fatalf("ProjectFor override registry = %q, want team-a", got)
+	}
+	noPrefix := Config{Registry: "harbor.example.com"}
+	if got := noPrefix.ProjectFor("team-a", dest("v1")); got != "team-a" {
+		t.Fatalf("ProjectFor empty prefix = %q, want team-a", got)
+	}
+}
+
 func TestOutputValue(t *testing.T) {
 	refs := []string{"r/p/a:v1", "r/p/a:latest"}
 	tests := []struct {

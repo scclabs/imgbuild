@@ -45,6 +45,7 @@ spec:
             - --health-probe-bind-address=:8081
             - --leader-elect={{ .Values.leaderElection }}
             - --registry={{ .Values.config.registry }}
+            - --registry-project-prefix={{ .Values.config.registryProjectPrefix }}
             - --registry-insecure={{ .Values.config.registryInsecure }}
             - --builder-image={{ .Values.config.builderImage }}
             - --git-image={{ .Values.config.gitImage }}
