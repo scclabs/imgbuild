@@ -86,7 +86,7 @@ type Config struct {
 	// Registry is the domain of the registry the image is pushed to.
 	Registry string
 	// RegistryProjectPrefix is prepended to the build namespace when forming the
-	// default Harbor project name (e.g. "ws-" maps "team-a" to "ws-team-a").
+	// default Harbor project name; empty means the project is the namespace name.
 	// Ignored when ImageBuild.spec.destination.registry overrides the default registry.
 	RegistryProjectPrefix string
 	// RegistryInsecure pushes over plain HTTP.
