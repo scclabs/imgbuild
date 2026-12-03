@@ -182,7 +182,7 @@ undeploy: kustomize ## Undeploy controller from the K8s cluster specified in ~/.
 
 HELM ?= helm
 CHART_DIR ?= charts/imgbuild
-CHART_VERSION ?= 0.1.0
+CHART_VERSION ?= $(shell awk '/^version:/ {print $$2; exit}' $(CHART_DIR)/Chart.yaml)
 CHART_REPO ?= oci://ghcr.io/scclabs/charts
 
 .PHONY: helm-lint
