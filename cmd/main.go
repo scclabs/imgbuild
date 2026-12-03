@@ -100,8 +100,9 @@ func main() {
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
 	flag.StringVar(&registry, "registry", "", "The domain of the registry the builds push to. Builds fail without it.")
-	flag.StringVar(&registryProjectPrefix, "registry-project-prefix", "ws-",
-		"Prefix prepended to the namespace to form the default Harbor project name (matches workspace and kubeport).")
+	flag.StringVar(&registryProjectPrefix, "registry-project-prefix", "",
+		"Optional prefix prepended to the namespace to form the default Harbor project name. "+
+			"Empty (default) pushes to the project named after the namespace, matching workspace's 1:1 projects.")
 	flag.BoolVar(&registryInsecure, "registry-insecure", false, "Push to the registry over plain HTTP.")
 	flag.StringVar(&seccompProfile, "seccomp-profile", imagebuild.DefaultSeccompProfile,
 		"The Localhost seccomp profile of the build pods, relative to the seccomp directory of the kubelet. "+
