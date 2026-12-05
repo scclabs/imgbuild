@@ -1,6 +1,6 @@
 # ImgBuild（`imgbuild`）— 开发与 Agent 指南
 
-`imgbuild` 是基于无根 BuildKit（Rootless BuildKit）在 Kubernetes 集群内执行镜像构建并推送至 OCI 仓库的算子（`imgbuild.scclabs.dev/v1alpha1`：`ImageBuild`）。完整架构、配置与运维说明见 [README.md](README.md)。
+`imgbuild` 是基于无根 BuildKit（Rootless BuildKit）在 Kubernetes 集群内执行镜像构建并推送至 OCI 仓库的算子（`imgbuild.scclabs.dev/v1alpha1`：`ImageBuild`）。完整架构、配置与运维说明见 [README.md](./README.md) 及 [docs/](./docs/)。
 
 ## 硬性规则
 
