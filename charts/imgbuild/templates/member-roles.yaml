@@ -12,7 +12,7 @@ rules:
 - apiGroups:
   - imgbuild.scclabs.dev
   resources:
-  - imgbuilds
+  - imagebuilds
   verbs:
   - create
   - delete
@@ -21,6 +21,12 @@ rules:
   - patch
   - update
   - watch
+- apiGroups:
+  - imgbuild.scclabs.dev
+  resources:
+  - imagebuilds/status
+  verbs:
+  - get
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -33,11 +39,17 @@ rules:
 - apiGroups:
   - imgbuild.scclabs.dev
   resources:
-  - imgbuilds
+  - imagebuilds
   verbs:
   - get
   - list
   - watch
+- apiGroups:
+  - imgbuild.scclabs.dev
+  resources:
+  - imagebuilds/status
+  verbs:
+  - get
 ---
 # Bound to the members of a project in its build namespace. It reads the Jobs,
 # pods and logs of the builds; the registry credentials stay out of reach.
