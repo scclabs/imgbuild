@@ -16,7 +16,7 @@ rules:
 - apiGroups:
   - imgbuild.scclabs.dev
   resources:
-  - imgbuilds
+  - imagebuilds
   verbs:
   - create
   - delete
@@ -28,6 +28,6 @@ rules:
 - apiGroups:
   - imgbuild.scclabs.dev
   resources:
-  - imgbuilds/status
+  - imagebuilds/status
   verbs:
   - get

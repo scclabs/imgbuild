@@ -16,12 +16,12 @@ rules:
 - apiGroups:
   - imgbuild.scclabs.dev
   resources:
-  - imgbuilds
+  - imagebuilds
   verbs:
   - '*'
 - apiGroups:
   - imgbuild.scclabs.dev
   resources:
-  - imgbuilds/status
+  - imagebuilds/status
   verbs:
   - get
