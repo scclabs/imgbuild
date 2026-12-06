@@ -10,14 +10,14 @@ import (
 // push dockerconfigjson payload. Pull credentials are applied first and push
 // credentials overlay them so push auth always wins on registry host collisions.
 // Non-auth top-level fields from pushCfg (such as credHelpers) are preserved.
+// Error messages intentionally omit secret payload bytes to prevent credential leakage.
 func MergeDockerConfigJSON(pushCfg []byte, pullCfgs ...[]byte) ([]byte, error) {
-	if len(pullCfgs) == 0 {
-		return pushCfg, nil
-	}
-
 	root, pushAuths, err := parseDockerConfig(pushCfg)
 	if err != nil {
 		return nil, fmt.Errorf("parse push dockerconfigjson: %w", err)
+	}
+	if len(pullCfgs) == 0 {
+		return pushCfg, nil
 	}
 
 	mergedAuths := make(map[string]any, len(pushAuths))
@@ -42,9 +42,12 @@ func MergeDockerConfigJSON(pushCfg []byte, pullCfgs ...[]byte) ([]byte, error) {
 }
 
 func parseDockerConfig(raw []byte) (map[string]any, map[string]any, error) {
+	if len(raw) == 0 {
+		return nil, nil, fmt.Errorf("empty dockerconfigjson")
+	}
 	var root map[string]any
 	if err := json.Unmarshal(raw, &root); err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("invalid JSON payload")
 	}
 	if root == nil {
 		root = map[string]any{}

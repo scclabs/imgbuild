@@ -47,7 +47,8 @@ config:
 |---|---|---|
 | `image.repository` / `image.tag` / `image.pullPolicy` | `ghcr.io/scclabs/imgbuild` / Chart `appVersion` / `IfNotPresent` | 算子镜像 |
 | `replicas` | `1` | 算子副本数 |
-| `leaderElection` | `false` | `--leader-elect` |
+| `leaderElection` | `false` | `--leader-elect`（开启时自动安装选主 `Role`/`RoleBinding`） |
+| `maxConcurrentReconciles` | `16` | `--max-concurrent-reconciles`，并发调谐工作协程数 |
 | `extraArgs` | `[]` | 追加的算子命令行参数 |
 | `config.registry` | `""` | 默认推送仓库域名（如 `harbor.example.com`） |
 | `config.registryProjectPrefix` | `""` | 默认仓库项目前缀；空字符串表示与命名空间同名（1:1 对应 `workspace` 算子创建的项目），兼容旧集群可设为 `ws-` |
@@ -75,6 +76,7 @@ config:
 | `--registry-mirror` | — | 可重复，格式 `host=mirror` |
 | `--exclude-node` | — | 可重复，禁止调度构建 Pod 的节点名 |
 | `--leader-elect` | `false` | 选主开关 |
+| `--max-concurrent-reconciles` | `16` | 并发调谐工作协程数 |
 | `--health-probe-bind-address` | `:8081` | `/healthz`、`/readyz` |
 | `--metrics-bind-address` | `0` | 指标服务地址 |
 | `--metrics-secure` | `true` | 指标走 HTTPS |

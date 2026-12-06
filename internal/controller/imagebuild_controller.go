@@ -28,16 +28,22 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlcontroller "sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -59,6 +65,15 @@ const (
 	podSecurityEnforce = "pod-security.kubernetes.io/enforce"
 	// labelTrue is the string value used for boolean Kubernetes labels.
 	labelTrue = "true"
+	// DefaultMaxConcurrentReconciles is the default worker concurrency for ImageBuildReconciler.
+	DefaultMaxConcurrentReconciles = 16
+
+	lastAppliedAnnotation = "kubectl.kubernetes.io/last-applied-configuration"
+
+	indexPodBuildKey        = "imgbuild.scclabs.dev/pod-build-key"
+	indexImageBuildActiveNS = "imgbuild.scclabs.dev/active-namespace"
+	indexProjectMemberRBNS  = "imgbuild.scclabs.dev/project-member-ns"
+	indexBuildMemberRBNS    = "imgbuild.scclabs.dev/build-member-ns"
 )
 
 // ImageBuildReconciler builds the images of ImageBuilds with a Job in the build
@@ -71,6 +86,8 @@ type ImageBuildReconciler struct {
 	Recorder events.EventRecorder
 	// Config is the registry and builder images the operator runs with.
 	Config imagebuild.Config
+	// MaxConcurrentReconciles configures controller worker concurrency.
+	MaxConcurrentReconciles int
 }
 
 // +kubebuilder:rbac:groups=imgbuild.scclabs.dev,resources=imagebuilds,verbs=get;list;watch;update;patch
@@ -78,10 +95,9 @@ type ImageBuildReconciler struct {
 // +kubebuilder:rbac:groups=imgbuild.scclabs.dev,resources=imagebuilds/finalizers,verbs=update
 // +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
-// +kubebuilder:rbac:groups="",resources=pods/log,verbs=get
-// +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch;create;update;patch
-// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;create;update;patch
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;create;update;patch;delete
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=rolebindings,verbs=get;list;watch;create;update;patch;delete
 
@@ -109,32 +125,49 @@ func (r *ImageBuildReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			return ctrl.Result{}, err
 		}
 	}
+	if isTerminalPhase(b.Status.Phase) {
+		return ctrl.Result{}, nil
+	}
 
-	orig := b.DeepCopy()
+	origStatus := b.Status.DeepCopy()
 	res, err := r.reconcileBuild(ctx, b, bns)
 	if err != nil {
 		return res, err
 	}
-	if err := r.Status().Patch(ctx, b, client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{})); err != nil {
-		return ctrl.Result{}, err
-	}
-	if b.Status.Phase != orig.Status.Phase {
-		log.Info("Image build changed phase", "imagebuild", b.Name, "phase", b.Status.Phase)
+	if !equality.Semantic.DeepEqual(*origStatus, b.Status) {
+		patchBase := b.DeepCopy()
+		patchBase.Status = *origStatus
+		if err := r.Status().Patch(ctx, b, client.MergeFromWithOptions(patchBase, client.MergeFromWithOptimisticLock{})); err != nil {
+			return ctrl.Result{}, err
+		}
+		if b.Status.Phase != origStatus.Phase {
+			log.Info("Image build changed phase", "imagebuild", b.Name, "phase", b.Status.Phase)
+		}
 	}
 	return res, nil
 }
 
+func isTerminalPhase(p v1.ImageBuildPhase) bool {
+	return p == v1.ImageBuildSucceeded || p == v1.ImageBuildFailed
+}
+
 // reconcileBuild starts the Job of the build once and then maps its state to the status.
 func (r *ImageBuildReconciler) reconcileBuild(ctx context.Context, b *v1.ImageBuild, bns string) (ctrl.Result, error) {
-	if b.Status.Phase == v1.ImageBuildSucceeded || b.Status.Phase == v1.ImageBuildFailed {
+	if isTerminalPhase(b.Status.Phase) {
+		return ctrl.Result{}, nil
+	}
+	if strings.HasSuffix(b.Namespace, naming.BuildNamespaceSuffix) {
+		failBuild(b, "ImageBuild cannot run inside a build namespace")
 		return ctrl.Result{}, nil
 	}
 	effectiveCfg := r.Config
-	if reg := strings.TrimRight(strings.TrimSpace(b.Spec.Destination.Registry), "/"); reg != "" {
-		effectiveCfg.Registry = reg
-	}
+	effectiveCfg.Registry = effectiveCfg.EffectiveRegistry(b.Spec.Destination)
 	if effectiveCfg.Registry == "" {
 		failBuild(b, "the operator has no image registry configured")
+		return ctrl.Result{}, nil
+	}
+	if err := effectiveCfg.Validate(); err != nil {
+		failBuild(b, err.Error())
 		return ctrl.Result{}, nil
 	}
 	if err := imagebuild.Validate(b.Name, b.Spec); err != nil {
@@ -165,6 +198,9 @@ func (r *ImageBuildReconciler) reconcileBuild(ctx context.Context, b *v1.ImageBu
 	case apierrors.IsNotFound(err):
 		return r.startBuild(ctx, b, opts)
 	case err != nil:
+		return ctrl.Result{}, err
+	}
+	if err := r.syncMemberBindings(ctx, b.Namespace, bns, project); err != nil {
 		return ctrl.Result{}, err
 	}
 	r.observeBuild(ctx, b, job, opts)
@@ -208,15 +244,26 @@ func (r *ImageBuildReconciler) startBuild(ctx context.Context, b *v1.ImageBuild,
 // the baseline Pod Security level: the build pods use a Localhost seccomp profile,
 // which baseline accepts.
 func (r *ImageBuildReconciler) ensureBuildNamespace(ctx context.Context, projectNS, bns, project string) error {
-	if err := apply(ctx, r.Client, &corev1.Namespace{
-		ObjectMeta: metav1.ObjectMeta{Name: bns, Labels: map[string]string{
-			naming.LabelManagedBy: naming.ManagedBy,
-			naming.LabelWorkspace: project,
-			naming.LabelProject:   project,
-			podSecurityEnforce:    "baseline",
-		}},
-	}); err != nil {
+	existing := &corev1.Namespace{}
+	err := r.APIReader.Get(ctx, types.NamespacedName{Name: bns}, existing)
+	if err != nil && !apierrors.IsNotFound(err) {
 		return err
+	}
+	if apierrors.IsNotFound(err) ||
+		existing.Labels[naming.LabelManagedBy] != naming.ManagedBy ||
+		existing.Labels[naming.LabelWorkspace] != project ||
+		existing.Labels[naming.LabelProject] != project ||
+		existing.Labels[podSecurityEnforce] != "baseline" {
+		if err := apply(ctx, r.Client, &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{Name: bns, Labels: map[string]string{
+				naming.LabelManagedBy: naming.ManagedBy,
+				naming.LabelWorkspace: project,
+				naming.LabelProject:   project,
+				podSecurityEnforce:    "baseline",
+			}},
+		}); err != nil {
+			return err
+		}
 	}
 	return r.syncMemberBindings(ctx, projectNS, bns, project)
 }
@@ -225,18 +272,32 @@ func (r *ImageBuildReconciler) ensureBuildNamespace(ctx context.Context, project
 // build namespace, and deletes the bindings of members that are gone.
 func (r *ImageBuildReconciler) syncMemberBindings(ctx context.Context, projectNS, bns, project string) error {
 	rbs := &rbacv1.RoleBindingList{}
-	if err := r.APIReader.List(ctx, rbs, client.InNamespace(projectNS)); err != nil {
+	if err := r.List(ctx, rbs, client.MatchingFields{indexProjectMemberRBNS: projectNS}); err != nil {
 		return err
 	}
-	want := map[string]bool{}
-	for _, rb := range rbs.Items {
+	existingList := &rbacv1.RoleBindingList{}
+	if err := r.List(ctx, existingList, client.MatchingFields{indexBuildMemberRBNS: bns}); err != nil {
+		return err
+	}
+	existingByName := make(map[string]*rbacv1.RoleBinding, len(existingList.Items))
+	for i := range existingList.Items {
+		rb := &existingList.Items[i]
+		existingByName[rb.Name] = rb
+	}
+
+	want := make(map[string]struct{}, len(rbs.Items))
+	for i := range rbs.Items {
+		rb := &rbs.Items[i]
 		ws := rb.Labels[naming.LabelWorkspace]
 		proj := rb.Labels[naming.LabelProject]
 		if !strings.HasPrefix(rb.Name, naming.ProjectMemberBindingPrefix) || (ws != project && proj != project) {
 			continue
 		}
 		name := naming.MemberBinding(strings.TrimPrefix(rb.Name, naming.ProjectMemberBindingPrefix))
-		want[name] = true
+		want[name] = struct{}{}
+		if cur := existingByName[name]; cur != nil && memberBindingMatches(cur, project, rb.Subjects) {
+			continue
+		}
 		if err := apply(ctx, r.Client, &rbacv1.RoleBinding{
 			ObjectMeta: metav1.ObjectMeta{
 				Name: name, Namespace: bns,
@@ -253,18 +314,23 @@ func (r *ImageBuildReconciler) syncMemberBindings(ctx context.Context, projectNS
 			return err
 		}
 	}
-	stale := &rbacv1.RoleBindingList{}
-	if err := r.List(ctx, stale, client.InNamespace(bns), client.MatchingLabels{naming.LabelMemberBinding: labelTrue}); err != nil {
-		return err
-	}
-	for i := range stale.Items {
-		if rb := &stale.Items[i]; !want[rb.Name] {
+	for name, rb := range existingByName {
+		if _, ok := want[name]; !ok {
 			if err := client.IgnoreNotFound(r.Delete(ctx, rb)); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+func memberBindingMatches(rb *rbacv1.RoleBinding, project string, subjects []rbacv1.Subject) bool {
+	return rb.Labels[naming.LabelManagedBy] == naming.ManagedBy &&
+		rb.Labels[naming.LabelWorkspace] == project &&
+		rb.Labels[naming.LabelProject] == project &&
+		rb.Labels[naming.LabelMemberBinding] == labelTrue &&
+		rb.RoleRef == (rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: naming.BuildViewRole}) &&
+		slices.Equal(rb.Subjects, subjects)
 }
 
 // observeBuild maps the Job, and the pod it ran, to the phase of the build.
@@ -339,7 +405,7 @@ func startProblem(pod *corev1.Pod) string {
 // buildPod returns the newest pod of the build, or nil when there is none.
 func (r *ImageBuildReconciler) buildPod(ctx context.Context, bns, name string) (*corev1.Pod, error) {
 	pods := &corev1.PodList{}
-	if err := r.List(ctx, pods, client.InNamespace(bns), client.MatchingLabels{naming.LabelImageBuild: name}); err != nil {
+	if err := r.List(ctx, pods, client.MatchingFields{indexPodBuildKey: podBuildKey(bns, name)}); err != nil {
 		return nil, err
 	}
 	var newest *corev1.Pod
@@ -442,16 +508,13 @@ func (r *ImageBuildReconciler) prepareRegistrySecret(
 	}
 	secretName := naming.BuildRegistrySecret(b.Name)
 	data := map[string][]byte{corev1.DockerConfigJsonKey: merged}
-	if len(pullCfgs) == 0 && len(pushSecret.Data) > 0 {
-		data = pushSecret.Data
-	}
 	if err := apply(ctx, r.Client, &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      secretName,
 			Namespace: opts.Namespace,
 			Labels:    imagebuild.Labels(opts),
 		},
-		Type: pushSecret.Type,
+		Type: corev1.SecretTypeDockerConfigJson,
 		Data: data,
 	}); err != nil {
 		return "", false, err
@@ -473,6 +536,13 @@ func findRegistrySecret(
 		}
 		if err != nil {
 			return nil, false, err
+		}
+		// Never allow referencing another build's per-build runtime Secret or a non-dockerconfigjson Secret.
+		if s.Labels[naming.LabelImageBuild] != "" {
+			continue
+		}
+		if s.Type != corev1.SecretTypeDockerConfigJson || len(s.Data[corev1.DockerConfigJsonKey]) == 0 {
+			continue
 		}
 		return s, true, nil
 	}
@@ -532,8 +602,267 @@ func waitBuild(b *v1.ImageBuild, msg string) (ctrl.Result, error) {
 	return ctrl.Result{RequeueAfter: waitInterval}, nil
 }
 
+// CacheOptions returns controller-runtime cache options that restrict watches to
+// build-managed Jobs/Pods and strip heavy unused fields to minimize RSS at scale.
+func CacheOptions() cache.Options {
+	buildReq, err := labels.NewRequirement(naming.LabelImageBuild, selection.Exists, nil)
+	if err != nil {
+		panic(err)
+	}
+	buildSelector := labels.NewSelector().Add(*buildReq)
+	return cache.Options{
+		DefaultTransform: stripCommonMeta,
+		ByObject: map[client.Object]cache.ByObject{
+			&corev1.Pod{}: {
+				Label:     buildSelector,
+				Transform: transformPod,
+			},
+			&batchv1.Job{}: {
+				Label:     buildSelector,
+				Transform: transformJob,
+			},
+			&rbacv1.RoleBinding{}: {
+				Transform: transformRoleBinding,
+			},
+			&v1.ImageBuild{}: {
+				Transform: stripCommonMeta,
+			},
+		},
+	}
+}
+
+func stripCommonMeta(obj any) (any, error) {
+	if meta, ok := obj.(metav1.Object); ok {
+		meta.SetManagedFields(nil)
+		if ann := meta.GetAnnotations(); len(ann) > 0 {
+			delete(ann, lastAppliedAnnotation)
+			if len(ann) == 0 {
+				meta.SetAnnotations(nil)
+			}
+		}
+	}
+	return obj, nil
+}
+
+func transformPod(obj any) (any, error) {
+	pod, ok := obj.(*corev1.Pod)
+	if !ok {
+		return stripCommonMeta(obj)
+	}
+	pod.ManagedFields = nil
+	pod.Annotations = nil
+	pod.OwnerReferences = nil
+	pod.Finalizers = nil
+	pod.Spec = corev1.PodSpec{NodeName: pod.Spec.NodeName}
+	pod.Status = corev1.PodStatus{
+		InitContainerStatuses: trimContainerStatuses(pod.Status.InitContainerStatuses),
+		ContainerStatuses:     trimContainerStatuses(pod.Status.ContainerStatuses),
+	}
+	return pod, nil
+}
+
+func trimContainerStatuses(in []corev1.ContainerStatus) []corev1.ContainerStatus {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]corev1.ContainerStatus, len(in))
+	for i := range in {
+		out[i] = corev1.ContainerStatus{
+			Name:  in[i].Name,
+			State: in[i].State,
+		}
+	}
+	return out
+}
+
+func transformJob(obj any) (any, error) {
+	job, ok := obj.(*batchv1.Job)
+	if !ok {
+		return stripCommonMeta(obj)
+	}
+	job.ManagedFields = nil
+	job.Annotations = nil
+	job.OwnerReferences = nil
+	job.Finalizers = nil
+	job.Spec = batchv1.JobSpec{}
+	return job, nil
+}
+
+func transformRoleBinding(obj any) (any, error) {
+	rb, ok := obj.(*rbacv1.RoleBinding)
+	if !ok {
+		return stripCommonMeta(obj)
+	}
+	rb.ManagedFields = nil
+	rb.Annotations = nil
+	rb.OwnerReferences = nil
+	rb.Finalizers = nil
+	return rb, nil
+}
+
+func podBuildKey(namespace, buildName string) string {
+	return namespace + "/" + buildName
+}
+
+func isProjectMemberBinding(o client.Object) bool {
+	return strings.HasPrefix(o.GetName(), naming.ProjectMemberBindingPrefix) &&
+		(o.GetLabels()[naming.LabelWorkspace] != "" || o.GetLabels()[naming.LabelProject] != "")
+}
+
+// RegisterFieldIndexes registers all cache field indexes used by ImageBuildReconciler.
+func RegisterFieldIndexes(ctx context.Context, indexer client.FieldIndexer) error {
+	if err := indexer.IndexField(ctx, &corev1.Pod{}, indexPodBuildKey, func(o client.Object) []string {
+		name := o.GetLabels()[naming.LabelImageBuild]
+		if name == "" {
+			return nil
+		}
+		return []string{podBuildKey(o.GetNamespace(), name)}
+	}); err != nil {
+		return err
+	}
+	if err := indexer.IndexField(ctx, &v1.ImageBuild{}, indexImageBuildActiveNS, func(o client.Object) []string {
+		ib, ok := o.(*v1.ImageBuild)
+		if !ok || isTerminalPhase(ib.Status.Phase) {
+			return nil
+		}
+		return []string{ib.Namespace}
+	}); err != nil {
+		return err
+	}
+	if err := indexer.IndexField(ctx, &rbacv1.RoleBinding{}, indexProjectMemberRBNS, func(o client.Object) []string {
+		if !isProjectMemberBinding(o) {
+			return nil
+		}
+		return []string{o.GetNamespace()}
+	}); err != nil {
+		return err
+	}
+	return indexer.IndexField(ctx, &rbacv1.RoleBinding{}, indexBuildMemberRBNS, func(o client.Object) []string {
+		if o.GetLabels()[naming.LabelMemberBinding] != labelTrue {
+			return nil
+		}
+		return []string{o.GetNamespace()}
+	})
+}
+
+func hasBuildLabel(o client.Object) bool {
+	return o != nil && o.GetLabels()[naming.LabelImageBuild] != ""
+}
+
+func imageBuildPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return true },
+		DeleteFunc:  func(event.DeleteEvent) bool { return true },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if e.ObjectOld == nil || e.ObjectNew == nil {
+				return false
+			}
+			if e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() {
+				return true
+			}
+			return e.ObjectOld.GetDeletionTimestamp().IsZero() && !e.ObjectNew.GetDeletionTimestamp().IsZero()
+		},
+	}
+}
+
+func jobPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			job, ok := e.Object.(*batchv1.Job)
+			if !ok || !hasBuildLabel(job) {
+				return false
+			}
+			return job.Status.Active > 0 || job.Status.Succeeded > 0 || job.Status.Failed > 0 || len(job.Status.Conditions) > 0
+		},
+		DeleteFunc:  func(e event.DeleteEvent) bool { return hasBuildLabel(e.Object) },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldJob, okOld := e.ObjectOld.(*batchv1.Job)
+			newJob, okNew := e.ObjectNew.(*batchv1.Job)
+			if !okOld || !okNew || !hasBuildLabel(newJob) {
+				return false
+			}
+			return oldJob.Status.Active != newJob.Status.Active ||
+				oldJob.Status.Succeeded != newJob.Status.Succeeded ||
+				oldJob.Status.Failed != newJob.Status.Failed ||
+				!equality.Semantic.DeepEqual(oldJob.Status.StartTime, newJob.Status.StartTime) ||
+				!equality.Semantic.DeepEqual(oldJob.Status.CompletionTime, newJob.Status.CompletionTime) ||
+				!equality.Semantic.DeepEqual(oldJob.Status.Conditions, newJob.Status.Conditions)
+		},
+	}
+}
+
+func podPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			pod, ok := e.Object.(*corev1.Pod)
+			if !ok || !hasBuildLabel(pod) {
+				return false
+			}
+			return startProblem(pod) != "" || buildTerminated(pod) != nil
+		},
+		DeleteFunc:  func(event.DeleteEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldPod, okOld := e.ObjectOld.(*corev1.Pod)
+			newPod, okNew := e.ObjectNew.(*corev1.Pod)
+			if !okOld || !okNew || !hasBuildLabel(newPod) {
+				return false
+			}
+			return startProblem(oldPod) != startProblem(newPod) ||
+				!terminatedEqual(buildTerminated(oldPod), buildTerminated(newPod))
+		},
+	}
+}
+
+func terminatedEqual(a, b *corev1.ContainerStateTerminated) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.ExitCode == b.ExitCode && a.Message == b.Message
+}
+
+func memberBindingPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc:  func(e event.CreateEvent) bool { return isProjectMemberBinding(e.Object) },
+		DeleteFunc:  func(e event.DeleteEvent) bool { return isProjectMemberBinding(e.Object) },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldRB, okOld := e.ObjectOld.(*rbacv1.RoleBinding)
+			newRB, okNew := e.ObjectNew.(*rbacv1.RoleBinding)
+			if !okOld || !okNew || !isProjectMemberBinding(newRB) {
+				return false
+			}
+			return !slices.Equal(oldRB.Subjects, newRB.Subjects) ||
+				oldRB.Labels[naming.LabelWorkspace] != newRB.Labels[naming.LabelWorkspace] ||
+				oldRB.Labels[naming.LabelProject] != newRB.Labels[naming.LabelProject]
+		},
+	}
+}
+
+func enqueueActiveBuildsForMember(c client.Reader) handler.MapFunc {
+	return func(ctx context.Context, o client.Object) []reconcile.Request {
+		list := &v1.ImageBuildList{}
+		if err := c.List(ctx, list,
+			client.MatchingFields{indexImageBuildActiveNS: o.GetNamespace()},
+			client.Limit(1),
+		); err != nil || len(list.Items) == 0 {
+			return nil
+		}
+		return []reconcile.Request{{NamespacedName: client.ObjectKeyFromObject(&list.Items[0])}}
+	}
+}
+
 // SetupWithManager sets up the controller with the Manager.
 func (r *ImageBuildReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if err := RegisterFieldIndexes(context.Background(), mgr.GetFieldIndexer()); err != nil {
+		return err
+	}
+	concurrency := r.MaxConcurrentReconciles
+	if concurrency <= 0 {
+		concurrency = DefaultMaxConcurrentReconciles
+	}
 	// Jobs and pods of a build carry its name; they live in the build namespace.
 	byBuild := handler.EnqueueRequestsFromMapFunc(func(_ context.Context, o client.Object) []reconcile.Request {
 		name := o.GetLabels()[naming.LabelImageBuild]
@@ -544,30 +873,15 @@ func (r *ImageBuildReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			Namespace: naming.ProjectOfBuildNamespace(o.GetNamespace()), Name: name,
 		}}}
 	})
-	managed := builder.WithPredicates(predicate.NewPredicateFuncs(func(o client.Object) bool {
-		return o.GetLabels()[naming.LabelImageBuild] != ""
-	}))
-	// A member binding of the project changes who may read the builds.
-	byMember := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, o client.Object) []reconcile.Request {
-		list := &v1.ImageBuildList{}
-		if err := mgr.GetClient().List(ctx, list, client.InNamespace(o.GetNamespace())); err != nil {
-			return nil
-		}
-		reqs := make([]reconcile.Request, 0, len(list.Items))
-		for i := range list.Items {
-			reqs = append(reqs, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&list.Items[i])})
-		}
-		return reqs
-	})
-	members := builder.WithPredicates(predicate.NewPredicateFuncs(func(o client.Object) bool {
-		return strings.HasPrefix(o.GetName(), naming.ProjectMemberBindingPrefix) &&
-			(o.GetLabels()[naming.LabelWorkspace] != "" || o.GetLabels()[naming.LabelProject] != "")
-	}))
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&v1.ImageBuild{}).
-		Watches(&batchv1.Job{}, byBuild, managed).
-		Watches(&corev1.Pod{}, byBuild, managed).
-		Watches(&rbacv1.RoleBinding{}, byMember, members).
+		For(&v1.ImageBuild{}, builder.WithPredicates(imageBuildPredicate())).
+		Watches(&batchv1.Job{}, byBuild, builder.WithPredicates(jobPredicate())).
+		Watches(&corev1.Pod{}, byBuild, builder.WithPredicates(podPredicate())).
+		Watches(&rbacv1.RoleBinding{},
+			handler.EnqueueRequestsFromMapFunc(enqueueActiveBuildsForMember(mgr.GetClient())),
+			builder.WithPredicates(memberBindingPredicate()),
+		).
+		WithOptions(ctrlcontroller.Options{MaxConcurrentReconciles: concurrency}).
 		Named("imgbuild").
 		Complete(r)
 }

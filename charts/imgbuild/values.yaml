@@ -14,6 +14,9 @@ replicas: 1
 # Leader election is only needed when running more than one replica.
 leaderElection: false
 
+# Maximum number of concurrent ImageBuild reconciles.
+maxConcurrentReconciles: 16
+
 # Extra arguments for the manager binary.
 extraArgs: []
 

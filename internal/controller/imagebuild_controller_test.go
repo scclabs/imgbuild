@@ -425,4 +425,82 @@ var _ = Describe("ImageBuild controller", Ordered, func() {
 		Expect(get(origPush, isoBuildNS, naming.RegistrySecretName)()).To(Succeed())
 		Expect(string(origPush.Data[corev1.DockerConfigJsonKey])).NotTo(ContainSubstring("ghcr.io"))
 	})
+
+	It("rejects ImageBuilds created inside a -build namespace", func() {
+		b := &v1.ImageBuild{
+			ObjectMeta: metav1.ObjectMeta{Name: "nested-build", Namespace: ibBuildNS},
+			Spec: v1.ImageBuildSpec{
+				Source:      v1.ImageBuildSource{Dockerfile: "FROM alpine\n"},
+				Destination: v1.ImageBuildDestination{Repository: "team/app", Tags: []v1.ImageBuildTag{"v1"}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, b)).To(Succeed())
+
+		Eventually(func() v1.ImageBuildPhase { return getImageBuildIn(ibBuildNS, "nested-build").Status.Phase }, timeout, interval).
+			Should(Equal(v1.ImageBuildFailed))
+		Expect(getImageBuildIn(ibBuildNS, "nested-build").Status.Message).To(ContainSubstring("build namespace"))
+	})
+
+	It("blocks hijacking non-dockerconfigjson or another build's runtime Secret via credentialsSecretRef", func() {
+		const secNS = "sec-isolation"
+		const secBuildNS = "sec-isolation-build"
+
+		Expect(k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: secNS}})).To(Succeed())
+		Expect(k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: secBuildNS}})).To(Succeed())
+		// Opaque Secret in project namespace must never be copied as registry creds.
+		Expect(k8sClient.Create(ctx, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "opaque-app-secret", Namespace: secNS},
+			Type:       corev1.SecretTypeOpaque,
+			Data:       map[string][]byte{"api-key": []byte("secret-value"), corev1.DockerConfigJsonKey: []byte(`{"auths":{}}`)},
+		})).To(Succeed())
+		// Another build's per-build runtime Secret in secBuildNS must not be reused.
+		Expect(k8sClient.Create(ctx, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      naming.BuildRegistrySecret("other"),
+				Namespace: secBuildNS,
+				Labels:    map[string]string{naming.LabelImageBuild: "other"},
+			},
+			Type: corev1.SecretTypeDockerConfigJson,
+			Data: map[string][]byte{corev1.DockerConfigJsonKey: []byte(`{"auths":{"cr.example.com:7443":{"auth":"b3RoZXI="}}}`)},
+		})).To(Succeed())
+
+		b1 := &v1.ImageBuild{
+			ObjectMeta: metav1.ObjectMeta{Name: "hijack-opaque", Namespace: secNS},
+			Spec: v1.ImageBuildSpec{
+				Source: v1.ImageBuildSource{Dockerfile: "FROM alpine\n"},
+				Destination: v1.ImageBuildDestination{
+					CredentialsSecretRef: "opaque-app-secret",
+					Repository:           "team/app",
+					Tags:                 []v1.ImageBuildTag{"v1"},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, b1)).To(Succeed())
+
+		b2 := &v1.ImageBuild{
+			ObjectMeta: metav1.ObjectMeta{Name: "hijack-runtime", Namespace: secNS},
+			Spec: v1.ImageBuildSpec{
+				Source: v1.ImageBuildSource{Dockerfile: "FROM alpine\n"},
+				Destination: v1.ImageBuildDestination{
+					CredentialsSecretRef: naming.BuildRegistrySecret("other"),
+					Repository:           "team/app",
+					Tags:                 []v1.ImageBuildTag{"v1"},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, b2)).To(Succeed())
+
+		Eventually(func() string { return getImageBuildIn(secNS, "hijack-opaque").Status.Message }, timeout, interval).
+			Should(ContainSubstring("waiting for the registry credentials"))
+		Eventually(func() string { return getImageBuildIn(secNS, "hijack-runtime").Status.Message }, timeout, interval).
+			Should(ContainSubstring("waiting for the registry credentials"))
+		Expect(apierrors.IsNotFound(get(&batchv1.Job{}, secBuildNS, "hijack-opaque")())).To(BeTrue())
+		Expect(apierrors.IsNotFound(get(&batchv1.Job{}, secBuildNS, "hijack-runtime")())).To(BeTrue())
+	})
 })
+
+func getImageBuildIn(ns, name string) *v1.ImageBuild {
+	b := &v1.ImageBuild{}
+	ExpectWithOffset(1, get(b, ns, name)()).To(Succeed())
+	return b
+}

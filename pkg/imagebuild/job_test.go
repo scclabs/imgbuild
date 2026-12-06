@@ -590,3 +590,166 @@ func TestBaseImageScriptSynthesisAndOverrideRegistry(t *testing.T) {
 		})
 	}
 }
+
+func TestJobSecurityHardening(t *testing.T) {
+	o := testOptions(v1.ImageBuildSpec{
+		Source:      v1.ImageBuildSource{Git: gitSource("svc", "svc/Dockerfile")},
+		Destination: dest("v1"),
+	})
+	job, err := Job(o)
+	if err != nil {
+		t.Fatalf("Job() error = %v", err)
+	}
+	podSpec := job.Spec.Template.Spec
+	if podSpec.HostNetwork || podSpec.HostPID || podSpec.HostIPC {
+		t.Fatalf("pod must not enable host namespaces: net=%v pid=%v ipc=%v", podSpec.HostNetwork, podSpec.HostPID, podSpec.HostIPC)
+	}
+	if podSpec.AutomountServiceAccountToken == nil || *podSpec.AutomountServiceAccountToken {
+		t.Fatalf("AutomountServiceAccountToken = %v, want false", podSpec.AutomountServiceAccountToken)
+	}
+	if podSpec.EnableServiceLinks == nil || *podSpec.EnableServiceLinks {
+		t.Fatalf("EnableServiceLinks = %v, want false", podSpec.EnableServiceLinks)
+	}
+	if podSpec.SecurityContext == nil || podSpec.SecurityContext.FSGroup == nil || *podSpec.SecurityContext.FSGroup != builderUID {
+		t.Fatalf("PodSecurityContext = %+v, want FSGroup=%d", podSpec.SecurityContext, builderUID)
+	}
+	for _, v := range podSpec.Volumes {
+		if v.HostPath != nil {
+			t.Fatalf("hostPath volume %q is forbidden", v.Name)
+		}
+	}
+
+	clone := podSpec.InitContainers[0]
+	if clone.SecurityContext == nil ||
+		clone.SecurityContext.RunAsNonRoot == nil || !*clone.SecurityContext.RunAsNonRoot ||
+		clone.SecurityContext.RunAsUser == nil || *clone.SecurityContext.RunAsUser != builderUID ||
+		clone.SecurityContext.AllowPrivilegeEscalation == nil || *clone.SecurityContext.AllowPrivilegeEscalation ||
+		clone.SecurityContext.SeccompProfile == nil || clone.SecurityContext.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault ||
+		clone.SecurityContext.Capabilities == nil || !slices.Equal(clone.SecurityContext.Capabilities.Drop, []corev1.Capability{"ALL"}) {
+		t.Fatalf("clone SecurityContext not properly hardened: %+v", clone.SecurityContext)
+	}
+	if envMap(clone.Env)["GIT_ALLOW_PROTOCOL"] != "https" {
+		t.Fatalf("GIT_ALLOW_PROTOCOL = %q, want https", envMap(clone.Env)["GIT_ALLOW_PROTOCOL"])
+	}
+	if !strings.Contains(clone.Command[2], `--no-recurse-submodules -- "$GIT_URL" "$GIT_REVISION"`) {
+		t.Fatalf("cloneScript missing option-injection guard: %s", clone.Command[2])
+	}
+
+	builder := podSpec.Containers[0]
+	if builder.SecurityContext == nil || builder.SecurityContext.RunAsNonRoot == nil || !*builder.SecurityContext.RunAsNonRoot {
+		t.Fatalf("builder RunAsNonRoot = %v, want true", builder.SecurityContext)
+	}
+}
+
+func TestValidateSecurityVectors(t *testing.T) {
+	attacks := []struct {
+		name string
+		spec v1.ImageBuildSpec
+	}{
+		{
+			name: "SSRF loopback IPv4",
+			spec: v1.ImageBuildSpec{Source: v1.ImageBuildSource{Git: &v1.GitSource{URL: "https://127.0.0.1:6443/repo.git"}}, Destination: dest("v1")},
+		},
+		{
+			name: "SSRF loopback IPv6",
+			spec: v1.ImageBuildSpec{Source: v1.ImageBuildSource{Git: &v1.GitSource{URL: "https://[::1]/repo.git"}}, Destination: dest("v1")},
+		},
+		{
+			name: "SSRF IPv4-mapped IPv6 loopback",
+			spec: v1.ImageBuildSpec{Source: v1.ImageBuildSource{Git: &v1.GitSource{URL: "https://[::ffff:127.0.0.1]/repo.git"}}, Destination: dest("v1")},
+		},
+		{
+			name: "SSRF cloud metadata IPv4",
+			spec: v1.ImageBuildSpec{Source: v1.ImageBuildSource{Git: &v1.GitSource{URL: "https://169.254.169.254/latest/meta-data"}}, Destination: dest("v1")},
+		},
+		{
+			name: "SSRF IPv4-mapped IPv6 metadata",
+			spec: v1.ImageBuildSpec{Source: v1.ImageBuildSource{Git: &v1.GitSource{URL: "https://[::ffff:169.254.169.254]/meta"}}, Destination: dest("v1")},
+		},
+		{
+			name: "SSRF GCP metadata DNS",
+			spec: v1.ImageBuildSpec{Source: v1.ImageBuildSource{Git: &v1.GitSource{URL: "https://metadata.google.internal/computeMetadata"}}, Destination: dest("v1")},
+		},
+		{
+			name: "SSRF localhost",
+			spec: v1.ImageBuildSpec{Source: v1.ImageBuildSource{Git: &v1.GitSource{URL: "https://localhost/repo.git"}}, Destination: dest("v1")},
+		},
+		{
+			name: "SSRF kubernetes service DNS",
+			spec: v1.ImageBuildSpec{Source: v1.ImageBuildSource{Git: &v1.GitSource{URL: "https://kubernetes.default.svc/api"}}, Destination: dest("v1")},
+		},
+		{
+			name: "SSRF cluster.local service DNS",
+			spec: v1.ImageBuildSpec{Source: v1.ImageBuildSource{Git: &v1.GitSource{URL: "https://harbor.harbor-system.svc.cluster.local/repo.git"}}, Destination: dest("v1")},
+		},
+		{
+			name: "non-https git URL",
+			spec: v1.ImageBuildSpec{Source: v1.ImageBuildSource{Git: &v1.GitSource{URL: "file:///etc/passwd"}}, Destination: dest("v1")},
+		},
+		{
+			name: "embedded git URL credentials",
+			spec: v1.ImageBuildSpec{Source: v1.ImageBuildSource{Git: &v1.GitSource{URL: "https://user:s3cr3t@example.com/repo.git"}}, Destination: dest("v1")},
+		},
+		{
+			name: "git revision option injection",
+			spec: v1.ImageBuildSpec{Source: v1.ImageBuildSource{Git: &v1.GitSource{URL: "https://example.com/app.git", Revision: "--upload-pack=id"}}, Destination: dest("v1")},
+		},
+		{
+			name: "git revision short flag injection",
+			spec: v1.ImageBuildSpec{Source: v1.ImageBuildSource{Git: &v1.GitSource{URL: "https://example.com/app.git", Revision: "-o"}}, Destination: dest("v1")},
+		},
+		{
+			name: "git revision newline injection",
+			spec: v1.ImageBuildSpec{Source: v1.ImageBuildSource{Git: &v1.GitSource{URL: "https://example.com/app.git", Revision: "main\n--exec=id"}}, Destination: dest("v1")},
+		},
+		{
+			name: "baseImage directive injection",
+			spec: v1.ImageBuildSpec{Source: v1.ImageBuildSource{BaseImage: `alpine"RUN`, Script: "echo hi"}, Destination: dest("v1")},
+		},
+		{
+			name: "baseImage leading dash",
+			spec: v1.ImageBuildSpec{Source: v1.ImageBuildSource{BaseImage: "-alpine", Script: "echo hi"}, Destination: dest("v1")},
+		},
+		{
+			name: "dockerfilePath buildctl opt comma injection",
+			spec: v1.ImageBuildSpec{Source: v1.ImageBuildSource{Git: gitSource(".", "Dockerfile,opt=evil")}, Destination: dest("v1")},
+		},
+		{
+			name: "dockerfilePath leading dash",
+			spec: v1.ImageBuildSpec{Source: v1.ImageBuildSource{Git: gitSource(".", "-Dockerfile")}, Destination: dest("v1")},
+		},
+		{
+			name: "destination registry path traversal",
+			spec: v1.ImageBuildSpec{
+				Source:      v1.ImageBuildSource{Dockerfile: "FROM alpine"},
+				Destination: v1.ImageBuildDestination{Registry: "harbor.example.com/..", Repository: "team/app", Tags: []v1.ImageBuildTag{"v1"}},
+			},
+		},
+		{
+			name: "destination credentialsSecretRef traversal",
+			spec: v1.ImageBuildSpec{
+				Source:      v1.ImageBuildSource{Dockerfile: "FROM alpine"},
+				Destination: v1.ImageBuildDestination{CredentialsSecretRef: "../other-ns/secret", Repository: "team/app", Tags: []v1.ImageBuildTag{"v1"}},
+			},
+		},
+		{
+			name: "destination tag comma injection",
+			spec: v1.ImageBuildSpec{
+				Source:      v1.ImageBuildSource{Dockerfile: "FROM alpine"},
+				Destination: v1.ImageBuildDestination{Repository: "team/app", Tags: []v1.ImageBuildTag{"v1,registry.insecure=true"}},
+			},
+		},
+	}
+
+	for _, tc := range attacks {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := Validate("app", tc.spec); err == nil {
+				t.Fatalf("Validate() allowed attack vector %q", tc.name)
+			}
+		})
+	}
+
+	if err := (Config{Registry: "harbor.example.com/.."}).Validate(); err == nil {
+		t.Fatal("Config.Validate() allowed registry path traversal")
+	}
+}
