@@ -28,6 +28,7 @@ spec:
       {{- end }}
     spec:
       serviceAccountName: {{ include "imgbuild.fullname" . }}
+      enableServiceLinks: false
       securityContext:
         runAsNonRoot: true
         seccompProfile:
@@ -44,6 +45,7 @@ spec:
             - --metrics-bind-address=0
             - --health-probe-bind-address=:8081
             - --leader-elect={{ .Values.leaderElection }}
+            - --max-concurrent-reconciles={{ .Values.maxConcurrentReconciles }}
             - --registry={{ .Values.config.registry }}
             - --registry-project-prefix={{ .Values.config.registryProjectPrefix }}
             - --registry-insecure={{ .Values.config.registryInsecure }}

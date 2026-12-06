@@ -8,15 +8,12 @@ rules:
   - ""
   resources:
   - configmaps
-  - secrets
   verbs:
   - create
   - delete
   - get
-  - list
   - patch
   - update
-  - watch
 - apiGroups:
   - ""
   resources:
@@ -24,10 +21,8 @@ rules:
   verbs:
   - create
   - get
-  - list
   - patch
   - update
-  - watch
 - apiGroups:
   - ""
   resources:
@@ -39,9 +34,14 @@ rules:
 - apiGroups:
   - ""
   resources:
-  - pods/log
+  - secrets
   verbs:
+  - create
+  - delete
   - get
+  - list
+  - patch
+  - update
 - apiGroups:
   - batch
   resources:

@@ -19,7 +19,7 @@
 
 Chart 安装以下集群角色：
 
-- `<fullname>`：算子控制器自身权限（读写 `<ns>-build` 中的 Job/ConfigMap/Secret/Namespace/RoleBinding，只读业务命名空间 Pod/日志及 CRD 状态更新）。
+- `<fullname>`：算子控制器自身权限（读写 `<ns>-build` 中的 Job/ConfigMap/Secret/Namespace/RoleBinding，只读 Pod 状态、只读业务命名空间 RoleBinding/Secret 及 CRD 状态更新）。
 - `imgbuild-member-edit` / `imgbuild-member-view`：分别带 `workspace.scclabs.dev/aggregate-to-member: edit` / `view` 标签，供 `workspace` 算子聚合到项目成员角色。
 - `imgbuild-build-view`：绑定给 `<ns>-build` 中的项目成员，仅允许只读查看 `jobs`、`pods` 与 `pods/log`，隔离仓库凭据。
 

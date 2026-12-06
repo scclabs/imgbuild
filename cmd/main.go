@@ -79,6 +79,7 @@ func main() {
 	var registryInsecure bool
 	var seccompProfile string
 	var registryMirrors, excludeNodes stringList
+	var maxConcurrentReconciles int
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
@@ -115,6 +116,8 @@ func main() {
 		"The rootless BuildKit image that runs the builds.")
 	flag.StringVar(&gitImage, "git-image", "alpine/git:v2.54.0",
 		"The image that clones the build context. It needs git and sh.")
+	flag.IntVar(&maxConcurrentReconciles, "max-concurrent-reconciles", controller.DefaultMaxConcurrentReconciles,
+		"Maximum number of concurrent ImageBuild reconciles.")
 	opts := zap.Options{
 		Development: true,
 	}
@@ -214,8 +217,17 @@ func main() {
 		metricsServerOptions.KeyName = metricsCertKey
 	}
 
-	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
+	restCfg := ctrl.GetConfigOrDie()
+	if restCfg.QPS < 50 {
+		restCfg.QPS = 50
+	}
+	if restCfg.Burst < 100 {
+		restCfg.Burst = 100
+	}
+
+	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
 		Scheme:                 scheme,
+		Cache:                  controller.CacheOptions(),
 		Metrics:                metricsServerOptions,
 		WebhookServer:          webhookServer,
 		HealthProbeBindAddress: probeAddr,
@@ -239,10 +251,11 @@ func main() {
 	}
 
 	if err := (&controller.ImageBuildReconciler{
-		Client:    mgr.GetClient(),
-		APIReader: mgr.GetAPIReader(),
-		Recorder:  mgr.GetEventRecorder("imgbuild"),
-		Config:    buildConfig,
+		Client:                  mgr.GetClient(),
+		APIReader:               mgr.GetAPIReader(),
+		Recorder:                mgr.GetEventRecorder("imgbuild"),
+		Config:                  buildConfig,
+		MaxConcurrentReconciles: maxConcurrentReconciles,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "imgbuild")
 		os.Exit(1)

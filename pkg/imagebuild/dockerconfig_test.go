@@ -2,6 +2,7 @@ package imagebuild
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -52,6 +53,24 @@ func TestMergeDockerConfigJSON(t *testing.T) {
 		push := []byte(`{"auths":{}}`)
 		if _, err := MergeDockerConfigJSON(push, []byte(`not-json`)); err == nil {
 			t.Fatal("expected error for invalid pull json")
+		}
+	})
+
+	t.Run("invalid push json rejected and secret payload redacted", func(t *testing.T) {
+		secretToken := "super-secret-token-12345"
+		badPush := []byte(`{"auths": "` + secretToken + `"}`)
+		_, err := MergeDockerConfigJSON(badPush)
+		if err == nil {
+			t.Fatal("expected error for invalid push json")
+		}
+		if strings.Contains(err.Error(), secretToken) {
+			t.Fatalf("error leaked secret payload: %v", err)
+		}
+	})
+
+	t.Run("empty push json rejected", func(t *testing.T) {
+		if _, err := MergeDockerConfigJSON(nil); err == nil {
+			t.Fatal("expected error for empty push json")
 		}
 	})
 }

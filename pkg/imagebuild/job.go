@@ -6,6 +6,8 @@ import (
 	"encoding/base64"
 	"fmt"
 	"maps"
+	"net/netip"
+	"net/url"
 	"path"
 	"regexp"
 	"slices"
@@ -44,11 +46,11 @@ const (
 )
 
 // cloneScript fetches the revision into the working directory. The URL and the
-// revision come from the environment, so nothing is interpolated into the script.
+// revision come from the environment, and "--" prevents option injection.
 const cloneScript = `set -eu
 git init -q /workspace/src
 cd /workspace/src
-git fetch -q --depth 1 "$GIT_URL" "$GIT_REVISION"
+git fetch -q --depth 1 --no-recurse-submodules -- "$GIT_URL" "$GIT_REVISION"
 git checkout -q FETCH_HEAD`
 
 // buildScript writes the BuildKit config when there is one, runs buildctl with
@@ -70,6 +72,10 @@ var (
 	registryHostPattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?$`)
 	// mirrorPattern is a mirror: a domain with an optional port and an optional path.
 	mirrorPattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?(/[A-Za-z0-9._~-]+)*$`)
+	// repoPattern matches OCI repository paths.
+	repoPattern = regexp.MustCompile(`^[a-z0-9]+([._-][a-z0-9]+)*(/[a-z0-9]+([._-][a-z0-9]+)*)*$`)
+	// tagPattern matches OCI image tags.
+	tagPattern = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$`)
 )
 
 // DefaultSeccompProfile is the Localhost seccomp profile of the build pods,
@@ -105,13 +111,106 @@ type Config struct {
 
 // Validate reports whether the configuration can be rendered into a build.
 func (c Config) Validate() error {
+	if reg := strings.TrimRight(strings.TrimSpace(c.Registry), "/"); reg != "" {
+		if !isValidRegistryRef(reg) {
+			return fmt.Errorf("registry %q is not a domain with an optional path", c.Registry)
+		}
+	}
 	for host, mirror := range c.RegistryMirrors {
 		if !registryHostPattern.MatchString(host) {
 			return fmt.Errorf("registry mirror %q: %q is not a registry domain", host, host)
 		}
-		if !mirrorPattern.MatchString(mirror) {
+		if !isValidRegistryRef(mirror) {
 			return fmt.Errorf("registry mirror %q: %q is not a domain with an optional path", host, mirror)
 		}
+	}
+	return nil
+}
+
+// EffectiveRegistry returns the normalized destination registry for a build,
+// preferring dest.Registry when non-empty over c.Registry.
+func (c Config) EffectiveRegistry(dest v1.ImageBuildDestination) string {
+	if reg := strings.TrimRight(strings.TrimSpace(dest.Registry), "/"); reg != "" {
+		return reg
+	}
+	return strings.TrimRight(strings.TrimSpace(c.Registry), "/")
+}
+
+func isValidRegistryRef(ref string) bool {
+	if !mirrorPattern.MatchString(ref) {
+		return false
+	}
+	for _, seg := range strings.Split(ref, "/")[1:] {
+		if seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+func hasControlOrSpace(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c <= 0x20 || c == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func validateGitURL(raw string) error {
+	if raw == "" {
+		return fmt.Errorf("git.url is required")
+	}
+	if hasControlOrSpace(raw) {
+		return fmt.Errorf("git.url %q must not contain whitespace or control characters", raw)
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("git.url %q is invalid: %w", raw, err)
+	}
+	if u.Scheme != "https" {
+		return fmt.Errorf("git.url %q must use https", raw)
+	}
+	if u.User != nil {
+		return fmt.Errorf("git.url must not embed credentials")
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "" {
+		return fmt.Errorf("git.url %q must include a host", raw)
+	}
+	if isBlockedHost(host) {
+		return fmt.Errorf("git.url host %q is not allowed", host)
+	}
+	return nil
+}
+
+func isBlockedHost(host string) bool {
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") ||
+		host == "metadata.google.internal" || host == "metadata.goog" ||
+		host == "kubernetes" || host == "kubernetes.default" ||
+		strings.HasSuffix(host, ".svc") || strings.HasSuffix(host, ".cluster.local") {
+		return true
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		addr = addr.Unmap()
+		if addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
+			addr.IsUnspecified() || addr.IsMulticast() {
+			return true
+		}
+	}
+	return false
+}
+
+func validateGitRevision(rev string) error {
+	if rev == "" {
+		return nil
+	}
+	if strings.HasPrefix(rev, "-") {
+		return fmt.Errorf("git.revision %q must not start with '-'", rev)
+	}
+	if hasControlOrSpace(rev) || strings.Contains(rev, "..") {
+		return fmt.Errorf("git.revision %q contains invalid characters", rev)
 	}
 	return nil
 }
@@ -153,14 +252,38 @@ type Options struct {
 }
 
 // Validate reports whether the build can run. The CRD checks the shape of the
-// spec; this checks what the CRD cannot, such as paths that leave the repository.
+// spec; this checks what the CRD cannot, such as paths that leave the repository,
+// SSRF targets, and CLI option injection.
 func Validate(name string, spec v1.ImageBuildSpec) error {
 	if errs := validation.IsDNS1123Label(name); len(errs) > 0 {
 		return fmt.Errorf("name %q is not a DNS label: %s", name, strings.Join(errs, "; "))
 	}
 	if reg := strings.TrimRight(strings.TrimSpace(spec.Destination.Registry), "/"); reg != "" {
-		if !mirrorPattern.MatchString(reg) {
+		if !isValidRegistryRef(reg) {
 			return fmt.Errorf("destination registry %q is not a domain with an optional path", spec.Destination.Registry)
+		}
+	}
+	if ref := strings.TrimSpace(spec.Destination.CredentialsSecretRef); ref != "" {
+		if errs := validation.IsDNS1123Subdomain(ref); len(errs) > 0 {
+			return fmt.Errorf("credentialsSecretRef %q is not a valid Secret name: %s", ref, strings.Join(errs, "; "))
+		}
+	}
+	if spec.Destination.Repository != "" {
+		if len(spec.Destination.Repository) > 200 || !repoPattern.MatchString(spec.Destination.Repository) {
+			return fmt.Errorf("destination repository %q is invalid", spec.Destination.Repository)
+		}
+	}
+	for _, t := range spec.Destination.Tags {
+		if !tagPattern.MatchString(string(t)) {
+			return fmt.Errorf("destination tag %q is invalid", t)
+		}
+	}
+	if spec.Source.Git != nil {
+		if err := validateGitURL(spec.Source.Git.URL); err != nil {
+			return err
+		}
+		if err := validateGitRevision(spec.Source.Git.Revision); err != nil {
+			return err
 		}
 	}
 	if _, _, _, err := layout(spec.Source); err != nil {
@@ -205,8 +328,8 @@ func CleanPath(p string) (string, error) {
 // repository the context is empty.
 func layout(src v1.ImageBuildSource) (contextDir, dockerfileDir, dockerfileName string, err error) {
 	if base := strings.TrimSpace(src.BaseImage); base != "" {
-		if strings.ContainsAny(base, " \t\r\n") {
-			return "", "", "", fmt.Errorf("baseImage %q must not contain whitespace", src.BaseImage)
+		if hasControlOrSpace(base) || strings.HasPrefix(base, "-") || strings.ContainsAny(base, `"'#$\`) {
+			return "", "", "", fmt.Errorf("baseImage %q contains invalid characters", src.BaseImage)
 		}
 		if strings.TrimSpace(src.Script) == "" {
 			return "", "", "", fmt.Errorf("source.script is required when source.baseImage is set")
@@ -237,7 +360,11 @@ func layout(src v1.ImageBuildSource) (contextDir, dockerfileDir, dockerfileName 
 	if df == "." {
 		return "", "", "", fmt.Errorf("dockerfilePath %q is not a file", src.Git.DockerfilePath)
 	}
-	return contextDir, path.Join(workspaceSrc, path.Dir(df)), path.Base(df), nil
+	dfName := path.Base(df)
+	if strings.HasPrefix(dfName, "-") || hasControlOrSpace(dfName) || strings.ContainsAny(dfName, ",=") {
+		return "", "", "", fmt.Errorf("dockerfilePath %q has an invalid file name", src.Git.DockerfilePath)
+	}
+	return contextDir, path.Join(workspaceSrc, path.Dir(df)), dfName, nil
 }
 
 // ProjectFor returns the Harbor project name for a build in namespace.
@@ -314,10 +441,7 @@ func Job(o Options) (*batchv1.Job, error) {
 		return nil, err
 	}
 	labels := Labels(o)
-	registry := strings.TrimRight(strings.TrimSpace(o.Spec.Destination.Registry), "/")
-	if registry == "" {
-		registry = o.Config.Registry
-	}
+	registry := o.Config.EffectiveRegistry(o.Spec.Destination)
 	refs := ImageRefs(registry, o.HarborProject, o.Spec.Destination)
 
 	mounts := []corev1.VolumeMount{
@@ -359,12 +483,21 @@ func Job(o Options) (*batchv1.Job, error) {
 				{Name: "GIT_URL", Value: g.URL},
 				{Name: "GIT_REVISION", Value: revision},
 				{Name: "GIT_TERMINAL_PROMPT", Value: "0"},
+				{Name: "GIT_ALLOW_PROTOCOL", Value: "https"},
 				// The emptyDir may not be owned by the user the clone runs as.
 				{Name: "GIT_CONFIG_COUNT", Value: "1"},
 				{Name: "GIT_CONFIG_KEY_0", Value: "safe.directory"},
 				{Name: "GIT_CONFIG_VALUE_0", Value: "*"},
 			},
 			VolumeMounts: mounts[:1],
+			SecurityContext: &corev1.SecurityContext{
+				RunAsNonRoot:             new(true),
+				RunAsUser:                new(int64(builderUID)),
+				RunAsGroup:               new(int64(builderUID)),
+				AllowPrivilegeEscalation: new(false),
+				SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+				Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
+			},
 		})
 	}
 
@@ -400,6 +533,7 @@ func Job(o Options) (*batchv1.Job, error) {
 		// blocks the namespace calls rootlesskit makes, so the pod runs with the
 		// Localhost profile that allows them. The baseline Pod Security level accepts it.
 		SecurityContext: &corev1.SecurityContext{
+			RunAsNonRoot:             new(true),
 			RunAsUser:                new(int64(builderUID)),
 			RunAsGroup:               new(int64(builderUID)),
 			AllowPrivilegeEscalation: new(true),
@@ -425,6 +559,8 @@ func Job(o Options) (*batchv1.Job, error) {
 					RestartPolicy:                corev1.RestartPolicyNever,
 					Affinity:                     excludeNodes(o.Config.ExcludeNodes),
 					AutomountServiceAccountToken: new(false),
+					EnableServiceLinks:           new(false),
+					SecurityContext:              &corev1.PodSecurityContext{FSGroup: new(int64(builderUID))},
 					InitContainers:               inits,
 					Containers:                   []corev1.Container{builder},
 					Volumes:                      volumes,
