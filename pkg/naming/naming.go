@@ -34,6 +34,10 @@ const (
 	// LabelMemberBinding marks the RoleBindings the operator copies into a build
 	// namespace for the members of its project.
 	LabelMemberBinding = "imgbuild.scclabs.dev/member-binding"
+	// LabelBuildWorkspace identifies the workspace or project of a <ns>-build
+	// Namespace without using workspace.scclabs.dev/* labels restricted by
+	// workspace-namespace-label-guard.
+	LabelBuildWorkspace = "imgbuild.scclabs.dev/workspace"
 	// FinalizerImageBuild keeps an ImageBuild until its build objects in the
 	// build namespace are deleted, since owner references cannot cross namespaces.
 	FinalizerImageBuild = "imgbuild.scclabs.dev/finalizer"
@@ -55,9 +59,10 @@ const (
 	BuildNamespaceSuffix = "-build"
 )
 
-// BuildNamespace is the namespace where the image builds of a project run. The
-// BuildKit pods need a Localhost seccomp profile and the setuid newuidmap, so the
-// namespace enforces the baseline Pod Security level, not restricted.
+// BuildNamespace is the namespace where the image builds of a project run.
+// In the default userspace mode the namespace enforces the restricted Pod
+// Security level; in buildkit mode it enforces baseline for Localhost seccomp
+// and setuid newuidmap.
 func BuildNamespace(namespace string) string { return namespace + BuildNamespaceSuffix }
 
 // ProjectOfBuildNamespace is the project namespace of a build namespace.

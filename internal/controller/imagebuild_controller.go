@@ -252,15 +252,13 @@ func (r *ImageBuildReconciler) ensureBuildNamespace(ctx context.Context, project
 	}
 	if apierrors.IsNotFound(err) ||
 		existing.Labels[naming.LabelManagedBy] != naming.ManagedBy ||
-		existing.Labels[naming.LabelWorkspace] != project ||
-		existing.Labels[naming.LabelProject] != project ||
+		existing.Labels[naming.LabelBuildWorkspace] != project ||
 		existing.Labels[podSecurityEnforce] != pssLevel {
 		if err := apply(ctx, r.Client, &corev1.Namespace{
 			ObjectMeta: metav1.ObjectMeta{Name: bns, Labels: map[string]string{
-				naming.LabelManagedBy: naming.ManagedBy,
-				naming.LabelWorkspace: project,
-				naming.LabelProject:   project,
-				podSecurityEnforce:    pssLevel,
+				naming.LabelManagedBy:      naming.ManagedBy,
+				naming.LabelBuildWorkspace: project,
+				podSecurityEnforce:         pssLevel,
 			}},
 		}); err != nil {
 			return err
