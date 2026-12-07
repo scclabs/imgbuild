@@ -14,7 +14,7 @@
 
 ## Workspace 与凭据集成
 
-- **Workspace 标识**：构建命名空间标签优先读取 `workspace.scclabs.dev/name`，兼容历史 `workspace.scclabs.dev/project`，缺省回退至业务命名空间名称。
+- **Workspace 标识**：算子从业务命名空间读取 `workspace.scclabs.dev/name`（兼容历史 `workspace.scclabs.dev/project`，缺省回退至业务命名空间名称）后，在 `<ns>-build` Namespace 上写入 `imgbuild.scclabs.dev/workspace` 标签标识归属工作区，避免写入受 `workspace-namespace-label-guard` `ValidatingAdmissionPolicy` 限制的 `workspace.scclabs.dev/*` Namespace 标签；Job、Pod、ConfigMap、Secret 与 RoleBinding 仍保留 `workspace.scclabs.dev/name` 与 `workspace.scclabs.dev/project` 标签。
 - **Push 凭据查找顺序**：按 `imgbuild-registry` → `workspace-registry` → `project-registry`（或 `spec.destination.credentialsSecretRef`）查找 `kubernetes.io/dockerconfigjson` Secret。**优先在 `<ns>-build` 中查找**；若仅存在于业务命名空间 `<ns>`，控制器兼容回退并在事件中发出 `DeprecatedPushSecretLocation` 告警。
 - **外部 Pull 凭据合并**：业务命名空间 `<ns>` 中带 `imgbuild.scclabs.dev/pull-secret=true` 标签的 `dockerconfigjson` Secret 会自动合并到构建容器的运行时 Docker 配置中。
 - **成员日志权限同步**：业务命名空间 `<ns>` 中带 workspace/project 标签且名称以 `project-member-` 开头的 `RoleBinding` 会自动以 `imgbuild-build-view` 投影至 `<ns>-build`。

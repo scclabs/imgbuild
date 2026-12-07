@@ -135,7 +135,9 @@ var _ = Describe("ImageBuild controller", Ordered, func() {
 		// The build namespace is created by the first build of the project.
 		bns := &corev1.Namespace{}
 		Eventually(get(bns, "", ibBuildNS), timeout, interval).Should(Succeed())
-		Expect(bns.Labels[naming.LabelProject]).To(Equal(ibProject))
+		Expect(bns.Labels[naming.LabelBuildWorkspace]).To(Equal(ibProject))
+		Expect(bns.Labels).NotTo(HaveKey(naming.LabelWorkspace))
+		Expect(bns.Labels).NotTo(HaveKey(naming.LabelProject))
 		Expect(bns.Labels["pod-security.kubernetes.io/enforce"]).To(Equal("restricted"))
 
 		// Members get the read-only build role, not the edit role of the project.
@@ -341,7 +343,9 @@ var _ = Describe("ImageBuild controller", Ordered, func() {
 
 		bns := &corev1.Namespace{}
 		Eventually(get(bns, "", plainBuildNS), timeout, interval).Should(Succeed())
-		Expect(bns.Labels[naming.LabelWorkspace]).To(Equal(plainNS))
+		Expect(bns.Labels[naming.LabelBuildWorkspace]).To(Equal(plainNS))
+		Expect(bns.Labels).NotTo(HaveKey(naming.LabelWorkspace))
+		Expect(bns.Labels).NotTo(HaveKey(naming.LabelProject))
 
 		job := &batchv1.Job{}
 		Eventually(get(job, plainBuildNS, "script-build"), timeout, interval).Should(Succeed())
@@ -552,10 +556,9 @@ var _ = Describe("ImageBuild controller", Ordered, func() {
 			ObjectMeta: metav1.ObjectMeta{
 				Name: upgBuildNS,
 				Labels: map[string]string{
-					naming.LabelManagedBy: naming.ManagedBy,
-					naming.LabelWorkspace: "upg",
-					naming.LabelProject:   "upg",
-					podSecurityEnforce:    "baseline",
+					naming.LabelManagedBy:      naming.ManagedBy,
+					naming.LabelBuildWorkspace: "upg",
+					podSecurityEnforce:         "baseline",
 				},
 			},
 		})).To(Succeed())
@@ -580,6 +583,12 @@ var _ = Describe("ImageBuild controller", Ordered, func() {
 			}
 			return ns.Labels[podSecurityEnforce]
 		}, timeout, interval).Should(Equal("restricted"))
+
+		upgBNS := &corev1.Namespace{}
+		Expect(get(upgBNS, "", upgBuildNS)()).To(Succeed())
+		Expect(upgBNS.Labels[naming.LabelBuildWorkspace]).To(Equal("upg"))
+		Expect(upgBNS.Labels).NotTo(HaveKey(naming.LabelWorkspace))
+		Expect(upgBNS.Labels).NotTo(HaveKey(naming.LabelProject))
 	})
 
 	It("enforces baseline PSS and Localhost seccomp in buildkit mode and propagates RuntimeClassName", func() {
@@ -627,6 +636,9 @@ var _ = Describe("ImageBuild controller", Ordered, func() {
 
 		bns := &corev1.Namespace{}
 		Expect(get(bns, "", bkBuildNS)()).To(Succeed())
+		Expect(bns.Labels[naming.LabelBuildWorkspace]).To(Equal("bk"))
+		Expect(bns.Labels).NotTo(HaveKey(naming.LabelWorkspace))
+		Expect(bns.Labels).NotTo(HaveKey(naming.LabelProject))
 		Expect(bns.Labels[podSecurityEnforce]).To(Equal("baseline"))
 
 		bkJob := &batchv1.Job{}

@@ -267,7 +267,7 @@ func seedImageBuildObjects(n int) []client.Object {
 	objs := make([]client.Object, 0, n+2)
 	objs = append(objs,
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "proj", Labels: map[string]string{naming.LabelWorkspace: "proj"}}},
-		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "proj-build", Labels: map[string]string{naming.LabelWorkspace: "proj", naming.LabelProject: "proj"}}},
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "proj-build", Labels: map[string]string{naming.LabelBuildWorkspace: "proj"}}},
 	)
 	for i := range n {
 		phase := v1.ImageBuildSucceeded
