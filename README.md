@@ -1,12 +1,13 @@
 # ImgBuild (`imgbuild`)
 
-`ImgBuild`（仓库 `scclabs/imgbuild`）是基于无根 BuildKit（Rootless BuildKit）在 Kubernetes 集群内执行镜像构建并推送至 OCI 仓库的算子。每个 `ImageBuild`（`imgbuild.scclabs.dev/v1alpha1`，简称 `imb`）支持从 Git 仓库、内联 `Dockerfile` 或 `baseImage` + `script` 构建镜像。
+`ImgBuild`（仓库 `scclabs/imgbuild`）是在 Kubernetes 集群内执行容器镜像构建并推送至 OCI 仓库的算子。默认采用零特权用户态构建执行器（`imgbuild-executor`，无需节点级自定义 seccomp、setuid 或 user namespace），兼容标准 `restricted` Pod Security Standard，同时支持可选 `RuntimeClassName` 沙箱（如 `gvisor`/`kata`）与 Rootless BuildKit 向后兼容模式。每个 `ImageBuild`（`imgbuild.scclabs.dev/v1alpha1`，简称 `imb`）支持从 Git 仓库、内联 `Dockerfile` 或 `baseImage` + `script` 构建镜像。
 
 ## 核心能力
 
-- **隔离构建命名空间 `<ns>-build`**：构建 Job 运行在独立的 `<ns>-build` 命名空间中，执行 `baseline` Pod 安全标准与 Rootless BuildKit（UID `1000` + `Localhost` seccomp），防止业务命名空间 `pods/exec` 权限接触 Push Secret。
+- **隔离构建命名空间 `<ns>-build`**：构建 Job 运行在独立的 `<ns>-build` 命名空间中。默认 `userspace` 模式强制执行 `restricted` Pod 安全标准（UID `1000`、`readOnlyRootFilesystem: true`、`allowPrivilegeEscalation: false`、`capabilities.drop: [ALL]`、`RuntimeDefault` seccomp），防止业务命名空间 `pods/exec` 权限接触 Push Secret，且 `RUN` 命令通过 `proot` 隔离无法访问挂载的仓库凭据。
+- **多种构建模式与可选沙箱**：支持默认零特权 `userspace` 模式（无 `RUN` 指令走零解包 Fast Path，含 `RUN` 指令通过 `proot` 执行），支持通过 `config.runtimeClassName` 为构建 Pod 指定 `gvisor` / `kata` 等沙箱运行时，也可通过 `config.builderMode=buildkit` 回退至 Rootless BuildKit（`baseline` PSS）。
 - **多种构建源与凭据合并**：支持 Git、内联 `dockerfile`、`baseImage` + `script`；优先从 `<ns>-build` 查找 Push Secret，并自动合并带 `imgbuild.scclabs.dev/pull-secret=true` 标签的拉取凭据。
-- **镜像加速与 Workspace 集成**：支持 `config.registryMirrors` 拉取缓存代理，并自动将业务命名空间 `project-member-*` RoleBinding 投影为 `<ns>-build` 只读权限。
+- **镜像加速与 Workspace 集成**：支持 `config.registryMirrors` 拉取缓存代理（拉取失败自动回退源仓库），并自动将业务命名空间 `project-member-*` RoleBinding 投影为 `<ns>-build` 只读权限。
 
 ## CRD 概览
 
@@ -20,7 +21,7 @@
 
 ```bash
 helm install imgbuild oci://ghcr.io/scclabs/charts/imgbuild \
-  --version 0.4.3 \
+  --version 0.5.0 \
   --namespace imgbuild-system --create-namespace \
   --set config.registry=harbor.example.com
 ```

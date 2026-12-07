@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"context"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -27,6 +28,7 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	v1 "github.com/scclabs/imgbuild/api/v1alpha1"
 	"github.com/scclabs/imgbuild/pkg/imagebuild"
@@ -127,14 +129,14 @@ var _ = Describe("ImageBuild controller", Ordered, func() {
 		}
 	})
 
-	It("starts a Job for an inline Dockerfile in a baseline build namespace", func() {
+	It("starts a Job for an inline Dockerfile in a restricted build namespace", func() {
 		Expect(k8sClient.Create(ctx, inlineBuild("app"))).To(Succeed())
 
 		// The build namespace is created by the first build of the project.
 		bns := &corev1.Namespace{}
 		Eventually(get(bns, "", ibBuildNS), timeout, interval).Should(Succeed())
 		Expect(bns.Labels[naming.LabelProject]).To(Equal(ibProject))
-		Expect(bns.Labels["pod-security.kubernetes.io/enforce"]).To(Equal("baseline"))
+		Expect(bns.Labels["pod-security.kubernetes.io/enforce"]).To(Equal("restricted"))
 
 		// Members get the read-only build role, not the edit role of the project.
 		for _, member := range []string{"alice", "bob"} {
@@ -153,11 +155,25 @@ var _ = Describe("ImageBuild controller", Ordered, func() {
 		Eventually(get(job, ibBuildNS, "app"), timeout, interval).Should(Succeed())
 		Expect(job.Labels[naming.LabelImageBuild]).To(Equal("app"))
 		Expect(job.Labels[naming.LabelProject]).To(Equal(ibProject))
-		Expect(job.Spec.Template.Spec.Containers[0].Args).To(ContainElement(HavePrefix(
-			`--output=type=image,"name=` + ibImage + `",push=true`)))
-		sp := job.Spec.Template.Spec.Containers[0].SecurityContext.SeccompProfile
-		Expect(sp.Type).To(Equal(corev1.SeccompProfileTypeLocalhost))
-		Expect(*sp.LocalhostProfile).To(Equal(imagebuild.DefaultSeccompProfile))
+		builder := job.Spec.Template.Spec.Containers[0]
+		Expect(builder.Image).To(Equal(imagebuild.DefaultUserspaceBuilderImage))
+		Expect(builder.Args).To(ContainElements(
+			"--context=/workspace/src",
+			"--dockerfile=/workspace/dockerfile/Dockerfile",
+			"--destination="+ibImage,
+			"--workdir=/workspace/work",
+			"--termination-log=/dev/termination-log",
+		))
+		sc := builder.SecurityContext
+		Expect(sc).NotTo(BeNil())
+		Expect(sc.RunAsNonRoot).NotTo(BeNil())
+		Expect(*sc.RunAsNonRoot).To(BeTrue())
+		Expect(sc.ReadOnlyRootFilesystem).NotTo(BeNil())
+		Expect(*sc.ReadOnlyRootFilesystem).To(BeTrue())
+		Expect(sc.AllowPrivilegeEscalation).NotTo(BeNil())
+		Expect(*sc.AllowPrivilegeEscalation).To(BeFalse())
+		Expect(sc.SeccompProfile).To(Equal(&corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}))
+		Expect(sc.Capabilities).To(Equal(&corev1.Capabilities{Drop: []corev1.Capability{"ALL"}}))
 
 		cm := &corev1.ConfigMap{}
 		Expect(get(cm, ibBuildNS, "app")()).To(Succeed())
@@ -176,11 +192,18 @@ var _ = Describe("ImageBuild controller", Ordered, func() {
 		job := &batchv1.Job{}
 		Eventually(get(job, ibBuildNS, "repo"), timeout, interval).Should(Succeed())
 		Expect(job.Spec.Template.Spec.InitContainers).To(HaveLen(1))
-		Expect(job.Spec.Template.Spec.InitContainers[0].Name).To(Equal("clone"))
+		clone := job.Spec.Template.Spec.InitContainers[0]
+		Expect(clone.Name).To(Equal("clone"))
+		Expect(clone.SecurityContext.ReadOnlyRootFilesystem).NotTo(BeNil())
+		Expect(*clone.SecurityContext.ReadOnlyRootFilesystem).To(BeTrue())
+		Expect(clone.VolumeMounts).To(ContainElements(
+			corev1.VolumeMount{Name: "src", MountPath: "/workspace/src"},
+			corev1.VolumeMount{Name: "tmp", MountPath: "/tmp"},
+		))
 		Expect(job.Spec.Template.Spec.Containers[0].Args).To(ContainElements(
-			"--local=context=/workspace/src/svc",
-			"--local=dockerfile=/workspace/src/svc",
-			"--opt=filename=Dockerfile",
+			"--context=/workspace/src/svc",
+			"--dockerfile=/workspace/src/svc/Dockerfile",
+			"--destination="+ibImage,
 		))
 	})
 
@@ -216,7 +239,24 @@ var _ = Describe("ImageBuild controller", Ordered, func() {
 				Name: "stuck-pod", Namespace: ibBuildNS,
 				Labels: map[string]string{naming.LabelImageBuild: "stuck"},
 			},
-			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "build", Image: "busybox"}}},
+			Spec: corev1.PodSpec{
+				SecurityContext: &corev1.PodSecurityContext{
+					RunAsNonRoot:   new(true),
+					SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+				},
+				Containers: []corev1.Container{{
+					Name:  "build",
+					Image: "busybox",
+					SecurityContext: &corev1.SecurityContext{
+						RunAsNonRoot:             new(true),
+						RunAsUser:                new(int64(1000)),
+						ReadOnlyRootFilesystem:   new(true),
+						AllowPrivilegeEscalation: new(false),
+						SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+						Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
+					},
+				}},
+			},
 		}
 		Expect(k8sClient.Create(ctx, pod)).To(Succeed())
 		pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
@@ -305,8 +345,8 @@ var _ = Describe("ImageBuild controller", Ordered, func() {
 
 		job := &batchv1.Job{}
 		Eventually(get(job, plainBuildNS, "script-build"), timeout, interval).Should(Succeed())
-		Expect(job.Spec.Template.Spec.Containers[0].Args).To(ContainElement(HavePrefix(
-			`--output=type=image,"name=ghcr.io/scclabs/standalone-team/demo/tool:v1",push=true`)))
+		Expect(job.Spec.Template.Spec.Containers[0].Args).To(ContainElement(
+			"--destination=ghcr.io/scclabs/standalone-team/demo/tool:v1"))
 
 		cm := &corev1.ConfigMap{}
 		Expect(get(cm, plainBuildNS, "script-build")()).To(Succeed())
@@ -497,7 +537,156 @@ var _ = Describe("ImageBuild controller", Ordered, func() {
 		Expect(apierrors.IsNotFound(get(&batchv1.Job{}, secBuildNS, "hijack-opaque")())).To(BeTrue())
 		Expect(apierrors.IsNotFound(get(&batchv1.Job{}, secBuildNS, "hijack-runtime")())).To(BeTrue())
 	})
+
+	It("updates an existing build namespace pod-security enforce label from baseline to restricted", func() {
+		const upgNS = "pss-upgrade"
+		const upgBuildNS = "pss-upgrade-build"
+
+		Expect(k8sClient.Create(ctx, &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   upgNS,
+				Labels: map[string]string{naming.LabelWorkspace: "upg"},
+			},
+		})).To(Succeed())
+		Expect(k8sClient.Create(ctx, &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: upgBuildNS,
+				Labels: map[string]string{
+					naming.LabelManagedBy: naming.ManagedBy,
+					naming.LabelWorkspace: "upg",
+					naming.LabelProject:   "upg",
+					podSecurityEnforce:    "baseline",
+				},
+			},
+		})).To(Succeed())
+		Expect(k8sClient.Create(ctx, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: naming.DefaultRegistrySecretName, Namespace: upgBuildNS},
+			Type:       corev1.SecretTypeDockerConfigJson,
+			Data:       map[string][]byte{corev1.DockerConfigJsonKey: []byte(`{"auths":{}}`)},
+		})).To(Succeed())
+
+		Expect(k8sClient.Create(ctx, &v1.ImageBuild{
+			ObjectMeta: metav1.ObjectMeta{Name: "upg-build", Namespace: upgNS},
+			Spec: v1.ImageBuildSpec{
+				Source:      v1.ImageBuildSource{Dockerfile: "FROM alpine\n"},
+				Destination: v1.ImageBuildDestination{Repository: "team/app", Tags: []v1.ImageBuildTag{"v1"}},
+			},
+		})).To(Succeed())
+
+		Eventually(func() string {
+			ns := &corev1.Namespace{}
+			if err := get(ns, "", upgBuildNS)(); err != nil {
+				return ""
+			}
+			return ns.Labels[podSecurityEnforce]
+		}, timeout, interval).Should(Equal("restricted"))
+	})
+
+	It("enforces baseline PSS and Localhost seccomp in buildkit mode and propagates RuntimeClassName", func() {
+		const bkNS = "bk-mode"
+		const bkBuildNS = "bk-mode-build"
+
+		Expect(k8sClient.Create(ctx, &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   bkNS,
+				Labels: map[string]string{naming.LabelWorkspace: "bk"},
+			},
+		})).To(Succeed())
+		// Pre-create with restricted so ensureBuildNamespace must switch it to baseline.
+		Expect(k8sClient.Create(ctx, &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   bkBuildNS,
+				Labels: map[string]string{podSecurityEnforce: "restricted"},
+			},
+		})).To(Succeed())
+		Expect(k8sClient.Create(ctx, &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: naming.DefaultRegistrySecretName, Namespace: bkBuildNS},
+			Type:       corev1.SecretTypeDockerConfigJson,
+			Data:       map[string][]byte{corev1.DockerConfigJsonKey: []byte(`{"auths":{}}`)},
+		})).To(Succeed())
+
+		ic := indexedClient{Client: k8sClient}
+		bkReconciler := &ImageBuildReconciler{
+			Client:    ic,
+			APIReader: ic,
+			Config: imagebuild.Config{
+				BuilderMode: imagebuild.BuilderModeBuildKit,
+				GitImage:    "alpine/git:v2.54.0",
+				Registry:    "cr.example.com:7443",
+			},
+		}
+		b := &v1.ImageBuild{
+			ObjectMeta: metav1.ObjectMeta{Name: "bk-build", Namespace: bkNS},
+			Spec: v1.ImageBuildSpec{
+				Source:      v1.ImageBuildSource{Dockerfile: "FROM alpine\n"},
+				Destination: v1.ImageBuildDestination{Repository: "team/app", Tags: []v1.ImageBuildTag{"v1"}},
+			},
+		}
+		_, err := bkReconciler.reconcileBuild(ctx, b, bkBuildNS)
+		Expect(err).NotTo(HaveOccurred())
+
+		bns := &corev1.Namespace{}
+		Expect(get(bns, "", bkBuildNS)()).To(Succeed())
+		Expect(bns.Labels[podSecurityEnforce]).To(Equal("baseline"))
+
+		bkJob := &batchv1.Job{}
+		Expect(get(bkJob, bkBuildNS, "bk-build")()).To(Succeed())
+		Expect(bkJob.Spec.Template.Spec.Containers[0].Image).To(Equal(imagebuild.DefaultBuildKitBuilderImage))
+		sp := bkJob.Spec.Template.Spec.Containers[0].SecurityContext.SeccompProfile
+		Expect(sp).NotTo(BeNil())
+		Expect(sp.Type).To(Equal(corev1.SeccompProfileTypeLocalhost))
+		Expect(sp.LocalhostProfile).NotTo(BeNil())
+		Expect(*sp.LocalhostProfile).To(Equal(imagebuild.DefaultSeccompProfile))
+
+		// Verify RuntimeClassName propagation in userspace mode without colliding with default manager.
+		rcReconciler := &ImageBuildReconciler{
+			Client:    ic,
+			APIReader: ic,
+			Config: imagebuild.Config{
+				BuilderMode:      imagebuild.BuilderModeUserspace,
+				RuntimeClassName: "gvisor",
+				GitImage:         "alpine/git:v2.54.0",
+				Registry:         "cr.example.com:7443",
+			},
+		}
+		rcBuild := &v1.ImageBuild{
+			ObjectMeta: metav1.ObjectMeta{Name: "rc-build", Namespace: bkNS},
+			Spec: v1.ImageBuildSpec{
+				Source:      v1.ImageBuildSource{Dockerfile: "FROM alpine\n"},
+				Destination: v1.ImageBuildDestination{Repository: "team/app", Tags: []v1.ImageBuildTag{"v1"}},
+			},
+		}
+		_, err = rcReconciler.reconcileBuild(ctx, rcBuild, bkBuildNS)
+		Expect(err).NotTo(HaveOccurred())
+
+		rcJob := &batchv1.Job{}
+		Expect(get(rcJob, bkBuildNS, "rc-build")()).To(Succeed())
+		Expect(rcJob.Spec.Template.Spec.RuntimeClassName).NotTo(BeNil())
+		Expect(*rcJob.Spec.Template.Spec.RuntimeClassName).To(Equal("gvisor"))
+	})
 })
+
+type indexedClient struct {
+	client.Client
+}
+
+func (c indexedClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	filtered := make([]client.ListOption, 0, len(opts))
+	for _, opt := range opts {
+		if mf, ok := opt.(client.MatchingFields); ok {
+			if ns, ok := mf[indexProjectMemberRBNS]; ok {
+				filtered = append(filtered, client.InNamespace(ns))
+				continue
+			}
+			if ns, ok := mf[indexBuildMemberRBNS]; ok {
+				filtered = append(filtered, client.InNamespace(ns), client.MatchingLabels{naming.LabelMemberBinding: labelTrue})
+				continue
+			}
+		}
+		filtered = append(filtered, opt)
+	}
+	return c.Client.List(ctx, list, filtered...)
+}
 
 func getImageBuildIn(ns, name string) *v1.ImageBuild {
 	b := &v1.ImageBuild{}

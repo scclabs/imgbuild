@@ -1,5 +1,6 @@
 # Image URL to use all building/pushing image targets
 IMG ?= controller:latest
+EXECUTOR_IMG ?= imgbuild-executor:latest
 # YEAR defines the year value used for substituting the YEAR placeholder in the boilerplate header.
 YEAR ?= $(shell date +%Y)
 
@@ -113,6 +114,10 @@ lint-config: golangci-lint ## Verify golangci-lint linter configuration
 build: manifests generate fmt vet ## Build manager binary.
 	go build -o bin/manager cmd/main.go
 
+.PHONY: build-executor
+build-executor: fmt vet ## Build executor binary.
+	go build -o bin/imgbuild-executor ./cmd/executor
+
 .PHONY: run
 run: manifests generate fmt vet ## Run a controller from your host.
 	go run ./cmd/main.go
@@ -125,6 +130,10 @@ run: manifests generate fmt vet ## Run a controller from your host.
 .PHONY: docker-build
 docker-build: ## Build docker image with the manager.
 	$(CONTAINER_TOOL) build $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) -t ${IMG} .
+
+.PHONY: docker-build-executor
+docker-build-executor: ## Build docker image with the userspace executor.
+	$(CONTAINER_TOOL) build $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) -f Dockerfile.executor -t ${EXECUTOR_IMG} .
 
 .PHONY: docker-push
 docker-push: ## Push docker image with the manager.
@@ -146,6 +155,14 @@ docker-buildx: ## Build and push docker image for the manager for cross-platform
 	- $(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) --tag ${IMG} -f Dockerfile.cross .
 	- $(CONTAINER_TOOL) buildx rm imgbuild-builder
 	rm Dockerfile.cross
+
+EXECUTOR_PLATFORMS ?= linux/arm64,linux/amd64
+.PHONY: docker-buildx-executor
+docker-buildx-executor: ## Build and push multi-arch docker image for the userspace executor.
+	- $(CONTAINER_TOOL) buildx create --name imgbuild-executor-builder
+	$(CONTAINER_TOOL) buildx use imgbuild-executor-builder
+	- $(CONTAINER_TOOL) buildx build --push --platform=$(EXECUTOR_PLATFORMS) $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) --tag ${EXECUTOR_IMG} -f Dockerfile.executor .
+	- $(CONTAINER_TOOL) buildx rm imgbuild-executor-builder
 
 .PHONY: build-installer
 build-installer: manifests generate kustomize ## Generate a consolidated YAML with CRDs and deployment.

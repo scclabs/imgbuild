@@ -6,6 +6,11 @@ image:
   tag: ""
   pullPolicy: IfNotPresent
 
+executorImage:
+  repository: ghcr.io/scclabs/imgbuild-executor
+  # Defaults to the chart appVersion.
+  tag: ""
+
 nameOverride: ""
 fullnameOverride: ""
 
@@ -36,6 +41,11 @@ podLabels: {}
 
 # The build configuration, passed to the manager as flags.
 config:
+  # Builder execution mode: "userspace" (zero-privilege restricted PSS, default)
+  # or "buildkit" (legacy Rootless BuildKit requiring baseline PSS + seccomp).
+  builderMode: userspace
+  # Optional Pod RuntimeClassName for build pods (e.g. "gvisor" or "kata").
+  runtimeClassName: ""
   # Domain of the registry the images are pushed to, e.g. harbor.example.com.
   # Empty makes every build fail with a message that says so.
   registry: ""
@@ -46,12 +56,15 @@ config:
   registryProjectPrefix: ""
   # Push over plain HTTP. Only for a registry without TLS.
   registryInsecure: false
-  # The rootless BuildKit image that runs the builds, with its tag.
-  builderImage: moby/buildkit:v0.34.1-rootless
+  # Override the builder image with its tag. Empty auto-selects
+  # executorImage.repository:(executorImage.tag|Chart.AppVersion) in userspace mode,
+  # or moby/buildkit:v0.34.1-rootless in buildkit mode.
+  builderImage: ""
   # The image that clones the build context. It needs git and sh.
   gitImage: alpine/git:v2.54.0
-  # The Localhost seccomp profile of the build pods, relative to the seccomp
-  # directory of the kubelet. It must exist on every node a build can run on.
+  # Only used in buildkit mode: the Localhost seccomp profile of the build pods,
+  # relative to the seccomp directory of the kubelet. It must exist on every node
+  # a build can run on. Set to "" when running buildkit inside a sandboxed RuntimeClass.
   seccompProfile: operator/imgbuild.json
   # Mirrors the builds pull from, by registry domain. Pushes are not affected.
   # registryMirrors:

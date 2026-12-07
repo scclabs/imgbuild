@@ -29,12 +29,18 @@ func testOptions(spec v1.ImageBuildSpec) Options {
 		HarborProject: "proj",
 		Spec:          spec,
 		Config: Config{
-			BuilderImage:     "moby/buildkit:v0.34.1-rootless",
 			GitImage:         "alpine/git:v2.54.0",
 			Registry:         "harbor.example.com",
 			RegistryInsecure: true,
 		},
 	}
+}
+
+func testBuildKitOptions(spec v1.ImageBuildSpec) Options {
+	o := testOptions(spec)
+	o.Config.BuilderMode = BuilderModeBuildKit
+	o.Config.BuilderImage = DefaultBuildKitBuilderImage
+	return o
 }
 
 func dest(tags ...string) v1.ImageBuildDestination {
@@ -225,33 +231,40 @@ func TestJobFromRepository(t *testing.T) {
 	if env["GIT_CONFIG_VALUE_0"] != "*" || env["GIT_CONFIG_KEY_0"] != "safe.directory" {
 		t.Errorf("clone env misses safe.directory: %v", env)
 	}
+	assertMount(t, clone, volSrc, workspaceSrc, false)
+	assertMount(t, clone, volTmp, tmpDir, false)
+	if clone.SecurityContext == nil || clone.SecurityContext.ReadOnlyRootFilesystem == nil ||
+		!*clone.SecurityContext.ReadOnlyRootFilesystem {
+		t.Errorf("clone ReadOnlyRootFilesystem = %+v, want true", clone.SecurityContext)
+	}
 
 	b := job.Spec.Template.Spec.Containers[0]
-	if b.Image != "moby/buildkit:v0.34.1-rootless" {
-		t.Errorf("builder image = %q", b.Image)
+	if b.Image != DefaultUserspaceBuilderImage {
+		t.Errorf("builder image = %q, want %q", b.Image, DefaultUserspaceBuilderImage)
+	}
+	if len(b.Command) != 0 {
+		t.Errorf("builder command = %v, want empty to use image ENTRYPOINT", b.Command)
 	}
 	wantArgs := []string{
-		"build",
-		"--frontend=dockerfile.v0",
-		"--local=context=/workspace/src/svc",
-		"--local=dockerfile=/workspace/src/svc",
-		"--opt=filename=Dockerfile",
-		"--output=type=image,\"name=harbor.example.com/proj/team/app:v1\",push=true,registry.insecure=true",
+		"--context=/workspace/src/svc",
+		"--dockerfile=/workspace/src/svc/Dockerfile",
+		"--destination=harbor.example.com/proj/team/app:v1",
+		"--workdir=/workspace/work",
+		"--termination-log=/dev/termination-log",
+		"--registry-insecure",
 	}
 	if !reflect.DeepEqual(b.Args, wantArgs) {
 		t.Errorf("builder args = %q\nwant %q", b.Args, wantArgs)
 	}
-	if got := envMap(b.Env)["BUILDKITD_FLAGS"]; got != "--oci-worker-no-process-sandbox" {
-		t.Errorf("BUILDKITD_FLAGS = %q", got)
+	bEnv := envMap(b.Env)
+	if bEnv["DOCKER_CONFIG"] != dockerConfigDir || bEnv["PROOT_TMP_DIR"] != tmpDir || bEnv["TMPDIR"] != tmpDir {
+		t.Errorf("builder env = %v", bEnv)
 	}
-	// Without ROOTLESSKIT, buildctl-daemonless.sh runs buildkitd under rootlesskit.
-	if v, ok := envMap(b.Env)["ROOTLESSKIT"]; ok {
-		t.Errorf("ROOTLESSKIT = %q, want unset", v)
-	}
-	assertBuilderSecurity(t, b)
-	if hu := job.Spec.Template.Spec.HostUsers; hu != nil {
-		t.Errorf("HostUsers = %v, want unset so the builder's rootlesskit has its subuid range", *hu)
-	}
+	assertMount(t, b, volSrc, workspaceSrc, false)
+	assertMount(t, b, volWork, workspaceWork, false)
+	assertMount(t, b, volTmp, tmpDir, false)
+	assertMount(t, b, volRegistry, dockerConfigDir, true)
+	assertUserspaceSecurity(t, job.Spec.Template.Spec)
 	assertNoVolume(t, job, volDockerfile)
 	if cm := DockerfileConfigMap(o); cm != nil {
 		t.Errorf("DockerfileConfigMap() = %v for a repository build, want nil", cm)
@@ -261,8 +274,12 @@ func TestJobFromRepository(t *testing.T) {
 func TestJobFromInlineDockerfile(t *testing.T) {
 	o := testOptions(v1.ImageBuildSpec{
 		Source:      v1.ImageBuildSource{Dockerfile: "FROM alpine\nRUN echo hi\n"},
-		Destination: dest("latest"),
+		Destination: dest("v1", "latest"),
 	})
+	o.Config.RegistryMirrors = map[string]string{
+		"quay.io":   "mir.example.com/quay.io",
+		"docker.io": "mir.example.com/docker.io",
+	}
 	job, err := Job(o)
 	if err != nil {
 		t.Fatalf("Job() error = %v", err)
@@ -271,11 +288,21 @@ func TestJobFromInlineDockerfile(t *testing.T) {
 		t.Errorf("init containers = %d, want none without a repository", n)
 	}
 	b := job.Spec.Template.Spec.Containers[0]
-	for _, want := range []string{"--local=context=/workspace/src", "--local=dockerfile=/workspace/dockerfile", "--opt=filename=Dockerfile"} {
-		if !slices.Contains(b.Args, want) {
-			t.Errorf("builder args %q miss %q", b.Args, want)
-		}
+	wantArgs := []string{
+		"--context=/workspace/src",
+		"--dockerfile=/workspace/dockerfile/Dockerfile",
+		"--destination=harbor.example.com/proj/team/app:v1",
+		"--destination=harbor.example.com/proj/team/app:latest",
+		"--workdir=/workspace/work",
+		"--termination-log=/dev/termination-log",
+		"--registry-insecure",
+		"--registry-mirror=docker.io=mir.example.com/docker.io",
+		"--registry-mirror=quay.io=mir.example.com/quay.io",
 	}
+	if !reflect.DeepEqual(b.Args, wantArgs) {
+		t.Errorf("builder args = %q\nwant %q", b.Args, wantArgs)
+	}
+	assertMount(t, b, volDockerfile, dockerfileMount, true)
 	vol := findVolume(job, volDockerfile)
 	if vol == nil || vol.ConfigMap == nil || vol.ConfigMap.Name != "app" {
 		t.Fatalf("dockerfile volume = %+v, want the ConfigMap of the build", vol)
@@ -306,14 +333,96 @@ func TestJobRegistryInsecureOff(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Job() error = %v", err)
 	}
+	if slices.Contains(job.Spec.Template.Spec.Containers[0].Args, "--registry-insecure") {
+		t.Errorf("userspace args %v set --registry-insecure for a TLS registry", job.Spec.Template.Spec.Containers[0].Args)
+	}
+
+	bk := testBuildKitOptions(v1.ImageBuildSpec{
+		Source:      v1.ImageBuildSource{Dockerfile: "FROM alpine"},
+		Destination: dest("v1"),
+	})
+	bk.Config.RegistryInsecure = false
+	bkJob, err := Job(bk)
+	if err != nil {
+		t.Fatalf("Job(buildkit) error = %v", err)
+	}
 	out := ""
-	for _, a := range job.Spec.Template.Spec.Containers[0].Args {
+	for _, a := range bkJob.Spec.Template.Spec.Containers[0].Args {
 		if strings.HasPrefix(a, "--output=") {
 			out = a
 		}
 	}
 	if strings.Contains(out, "registry.insecure") {
 		t.Errorf("output %q sets registry.insecure for a TLS registry", out)
+	}
+}
+
+func TestJobBuildKitFromRepository(t *testing.T) {
+	o := testBuildKitOptions(v1.ImageBuildSpec{
+		Source:      v1.ImageBuildSource{Git: gitSource("svc", "svc/Dockerfile")},
+		Destination: dest("v1"),
+	})
+	job, err := Job(o)
+	if err != nil {
+		t.Fatalf("Job() error = %v", err)
+	}
+	b := job.Spec.Template.Spec.Containers[0]
+	if b.Image != DefaultBuildKitBuilderImage {
+		t.Errorf("builder image = %q", b.Image)
+	}
+	wantArgs := []string{
+		"build",
+		"--frontend=dockerfile.v0",
+		"--local=context=/workspace/src/svc",
+		"--local=dockerfile=/workspace/src/svc",
+		"--opt=filename=Dockerfile",
+		"--output=type=image,\"name=harbor.example.com/proj/team/app:v1\",push=true,registry.insecure=true",
+	}
+	if !reflect.DeepEqual(b.Args, wantArgs) {
+		t.Errorf("builder args = %q\nwant %q", b.Args, wantArgs)
+	}
+	if got := envMap(b.Env)["BUILDKITD_FLAGS"]; got != "--oci-worker-no-process-sandbox" {
+		t.Errorf("BUILDKITD_FLAGS = %q", got)
+	}
+	// Without ROOTLESSKIT, buildctl-daemonless.sh runs buildkitd under rootlesskit.
+	if v, ok := envMap(b.Env)["ROOTLESSKIT"]; ok {
+		t.Errorf("ROOTLESSKIT = %q, want unset", v)
+	}
+	assertBuilderSecurity(t, b)
+	if hu := job.Spec.Template.Spec.HostUsers; hu != nil {
+		t.Errorf("HostUsers = %v, want unset so the builder's rootlesskit has its subuid range", *hu)
+	}
+	assertNoVolume(t, job, volDockerfile)
+	assertNoVolume(t, job, volWork)
+	assertNoVolume(t, job, volTmp)
+}
+
+func assertUserspaceSecurity(t *testing.T, podSpec corev1.PodSpec) {
+	t.Helper()
+	psc := podSpec.SecurityContext
+	if psc == nil || psc.RunAsNonRoot == nil || !*psc.RunAsNonRoot ||
+		psc.FSGroup == nil || *psc.FSGroup != builderUID ||
+		psc.SeccompProfile == nil || psc.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault {
+		t.Errorf("pod SecurityContext = %+v, want restricted defaults", psc)
+	}
+	sc := podSpec.Containers[0].SecurityContext
+	if sc == nil || sc.SeccompProfile == nil || sc.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault {
+		t.Errorf("builder seccomp = %+v, want RuntimeDefault", sc)
+	}
+	if sc == nil || sc.RunAsNonRoot == nil || !*sc.RunAsNonRoot ||
+		sc.RunAsUser == nil || *sc.RunAsUser != builderUID ||
+		sc.RunAsGroup == nil || *sc.RunAsGroup != builderUID {
+		t.Errorf("builder uid/gid = %+v, want non-root %d:%d", sc, builderUID, builderUID)
+	}
+	if sc == nil || sc.ReadOnlyRootFilesystem == nil || !*sc.ReadOnlyRootFilesystem {
+		t.Errorf("builder readOnlyRootFilesystem = %+v, want true", sc)
+	}
+	if sc == nil || sc.AllowPrivilegeEscalation == nil || *sc.AllowPrivilegeEscalation {
+		t.Errorf("builder allowPrivilegeEscalation = %+v, want false", sc)
+	}
+	if sc == nil || sc.Capabilities == nil || !slices.Equal(sc.Capabilities.Drop, []corev1.Capability{"ALL"}) ||
+		len(sc.Capabilities.Add) != 0 {
+		t.Errorf("builder capabilities = %+v, want drop ALL and no added capabilities", sc)
 	}
 }
 
@@ -342,6 +451,20 @@ func assertBuilderSecurity(t *testing.T, c corev1.Container) {
 	}
 }
 
+func assertMount(t *testing.T, c corev1.Container, name, mountPath string, readOnly bool) {
+	t.Helper()
+	for _, m := range c.VolumeMounts {
+		if m.Name == name {
+			if m.MountPath != mountPath || m.ReadOnly != readOnly {
+				t.Errorf("container %s mount %q = (%q, ro=%v), want (%q, ro=%v)",
+					c.Name, name, m.MountPath, m.ReadOnly, mountPath, readOnly)
+			}
+			return
+		}
+	}
+	t.Errorf("container %s missing mount %q (%s)", c.Name, name, mountPath)
+}
+
 func assertNoVolume(t *testing.T, job *batchv1.Job, name string) {
 	t.Helper()
 	if findVolume(job, name) != nil {
@@ -367,7 +490,7 @@ func envMap(env []corev1.EnvVar) map[string]string {
 }
 
 func TestJobSeccompProfileFromConfig(t *testing.T) {
-	o := testOptions(v1.ImageBuildSpec{Source: v1.ImageBuildSource{Dockerfile: "FROM alpine"}, Destination: dest("v1")})
+	o := testBuildKitOptions(v1.ImageBuildSpec{Source: v1.ImageBuildSource{Dockerfile: "FROM alpine"}, Destination: dest("v1")})
 	o.Config.SeccompProfile = "custom/build.json"
 	job, err := Job(o)
 	if err != nil {
@@ -380,7 +503,7 @@ func TestJobSeccompProfileFromConfig(t *testing.T) {
 }
 
 func TestJobWithoutMirrors(t *testing.T) {
-	o := testOptions(v1.ImageBuildSpec{Source: v1.ImageBuildSource{Dockerfile: "FROM alpine"}, Destination: dest("v1")})
+	o := testBuildKitOptions(v1.ImageBuildSpec{Source: v1.ImageBuildSource{Dockerfile: "FROM alpine"}, Destination: dest("v1")})
 	job, err := Job(o)
 	if err != nil {
 		t.Fatalf("Job() error = %v", err)
@@ -395,7 +518,7 @@ func TestJobWithoutMirrors(t *testing.T) {
 }
 
 func TestJobWithMirrors(t *testing.T) {
-	o := testOptions(v1.ImageBuildSpec{Source: v1.ImageBuildSource{Dockerfile: "FROM alpine"}, Destination: dest("v1")})
+	o := testBuildKitOptions(v1.ImageBuildSpec{Source: v1.ImageBuildSource{Dockerfile: "FROM alpine"}, Destination: dest("v1")})
 	o.Config.RegistryMirrors = map[string]string{
 		"quay.io":   "mir.example.com/quay.io",
 		"docker.io": "mir.example.com/docker.io",
@@ -423,24 +546,90 @@ func TestJobWithMirrors(t *testing.T) {
 	}
 }
 
-func TestConfigValidate(t *testing.T) {
+func TestJobRuntimeClassName(t *testing.T) {
+	u := testOptions(v1.ImageBuildSpec{Source: v1.ImageBuildSource{Dockerfile: "FROM alpine"}, Destination: dest("v1")})
+	u.Config.RuntimeClassName = "gvisor"
+	uJob, err := Job(u)
+	if err != nil {
+		t.Fatalf("Job(userspace+gvisor) error = %v", err)
+	}
+	if got := uJob.Spec.Template.Spec.RuntimeClassName; got == nil || *got != "gvisor" {
+		t.Fatalf("userspace RuntimeClassName = %v, want gvisor", got)
+	}
+	assertUserspaceSecurity(t, uJob.Spec.Template.Spec)
+
+	bk := testBuildKitOptions(v1.ImageBuildSpec{Source: v1.ImageBuildSource{Dockerfile: "FROM alpine"}, Destination: dest("v1")})
+	bk.Config.RuntimeClassName = "gvisor"
+	bkJob, err := Job(bk)
+	if err != nil {
+		t.Fatalf("Job(buildkit+gvisor) error = %v", err)
+	}
+	if got := bkJob.Spec.Template.Spec.RuntimeClassName; got == nil || *got != "gvisor" {
+		t.Fatalf("buildkit RuntimeClassName = %v, want gvisor", got)
+	}
+	sp := bkJob.Spec.Template.Spec.Containers[0].SecurityContext.SeccompProfile
+	if sp == nil || sp.Type != corev1.SeccompProfileTypeRuntimeDefault {
+		t.Fatalf("buildkit+gvisor seccomp = %+v, want RuntimeDefault when SeccompProfile is empty", sp)
+	}
+
+	bk.Config.SeccompProfile = "custom/kata.json"
+	bkExplicit, err := Job(bk)
+	if err != nil {
+		t.Fatalf("Job(buildkit+gvisor+custom seccomp) error = %v", err)
+	}
+	sp2 := bkExplicit.Spec.Template.Spec.Containers[0].SecurityContext.SeccompProfile
+	if sp2 == nil || sp2.Type != corev1.SeccompProfileTypeLocalhost || sp2.LocalhostProfile == nil || *sp2.LocalhostProfile != "custom/kata.json" {
+		t.Fatalf("buildkit+gvisor+explicit seccomp = %+v, want Localhost custom/kata.json", sp2)
+	}
+}
+
+func TestConfigHelpersAndValidate(t *testing.T) {
+	if got := (Config{}).EffectiveBuilderMode(); got != BuilderModeUserspace {
+		t.Errorf("empty EffectiveBuilderMode = %q, want %q", got, BuilderModeUserspace)
+	}
+	if got := (Config{BuilderMode: BuilderModeBuildKit}).EffectiveBuilderMode(); got != BuilderModeBuildKit {
+		t.Errorf("buildkit EffectiveBuilderMode = %q", got)
+	}
+	if got := (Config{}).EffectiveBuilderImage(); got != DefaultUserspaceBuilderImage {
+		t.Errorf("empty userspace EffectiveBuilderImage = %q", got)
+	}
+	if got := (Config{BuilderMode: BuilderModeBuildKit}).EffectiveBuilderImage(); got != DefaultBuildKitBuilderImage {
+		t.Errorf("empty buildkit EffectiveBuilderImage = %q", got)
+	}
+	if got := (Config{BuilderImage: "custom:v1"}).EffectiveBuilderImage(); got != "custom:v1" {
+		t.Errorf("override EffectiveBuilderImage = %q", got)
+	}
+	if got := (Config{}).PodSecurityLevel(); got != "restricted" {
+		t.Errorf("userspace PodSecurityLevel = %q, want restricted", got)
+	}
+	if got := (Config{BuilderMode: BuilderModeBuildKit}).PodSecurityLevel(); got != "baseline" {
+		t.Errorf("buildkit PodSecurityLevel = %q, want baseline", got)
+	}
+
 	tests := []struct {
 		name    string
-		mirrors map[string]string
+		cfg     Config
 		wantErr bool
 	}{
 		{name: "none"},
-		{name: "path", mirrors: map[string]string{"docker.io": "mir.example.com/docker.io"}},
-		{name: "port", mirrors: map[string]string{"registry.local:5000": "mir.example.com:8443"}},
-		{name: "scheme", mirrors: map[string]string{"docker.io": "https://mir.example.com"}, wantErr: true},
-		{name: "quote", mirrors: map[string]string{"docker.io": `mir.example.com/"x`}, wantErr: true},
-		{name: "newline", mirrors: map[string]string{"docker.io": "mir.example.com\n[x]"}, wantErr: true},
-		{name: "bad host", mirrors: map[string]string{`docker.io"]`: "mir.example.com"}, wantErr: true},
-		{name: "empty mirror", mirrors: map[string]string{"docker.io": ""}, wantErr: true},
+		{name: "userspace", cfg: Config{BuilderMode: BuilderModeUserspace}},
+		{name: "buildkit", cfg: Config{BuilderMode: BuilderModeBuildKit}},
+		{name: "invalid builder mode", cfg: Config{BuilderMode: "kaniko"}, wantErr: true},
+		{name: "valid runtimeClassName", cfg: Config{RuntimeClassName: "gvisor"}},
+		{name: "valid subdomain runtimeClassName", cfg: Config{RuntimeClassName: "kata-qemu.example.com"}},
+		{name: "invalid runtimeClassName uppercase", cfg: Config{RuntimeClassName: "GVisor"}, wantErr: true},
+		{name: "invalid runtimeClassName slash", cfg: Config{RuntimeClassName: "bad/rc"}, wantErr: true},
+		{name: "path", cfg: Config{RegistryMirrors: map[string]string{"docker.io": "mir.example.com/docker.io"}}},
+		{name: "port", cfg: Config{RegistryMirrors: map[string]string{"registry.local:5000": "mir.example.com:8443"}}},
+		{name: "scheme", cfg: Config{RegistryMirrors: map[string]string{"docker.io": "https://mir.example.com"}}, wantErr: true},
+		{name: "quote", cfg: Config{RegistryMirrors: map[string]string{"docker.io": `mir.example.com/"x`}}, wantErr: true},
+		{name: "newline", cfg: Config{RegistryMirrors: map[string]string{"docker.io": "mir.example.com\n[x]"}}, wantErr: true},
+		{name: "bad host", cfg: Config{RegistryMirrors: map[string]string{`docker.io"]`: "mir.example.com"}}, wantErr: true},
+		{name: "empty mirror", cfg: Config{RegistryMirrors: map[string]string{"docker.io": ""}}, wantErr: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := Config{RegistryMirrors: tt.mirrors}.Validate()
+			err := tt.cfg.Validate()
 			if (err != nil) != tt.wantErr {
 				t.Errorf("Validate() error = %v, wantErr %v", err, tt.wantErr)
 			}
@@ -553,9 +742,8 @@ func TestBaseImageScriptSynthesisAndOverrideRegistry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Job() error = %v", err)
 	}
-	out := job.Spec.Template.Spec.Containers[0].Args[len(job.Spec.Template.Spec.Containers[0].Args)-1]
-	if !strings.Contains(out, `"name=override.example.com/custom/proj/team/app:v2"`) {
-		t.Errorf("output = %q, want override registry image ref", out)
+	if !slices.Contains(job.Spec.Template.Spec.Containers[0].Args, "--destination=override.example.com/custom/proj/team/app:v2") {
+		t.Errorf("args = %q, want override registry destination", job.Spec.Template.Spec.Containers[0].Args)
 	}
 
 	invalidCases := []struct {
@@ -592,52 +780,77 @@ func TestBaseImageScriptSynthesisAndOverrideRegistry(t *testing.T) {
 }
 
 func TestJobSecurityHardening(t *testing.T) {
-	o := testOptions(v1.ImageBuildSpec{
-		Source:      v1.ImageBuildSource{Git: gitSource("svc", "svc/Dockerfile")},
-		Destination: dest("v1"),
-	})
-	job, err := Job(o)
-	if err != nil {
-		t.Fatalf("Job() error = %v", err)
-	}
-	podSpec := job.Spec.Template.Spec
-	if podSpec.HostNetwork || podSpec.HostPID || podSpec.HostIPC {
-		t.Fatalf("pod must not enable host namespaces: net=%v pid=%v ipc=%v", podSpec.HostNetwork, podSpec.HostPID, podSpec.HostIPC)
-	}
-	if podSpec.AutomountServiceAccountToken == nil || *podSpec.AutomountServiceAccountToken {
-		t.Fatalf("AutomountServiceAccountToken = %v, want false", podSpec.AutomountServiceAccountToken)
-	}
-	if podSpec.EnableServiceLinks == nil || *podSpec.EnableServiceLinks {
-		t.Fatalf("EnableServiceLinks = %v, want false", podSpec.EnableServiceLinks)
-	}
-	if podSpec.SecurityContext == nil || podSpec.SecurityContext.FSGroup == nil || *podSpec.SecurityContext.FSGroup != builderUID {
-		t.Fatalf("PodSecurityContext = %+v, want FSGroup=%d", podSpec.SecurityContext, builderUID)
-	}
-	for _, v := range podSpec.Volumes {
-		if v.HostPath != nil {
-			t.Fatalf("hostPath volume %q is forbidden", v.Name)
-		}
-	}
+	for _, tc := range []struct {
+		name string
+		opts Options
+	}{
+		{
+			name: "userspace",
+			opts: testOptions(v1.ImageBuildSpec{
+				Source:      v1.ImageBuildSource{Git: gitSource("svc", "svc/Dockerfile")},
+				Destination: dest("v1"),
+			}),
+		},
+		{
+			name: "buildkit",
+			opts: testBuildKitOptions(v1.ImageBuildSpec{
+				Source:      v1.ImageBuildSource{Git: gitSource("svc", "svc/Dockerfile")},
+				Destination: dest("v1"),
+			}),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			job, err := Job(tc.opts)
+			if err != nil {
+				t.Fatalf("Job() error = %v", err)
+			}
+			podSpec := job.Spec.Template.Spec
+			if podSpec.HostNetwork || podSpec.HostPID || podSpec.HostIPC {
+				t.Fatalf("pod must not enable host namespaces: net=%v pid=%v ipc=%v", podSpec.HostNetwork, podSpec.HostPID, podSpec.HostIPC)
+			}
+			if podSpec.AutomountServiceAccountToken == nil || *podSpec.AutomountServiceAccountToken {
+				t.Fatalf("AutomountServiceAccountToken = %v, want false", podSpec.AutomountServiceAccountToken)
+			}
+			if podSpec.EnableServiceLinks == nil || *podSpec.EnableServiceLinks {
+				t.Fatalf("EnableServiceLinks = %v, want false", podSpec.EnableServiceLinks)
+			}
+			if podSpec.SecurityContext == nil || podSpec.SecurityContext.FSGroup == nil || *podSpec.SecurityContext.FSGroup != builderUID {
+				t.Fatalf("PodSecurityContext = %+v, want FSGroup=%d", podSpec.SecurityContext, builderUID)
+			}
+			for _, v := range podSpec.Volumes {
+				if v.HostPath != nil {
+					t.Fatalf("hostPath volume %q is forbidden", v.Name)
+				}
+			}
 
-	clone := podSpec.InitContainers[0]
-	if clone.SecurityContext == nil ||
-		clone.SecurityContext.RunAsNonRoot == nil || !*clone.SecurityContext.RunAsNonRoot ||
-		clone.SecurityContext.RunAsUser == nil || *clone.SecurityContext.RunAsUser != builderUID ||
-		clone.SecurityContext.AllowPrivilegeEscalation == nil || *clone.SecurityContext.AllowPrivilegeEscalation ||
-		clone.SecurityContext.SeccompProfile == nil || clone.SecurityContext.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault ||
-		clone.SecurityContext.Capabilities == nil || !slices.Equal(clone.SecurityContext.Capabilities.Drop, []corev1.Capability{"ALL"}) {
-		t.Fatalf("clone SecurityContext not properly hardened: %+v", clone.SecurityContext)
-	}
-	if envMap(clone.Env)["GIT_ALLOW_PROTOCOL"] != "https" {
-		t.Fatalf("GIT_ALLOW_PROTOCOL = %q, want https", envMap(clone.Env)["GIT_ALLOW_PROTOCOL"])
-	}
-	if !strings.Contains(clone.Command[2], `--no-recurse-submodules -- "$GIT_URL" "$GIT_REVISION"`) {
-		t.Fatalf("cloneScript missing option-injection guard: %s", clone.Command[2])
-	}
+			clone := podSpec.InitContainers[0]
+			if clone.SecurityContext == nil ||
+				clone.SecurityContext.RunAsNonRoot == nil || !*clone.SecurityContext.RunAsNonRoot ||
+				clone.SecurityContext.RunAsUser == nil || *clone.SecurityContext.RunAsUser != builderUID ||
+				clone.SecurityContext.AllowPrivilegeEscalation == nil || *clone.SecurityContext.AllowPrivilegeEscalation ||
+				clone.SecurityContext.SeccompProfile == nil || clone.SecurityContext.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault ||
+				clone.SecurityContext.Capabilities == nil || !slices.Equal(clone.SecurityContext.Capabilities.Drop, []corev1.Capability{"ALL"}) {
+				t.Fatalf("clone SecurityContext not properly hardened: %+v", clone.SecurityContext)
+			}
+			if envMap(clone.Env)["GIT_ALLOW_PROTOCOL"] != "https" {
+				t.Fatalf("GIT_ALLOW_PROTOCOL = %q, want https", envMap(clone.Env)["GIT_ALLOW_PROTOCOL"])
+			}
+			if !strings.Contains(clone.Command[2], `--no-recurse-submodules -- "$GIT_URL" "$GIT_REVISION"`) {
+				t.Fatalf("cloneScript missing option-injection guard: %s", clone.Command[2])
+			}
 
-	builder := podSpec.Containers[0]
-	if builder.SecurityContext == nil || builder.SecurityContext.RunAsNonRoot == nil || !*builder.SecurityContext.RunAsNonRoot {
-		t.Fatalf("builder RunAsNonRoot = %v, want true", builder.SecurityContext)
+			builder := podSpec.Containers[0]
+			if tc.name == "userspace" {
+				assertUserspaceSecurity(t, podSpec)
+				if clone.SecurityContext.ReadOnlyRootFilesystem == nil || !*clone.SecurityContext.ReadOnlyRootFilesystem {
+					t.Fatalf("userspace clone ReadOnlyRootFilesystem = %+v, want true", clone.SecurityContext)
+				}
+			} else {
+				if builder.SecurityContext == nil || builder.SecurityContext.RunAsNonRoot == nil || !*builder.SecurityContext.RunAsNonRoot {
+					t.Fatalf("builder RunAsNonRoot = %v, want true", builder.SecurityContext)
+				}
+			}
+		})
 	}
 }
 
