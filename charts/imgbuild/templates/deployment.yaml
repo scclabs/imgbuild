@@ -41,17 +41,32 @@ spec:
         - name: manager
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- $builderMode := .Values.config.builderMode | default "userspace" }}
+          {{- $builderImage := .Values.config.builderImage }}
+          {{- if not $builderImage }}
+          {{- if eq $builderMode "buildkit" }}
+          {{- $builderImage = "moby/buildkit:v0.34.1-rootless" }}
+          {{- else }}
+          {{- $builderImage = printf "%s:%s" .Values.executorImage.repository (.Values.executorImage.tag | default .Chart.AppVersion) }}
+          {{- end }}
+          {{- end }}
           args:
             - --metrics-bind-address=0
             - --health-probe-bind-address=:8081
             - --leader-elect={{ .Values.leaderElection }}
             - --max-concurrent-reconciles={{ .Values.maxConcurrentReconciles }}
+            - --builder-mode={{ $builderMode }}
+            {{- if .Values.config.runtimeClassName }}
+            - --runtime-class-name={{ .Values.config.runtimeClassName }}
+            {{- end }}
             - --registry={{ .Values.config.registry }}
             - --registry-project-prefix={{ .Values.config.registryProjectPrefix }}
             - --registry-insecure={{ .Values.config.registryInsecure }}
-            - --builder-image={{ .Values.config.builderImage }}
+            - --builder-image={{ $builderImage }}
             - --git-image={{ .Values.config.gitImage }}
+            {{- if and (eq $builderMode "buildkit") .Values.config.seccompProfile }}
             - --seccomp-profile={{ .Values.config.seccompProfile }}
+            {{- end }}
             {{- range $host, $mirror := .Values.config.registryMirrors }}
             - --registry-mirror={{ $host }}={{ $mirror }}
             {{- end }}

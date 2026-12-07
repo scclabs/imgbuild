@@ -75,7 +75,7 @@ func main() {
 	var probeAddr string
 	var secureMetrics bool
 	var enableHTTP2 bool
-	var registry, registryProjectPrefix, builderImage, gitImage string
+	var registry, registryProjectPrefix, builderMode, builderImage, gitImage, runtimeClassName string
 	var registryInsecure bool
 	var seccompProfile string
 	var registryMirrors, excludeNodes stringList
@@ -100,20 +100,25 @@ func main() {
 	flag.StringVar(&metricsCertKey, "metrics-cert-key", "tls.key", "The name of the metrics server key file.")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
+	flag.StringVar(&builderMode, "builder-mode", string(imagebuild.BuilderModeUserspace),
+		"The builder execution mode: userspace (zero-privilege, default) or buildkit (rootless BuildKit).")
+	flag.StringVar(&runtimeClassName, "runtime-class-name", "",
+		"Optional Pod RuntimeClassName for build Pods (e.g. gvisor or kata).")
 	flag.StringVar(&registry, "registry", "", "The domain of the registry the builds push to. Builds fail without it.")
 	flag.StringVar(&registryProjectPrefix, "registry-project-prefix", "",
 		"Optional prefix prepended to the namespace to form the default Harbor project name. "+
 			"Empty (default) pushes to the project named after the namespace, matching workspace's 1:1 projects.")
 	flag.BoolVar(&registryInsecure, "registry-insecure", false, "Push to the registry over plain HTTP.")
-	flag.StringVar(&seccompProfile, "seccomp-profile", imagebuild.DefaultSeccompProfile,
-		"The Localhost seccomp profile of the build pods, relative to the seccomp directory of the kubelet. "+
-			"It must exist on every node a build can run on.")
+	flag.StringVar(&seccompProfile, "seccomp-profile", "",
+		"Used in buildkit mode: the Localhost seccomp profile of the build pods, relative to the seccomp "+
+			"directory of the kubelet. Empty defaults to "+imagebuild.DefaultSeccompProfile+
+			" (or RuntimeDefault when --runtime-class-name is set).")
 	flag.Var(&registryMirrors, "registry-mirror",
 		"A registry mirror for the pulls of the builds, as <registry>=<mirror>, "+
 			"e.g. docker.io=mirror.example.com/docker.io. Can be repeated.")
 	flag.Var(&excludeNodes, "exclude-node", "The name of a node the build pods must not run on. Can be repeated.")
-	flag.StringVar(&builderImage, "builder-image", "moby/buildkit:v0.34.1-rootless",
-		"The rootless BuildKit image that runs the builds.")
+	flag.StringVar(&builderImage, "builder-image", "",
+		"The image that runs the builds. Empty selects the default image for --builder-mode.")
 	flag.StringVar(&gitImage, "git-image", "alpine/git:v2.54.0",
 		"The image that clones the build context. It needs git and sh.")
 	flag.IntVar(&maxConcurrentReconciles, "max-concurrent-reconciles", controller.DefaultMaxConcurrentReconciles,
@@ -127,8 +132,10 @@ func main() {
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
 
 	buildConfig := imagebuild.Config{
+		BuilderMode:           imagebuild.BuilderMode(builderMode),
 		BuilderImage:          builderImage,
 		GitImage:              gitImage,
+		RuntimeClassName:      runtimeClassName,
 		Registry:              registry,
 		RegistryProjectPrefix: registryProjectPrefix,
 		RegistryInsecure:      registryInsecure,

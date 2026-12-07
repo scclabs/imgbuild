@@ -1,4 +1,4 @@
-// Package imagebuild renders the Job that builds an ImageBuild with BuildKit. It
+// Package imagebuild renders the Job that builds and pushes an ImageBuild. It
 // does no I/O, so the rendering can be tested on its own.
 package imagebuild
 
@@ -23,6 +23,21 @@ import (
 	"github.com/scclabs/imgbuild/pkg/naming"
 )
 
+// BuilderMode selects how ImageBuild Jobs build and push OCI images.
+type BuilderMode string
+
+const (
+	// BuilderModeUserspace runs zero-privilege userspace Dockerfile builds with imgbuild-executor.
+	BuilderModeUserspace BuilderMode = "userspace"
+	// BuilderModeBuildKit runs Rootless BuildKit builds (requires baseline PSS and Localhost seccomp).
+	BuilderModeBuildKit BuilderMode = "buildkit"
+
+	// DefaultUserspaceBuilderImage is the default executor image for userspace mode.
+	DefaultUserspaceBuilderImage = "ghcr.io/scclabs/imgbuild-executor:latest"
+	// DefaultBuildKitBuilderImage is the default builder image for buildkit mode.
+	DefaultBuildKitBuilderImage = "moby/buildkit:v0.34.1-rootless"
+)
+
 const (
 	// DockerfileKey is the key of the inline Dockerfile in its ConfigMap.
 	DockerfileKey = "Dockerfile"
@@ -30,19 +45,26 @@ const (
 	Timeout = time.Hour
 
 	workspaceSrc    = "/workspace/src"
+	workspaceWork   = "/workspace/work"
 	dockerfileMount = "/workspace/dockerfile"
 	dockerConfigDir = "/var/run/imgbuild/docker"
-	// builderUID runs the rootless BuildKit of the image. Its rootlesskit maps this
-	// uid to root in a user namespace of its own; the pod stays in the host user
-	// namespace, because hostUsers false leaves no subuid range for that mapping.
+	tmpDir          = "/tmp"
+	terminationLog  = "/dev/termination-log"
+	// builderUID runs the build container and the git clone init container.
 	builderUID   = 1000
 	metadataFile = "/tmp/metadata.json"
 	// buildkitdConfigFile is where the build script writes the BuildKit config.
 	buildkitdConfigFile = "/tmp/buildkitd.toml"
 
 	volSrc        = "src"
+	volWork       = "work"
+	volTmp        = "tmp"
 	volDockerfile = "dockerfile"
 	volRegistry   = "registry"
+
+	builderContainerName = "build"
+
+	capAll corev1.Capability = "ALL"
 )
 
 // cloneScript fetches the revision into the working directory. The URL and the
@@ -85,10 +107,16 @@ const DefaultSeccompProfile = "operator/imgbuild.json"
 
 // Config is the platform configuration a build needs.
 type Config struct {
-	// BuilderImage is the BuildKit rootless image, with its tag.
+	// BuilderMode selects the build execution backend: "userspace" (default) or "buildkit".
+	BuilderMode BuilderMode
+	// BuilderImage overrides the builder image with its tag. Empty uses the
+	// default image for EffectiveBuilderMode().
 	BuilderImage string
 	// GitImage clones the build context. It needs git and sh.
 	GitImage string
+	// RuntimeClassName optionally sets PodSpec.RuntimeClassName on build Pods
+	// (for example "gvisor" or "kata").
+	RuntimeClassName string
 	// Registry is the domain of the registry the image is pushed to.
 	Registry string
 	// RegistryProjectPrefix is prepended to the build namespace when forming the
@@ -97,11 +125,11 @@ type Config struct {
 	RegistryProjectPrefix string
 	// RegistryInsecure pushes over plain HTTP.
 	RegistryInsecure bool
-	// SeccompProfile is the Localhost seccomp profile of the build pods, relative
-	// to the seccomp directory of the kubelet. It must exist on every node a build
-	// can run on. Empty means DefaultSeccompProfile.
+	// SeccompProfile is used in buildkit mode as the Localhost seccomp profile
+	// of the build pods, relative to the seccomp directory of the kubelet.
+	// Empty means DefaultSeccompProfile (or RuntimeDefault when RuntimeClassName is set).
 	SeccompProfile string
-	// RegistryMirrors maps a registry domain to the mirror BuildKit pulls its
+	// RegistryMirrors maps a registry domain to the mirror builds pull base
 	// images from, for example "docker.io" to "mirror.example.com/docker.io".
 	// Pushes are not affected.
 	RegistryMirrors map[string]string
@@ -109,8 +137,48 @@ type Config struct {
 	ExcludeNodes []string
 }
 
+// EffectiveBuilderMode returns the configured builder mode, defaulting empty to BuilderModeUserspace.
+func (c Config) EffectiveBuilderMode() BuilderMode {
+	if c.BuilderMode == "" {
+		return BuilderModeUserspace
+	}
+	return c.BuilderMode
+}
+
+// EffectiveBuilderImage returns BuilderImage when set, or the default image for EffectiveBuilderMode().
+func (c Config) EffectiveBuilderImage() string {
+	if img := strings.TrimSpace(c.BuilderImage); img != "" {
+		return img
+	}
+	if c.EffectiveBuilderMode() == BuilderModeBuildKit {
+		return DefaultBuildKitBuilderImage
+	}
+	return DefaultUserspaceBuilderImage
+}
+
+// PodSecurityLevel returns the Pod Security Standard enforce level required by
+// EffectiveBuilderMode(): "restricted" for userspace, "baseline" for buildkit.
+func (c Config) PodSecurityLevel() string {
+	if c.EffectiveBuilderMode() == BuilderModeBuildKit {
+		return "baseline"
+	}
+	return "restricted"
+}
+
 // Validate reports whether the configuration can be rendered into a build.
 func (c Config) Validate() error {
+	switch c.BuilderMode {
+	case "", BuilderModeUserspace, BuilderModeBuildKit:
+	default:
+		return fmt.Errorf("builderMode %q must be %q or %q",
+			c.BuilderMode, BuilderModeUserspace, BuilderModeBuildKit)
+	}
+	if c.RuntimeClassName != "" {
+		if errs := validation.IsDNS1123Subdomain(c.RuntimeClassName); len(errs) > 0 {
+			return fmt.Errorf("runtimeClassName %q is invalid: %s",
+				c.RuntimeClassName, strings.Join(errs, "; "))
+		}
+	}
 	if reg := strings.TrimRight(strings.TrimSpace(c.Registry), "/"); reg != "" {
 		if !isValidRegistryRef(reg) {
 			return fmt.Errorf("registry %q is not a domain with an optional path", c.Registry)
@@ -430,9 +498,12 @@ func DockerfileConfigMap(o Options) *corev1.ConfigMap {
 }
 
 // Job renders the Job that clones the repository, builds the image and pushes
-// it to the registry. The Job needs a Localhost seccomp profile and the setuid
-// newuidmap, so it belongs in the build namespace and never in a project namespace.
+// it to the registry. In userspace mode the Job runs under the restricted Pod
+// Security level; in buildkit mode it runs Rootless BuildKit under baseline.
 func Job(o Options) (*batchv1.Job, error) {
+	if err := o.Config.Validate(); err != nil {
+		return nil, err
+	}
 	if err := Validate(o.Name, o.Spec); err != nil {
 		return nil, err
 	}
@@ -443,6 +514,7 @@ func Job(o Options) (*batchv1.Job, error) {
 	labels := Labels(o)
 	registry := o.Config.EffectiveRegistry(o.Spec.Destination)
 	refs := ImageRefs(registry, o.HarborProject, o.Spec.Destination)
+	userspace := o.Config.EffectiveBuilderMode() == BuilderModeUserspace
 
 	mounts := []corev1.VolumeMount{
 		{Name: volSrc, MountPath: workspaceSrc},
@@ -459,6 +531,16 @@ func Job(o Options) (*batchv1.Job, error) {
 			Items:      []corev1.KeyToPath{{Key: corev1.DockerConfigJsonKey, Path: "config.json"}},
 		}}},
 	}
+	if userspace {
+		volumes = append(volumes,
+			corev1.Volume{Name: volWork, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+			corev1.Volume{Name: volTmp, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+		)
+		mounts = append(mounts,
+			corev1.VolumeMount{Name: volWork, MountPath: workspaceWork},
+			corev1.VolumeMount{Name: volTmp, MountPath: tmpDir},
+		)
+	}
 	if EffectiveDockerfile(o.Spec.Source) != "" {
 		volumes = append(volumes, corev1.Volume{Name: volDockerfile, VolumeSource: corev1.VolumeSource{
 			ConfigMap: &corev1.ConfigMapVolumeSource{
@@ -470,37 +552,139 @@ func Job(o Options) (*batchv1.Job, error) {
 	}
 
 	var inits []corev1.Container
-	if g := o.Spec.Source.Git; g != nil {
-		revision := g.Revision
-		if revision == "" {
-			revision = "HEAD"
-		}
-		inits = append(inits, corev1.Container{
-			Name:    "clone",
-			Image:   o.Config.GitImage,
-			Command: []string{"sh", "-c", cloneScript},
-			Env: []corev1.EnvVar{
-				{Name: "GIT_URL", Value: g.URL},
-				{Name: "GIT_REVISION", Value: revision},
-				{Name: "GIT_TERMINAL_PROMPT", Value: "0"},
-				{Name: "GIT_ALLOW_PROTOCOL", Value: "https"},
-				// The emptyDir may not be owned by the user the clone runs as.
-				{Name: "GIT_CONFIG_COUNT", Value: "1"},
-				{Name: "GIT_CONFIG_KEY_0", Value: "safe.directory"},
-				{Name: "GIT_CONFIG_VALUE_0", Value: "*"},
-			},
-			VolumeMounts: mounts[:1],
-			SecurityContext: &corev1.SecurityContext{
-				RunAsNonRoot:             new(true),
-				RunAsUser:                new(int64(builderUID)),
-				RunAsGroup:               new(int64(builderUID)),
-				AllowPrivilegeEscalation: new(false),
-				SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
-				Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
-			},
-		})
+	if o.Spec.Source.Git != nil {
+		inits = append(inits, cloneInitContainer(o, userspace))
 	}
 
+	var builder corev1.Container
+	podSecurity := &corev1.PodSecurityContext{FSGroup: new(int64(builderUID))}
+	if userspace {
+		dockerfilePath := path.Join(dockerfileDir, dockerfileName)
+		builder = userspaceBuildContainer(o, contextDir, dockerfilePath, refs, mounts)
+		podSecurity.RunAsNonRoot = new(true)
+		podSecurity.SeccompProfile = &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}
+	} else {
+		builder = buildkitBuildContainer(o, contextDir, dockerfileDir, dockerfileName, refs, mounts)
+	}
+
+	var runtimeClassName *string
+	if o.Config.RuntimeClassName != "" {
+		runtimeClassName = new(o.Config.RuntimeClassName)
+	}
+
+	return &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Name: o.Name, Namespace: o.Namespace, Labels: labels},
+		Spec: batchv1.JobSpec{
+			BackoffLimit:          new(int32(0)),
+			ActiveDeadlineSeconds: new(int64(Timeout / time.Second)),
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: labels},
+				Spec: corev1.PodSpec{
+					RestartPolicy:                corev1.RestartPolicyNever,
+					RuntimeClassName:             runtimeClassName,
+					Affinity:                     excludeNodes(o.Config.ExcludeNodes),
+					AutomountServiceAccountToken: new(false),
+					EnableServiceLinks:           new(false),
+					SecurityContext:              podSecurity,
+					InitContainers:               inits,
+					Containers:                   []corev1.Container{builder},
+					Volumes:                      volumes,
+				},
+			},
+		},
+	}, nil
+}
+
+func cloneInitContainer(o Options, userspace bool) corev1.Container {
+	g := o.Spec.Source.Git
+	revision := g.Revision
+	if revision == "" {
+		revision = "HEAD"
+	}
+	cloneMounts := []corev1.VolumeMount{{Name: volSrc, MountPath: workspaceSrc}}
+	sc := &corev1.SecurityContext{
+		RunAsNonRoot:             new(true),
+		RunAsUser:                new(int64(builderUID)),
+		RunAsGroup:               new(int64(builderUID)),
+		AllowPrivilegeEscalation: new(false),
+		SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+		Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{capAll}},
+	}
+	if userspace {
+		cloneMounts = append(cloneMounts, corev1.VolumeMount{Name: volTmp, MountPath: tmpDir})
+		sc.ReadOnlyRootFilesystem = new(true)
+	}
+	return corev1.Container{
+		Name:    "clone",
+		Image:   o.Config.GitImage,
+		Command: []string{"sh", "-c", cloneScript},
+		Env: []corev1.EnvVar{
+			{Name: "GIT_URL", Value: g.URL},
+			{Name: "GIT_REVISION", Value: revision},
+			{Name: "GIT_TERMINAL_PROMPT", Value: "0"},
+			{Name: "GIT_ALLOW_PROTOCOL", Value: "https"},
+			// The emptyDir may not be owned by the user the clone runs as.
+			{Name: "GIT_CONFIG_COUNT", Value: "1"},
+			{Name: "GIT_CONFIG_KEY_0", Value: "safe.directory"},
+			{Name: "GIT_CONFIG_VALUE_0", Value: "*"},
+		},
+		VolumeMounts:    cloneMounts,
+		SecurityContext: sc,
+	}
+}
+
+func userspaceBuildContainer(
+	o Options,
+	contextDir, dockerfilePath string,
+	refs []string,
+	mounts []corev1.VolumeMount,
+) corev1.Container {
+	args := make([]string, 0, 5+len(refs)+len(o.Config.RegistryMirrors))
+	args = append(args,
+		"--context="+contextDir,
+		"--dockerfile="+dockerfilePath,
+	)
+	for _, ref := range refs {
+		args = append(args, "--destination="+ref)
+	}
+	args = append(args,
+		"--workdir="+workspaceWork,
+		"--termination-log="+terminationLog,
+	)
+	if o.Config.RegistryInsecure {
+		args = append(args, "--registry-insecure")
+	}
+	for _, host := range slices.Sorted(maps.Keys(o.Config.RegistryMirrors)) {
+		args = append(args, "--registry-mirror="+host+"="+o.Config.RegistryMirrors[host])
+	}
+	return corev1.Container{
+		Name:  builderContainerName,
+		Image: o.Config.EffectiveBuilderImage(),
+		Args:  args,
+		Env: []corev1.EnvVar{
+			{Name: "DOCKER_CONFIG", Value: dockerConfigDir},
+			{Name: "PROOT_TMP_DIR", Value: tmpDir},
+			{Name: "TMPDIR", Value: tmpDir},
+		},
+		VolumeMounts: mounts,
+		SecurityContext: &corev1.SecurityContext{
+			RunAsNonRoot:             new(true),
+			RunAsUser:                new(int64(builderUID)),
+			RunAsGroup:               new(int64(builderUID)),
+			ReadOnlyRootFilesystem:   new(true),
+			AllowPrivilegeEscalation: new(false),
+			SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+			Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{capAll}},
+		},
+	}
+}
+
+func buildkitBuildContainer(
+	o Options,
+	contextDir, dockerfileDir, dockerfileName string,
+	refs []string,
+	mounts []corev1.VolumeMount,
+) corev1.Container {
 	flags := "--oci-worker-no-process-sandbox"
 	env := []corev1.EnvVar{
 		// ROOTLESSKIT is not set, so buildctl-daemonless.sh starts buildkitd under rootlesskit.
@@ -514,9 +698,9 @@ func Job(o Options) (*batchv1.Job, error) {
 	// without cgroups, so it does not need the writable /sys that the pod lacks.
 	env = append(env, corev1.EnvVar{Name: "BUILDKITD_FLAGS", Value: flags})
 
-	builder := corev1.Container{
-		Name:    "build",
-		Image:   o.Config.BuilderImage,
+	return corev1.Container{
+		Name:    builderContainerName,
+		Image:   o.Config.EffectiveBuilderImage(),
 		Command: []string{"sh", "-c", buildScript, "buildctl"},
 		Args: []string{
 			"build",
@@ -530,44 +714,30 @@ func Job(o Options) (*batchv1.Job, error) {
 		VolumeMounts: mounts,
 		// rootlesskit runs newuidmap, a setuid binary, so escalation stays allowed.
 		// SETUID and SETGID let it write the uid map. The default seccomp profile
-		// blocks the namespace calls rootlesskit makes, so the pod runs with the
-		// Localhost profile that allows them. The baseline Pod Security level accepts it.
+		// blocks the namespace calls rootlesskit makes on standard runtimes, so
+		// buildkit uses the Localhost profile unless a sandbox RuntimeClassName is set.
 		SecurityContext: &corev1.SecurityContext{
 			RunAsNonRoot:             new(true),
 			RunAsUser:                new(int64(builderUID)),
 			RunAsGroup:               new(int64(builderUID)),
 			AllowPrivilegeEscalation: new(true),
-			SeccompProfile: &corev1.SeccompProfile{
-				Type:             corev1.SeccompProfileTypeLocalhost,
-				LocalhostProfile: new(o.Config.seccompProfile()),
-			},
+			SeccompProfile:           o.Config.buildkitSeccompProfile(),
 			Capabilities: &corev1.Capabilities{
-				Drop: []corev1.Capability{"ALL"},
+				Drop: []corev1.Capability{capAll},
 				Add:  []corev1.Capability{"SETUID", "SETGID"},
 			},
 		},
 	}
+}
 
-	return &batchv1.Job{
-		ObjectMeta: metav1.ObjectMeta{Name: o.Name, Namespace: o.Namespace, Labels: labels},
-		Spec: batchv1.JobSpec{
-			BackoffLimit:          new(int32(0)),
-			ActiveDeadlineSeconds: new(int64(Timeout / time.Second)),
-			Template: corev1.PodTemplateSpec{
-				ObjectMeta: metav1.ObjectMeta{Labels: labels},
-				Spec: corev1.PodSpec{
-					RestartPolicy:                corev1.RestartPolicyNever,
-					Affinity:                     excludeNodes(o.Config.ExcludeNodes),
-					AutomountServiceAccountToken: new(false),
-					EnableServiceLinks:           new(false),
-					SecurityContext:              &corev1.PodSecurityContext{FSGroup: new(int64(builderUID))},
-					InitContainers:               inits,
-					Containers:                   []corev1.Container{builder},
-					Volumes:                      volumes,
-				},
-			},
-		},
-	}, nil
+func (c Config) buildkitSeccompProfile() *corev1.SeccompProfile {
+	if c.RuntimeClassName != "" && c.SeccompProfile == "" {
+		return &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}
+	}
+	return &corev1.SeccompProfile{
+		Type:             corev1.SeccompProfileTypeLocalhost,
+		LocalhostProfile: new(c.seccompProfile()),
+	}
 }
 
 // excludeNodes keeps a pod off the nodes with the given names, or returns nil

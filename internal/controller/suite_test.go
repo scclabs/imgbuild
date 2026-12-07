@@ -98,9 +98,8 @@ var _ = BeforeSuite(func() {
 		APIReader: mgr.GetAPIReader(),
 		Recorder:  mgr.GetEventRecorder("imgbuild"),
 		Config: imagebuild.Config{
-			BuilderImage: "moby/buildkit:v0.34.1-rootless",
-			GitImage:     "alpine/git:v2.54.0",
-			Registry:     "cr.example.com:7443",
+			GitImage: "alpine/git:v2.54.0",
+			Registry: "cr.example.com:7443",
 		},
 	}).SetupWithManager(mgr)).To(Succeed())
 	go func() {

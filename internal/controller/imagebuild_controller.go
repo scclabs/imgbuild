@@ -55,7 +55,7 @@ import (
 )
 
 const (
-	// buildContainer is the container of the build pod that runs buildctl.
+	// buildContainer is the container of the build pod that runs the image builder.
 	buildContainer = "build"
 	// waitInterval is how often a build waiting for its registry credentials is checked.
 	waitInterval = 10 * time.Second
@@ -240,10 +240,11 @@ func (r *ImageBuildReconciler) startBuild(ctx context.Context, b *v1.ImageBuild,
 }
 
 // ensureBuildNamespace creates the build namespace of a project and binds the
-// project's members to it with the read-only build role. The namespace enforces
-// the baseline Pod Security level: the build pods use a Localhost seccomp profile,
-// which baseline accepts.
+// project's members to it with the read-only build role. It enforces the Pod
+// Security level required by the configured builder mode (restricted for
+// userspace, baseline for buildkit).
 func (r *ImageBuildReconciler) ensureBuildNamespace(ctx context.Context, projectNS, bns, project string) error {
+	pssLevel := r.Config.PodSecurityLevel()
 	existing := &corev1.Namespace{}
 	err := r.APIReader.Get(ctx, types.NamespacedName{Name: bns}, existing)
 	if err != nil && !apierrors.IsNotFound(err) {
@@ -251,15 +252,13 @@ func (r *ImageBuildReconciler) ensureBuildNamespace(ctx context.Context, project
 	}
 	if apierrors.IsNotFound(err) ||
 		existing.Labels[naming.LabelManagedBy] != naming.ManagedBy ||
-		existing.Labels[naming.LabelWorkspace] != project ||
-		existing.Labels[naming.LabelProject] != project ||
-		existing.Labels[podSecurityEnforce] != "baseline" {
+		existing.Labels[naming.LabelBuildWorkspace] != project ||
+		existing.Labels[podSecurityEnforce] != pssLevel {
 		if err := apply(ctx, r.Client, &corev1.Namespace{
 			ObjectMeta: metav1.ObjectMeta{Name: bns, Labels: map[string]string{
-				naming.LabelManagedBy: naming.ManagedBy,
-				naming.LabelWorkspace: project,
-				naming.LabelProject:   project,
-				podSecurityEnforce:    "baseline",
+				naming.LabelManagedBy:      naming.ManagedBy,
+				naming.LabelBuildWorkspace: project,
+				podSecurityEnforce:         pssLevel,
 			}},
 		}); err != nil {
 			return err

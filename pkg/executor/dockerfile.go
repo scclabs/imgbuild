@@ -1,0 +1,380 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package executor
+
+import (
+	"bytes"
+	"compress/gzip"
+	"fmt"
+	"io"
+	"maps"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+
+	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/moby/buildkit/frontend/dockerfile/instructions"
+	"github.com/moby/buildkit/frontend/dockerfile/parser"
+	"github.com/moby/buildkit/frontend/dockerfile/shell"
+	"github.com/moby/patternmatcher"
+	"github.com/moby/patternmatcher/ignorefile"
+)
+
+// StageExecMode determines how a build stage executes.
+type StageExecMode int
+
+const (
+	// ModeFast executes without unpacking base image layers to disk.
+	ModeFast StageExecMode = iota
+	// ModeUnpack unpacks base layers (e.g. for local ADD tar extraction) without PRoot.
+	ModeUnpack
+	// ModePRoot unpacks base layers and executes RUN commands inside PRoot.
+	ModePRoot
+)
+
+// PlannedStage describes one parsed Dockerfile stage and its execution plan.
+type PlannedStage struct {
+	Index          int
+	Name           string
+	BaseImage      string
+	BaseStageIndex int // -1 if pulling remote image or scratch
+	IsScratch      bool
+	Mode           StageExecMode
+	Commands       []instructions.Command
+}
+
+// PlannedDockerfile holds parsed stages, global ARGs, and .dockerignore rules.
+type PlannedDockerfile struct {
+	EscapeToken         rune
+	GlobalArgs          map[string]string
+	Stages              []PlannedStage
+	IgnoreMatcher       *patternmatcher.PatternMatcher
+	HasIgnoreExceptions bool
+	NeedCopyFrom        map[int]bool
+}
+
+// PlanDockerfile parses dockerfilePath, loads .dockerignore from contextDir, expands
+// global ARGs in FROM statements, and plans Fast Path vs PRoot/Unpack per stage.
+func PlanDockerfile(dockerfilePath, contextDir string, platform v1.Platform) (*PlannedDockerfile, error) {
+	dfFile, err := os.Open(dockerfilePath)
+	if err != nil {
+		return nil, fmt.Errorf("open dockerfile %q: %w", dockerfilePath, err)
+	}
+	defer func() { _ = dfFile.Close() }()
+
+	parsed, err := parser.Parse(dfFile)
+	if err != nil {
+		return nil, fmt.Errorf("parse dockerfile %q: %w", dockerfilePath, err)
+	}
+
+	rawStages, metaArgs, err := instructions.Parse(parsed.AST, nil)
+	if err != nil {
+		return nil, fmt.Errorf("parse dockerfile instructions %q: %w", dockerfilePath, err)
+	}
+	if len(rawStages) == 0 {
+		return nil, fmt.Errorf("dockerfile %q contains no FROM instruction", dockerfilePath)
+	}
+
+	ignoreMatcher, hasIgnoreExceptions, err := loadDockerIgnore(contextDir)
+	if err != nil {
+		return nil, err
+	}
+
+	shlex := shell.NewLex(parsed.EscapeToken)
+	globalArgs := seedBuiltinPlatformArgs(platform)
+	for _, argCmd := range metaArgs {
+		for _, kv := range argCmd.Args {
+			if kv.Value != nil {
+				expanded, xerr := expandWord(shlex, *kv.Value, mapToEnvSlice(globalArgs))
+				if xerr != nil {
+					return nil, fmt.Errorf("expand global ARG %s: %w", kv.Key, xerr)
+				}
+				globalArgs[kv.Key] = expanded
+			}
+		}
+	}
+
+	stageByName := make(map[string]int, len(rawStages))
+	needCopyFrom := make(map[int]bool)
+	planned := make([]PlannedStage, 0, len(rawStages))
+	globalSlice := mapToEnvSlice(globalArgs)
+
+	for idx, st := range rawStages {
+		baseName, berr := expandWord(shlex, st.BaseName, globalSlice)
+		if berr != nil {
+			return nil, fmt.Errorf("expand FROM base image %q in stage %d: %w", st.BaseName, idx, berr)
+		}
+		baseName = strings.TrimSpace(baseName)
+		if baseName == "" {
+			return nil, fmt.Errorf("stage %d has empty base image", idx)
+		}
+
+		baseStageIdx := -1
+		if priorIdx, ok := stageByName[strings.ToLower(baseName)]; ok {
+			baseStageIdx = priorIdx
+		}
+
+		mode := determineStageMode(st.Commands, contextDir)
+		ps := PlannedStage{
+			Index:          idx,
+			Name:           st.Name,
+			BaseImage:      baseName,
+			BaseStageIndex: baseStageIdx,
+			IsScratch:      strings.EqualFold(baseName, "scratch") && baseStageIdx < 0,
+			Mode:           mode,
+			Commands:       st.Commands,
+		}
+		planned = append(planned, ps)
+
+		if st.Name != "" {
+			stageByName[strings.ToLower(st.Name)] = idx
+		}
+		markCopyFromReferences(st.Commands, idx, stageByName, needCopyFrom)
+	}
+
+	return &PlannedDockerfile{
+		EscapeToken:         parsed.EscapeToken,
+		GlobalArgs:          globalArgs,
+		Stages:              planned,
+		IgnoreMatcher:       ignoreMatcher,
+		HasIgnoreExceptions: hasIgnoreExceptions,
+		NeedCopyFrom:        needCopyFrom,
+	}, nil
+}
+
+func seedBuiltinPlatformArgs(platform v1.Platform) map[string]string {
+	osName := platform.OS
+	if osName == "" {
+		osName = "linux"
+	}
+	arch := platform.Architecture
+	if arch == "" {
+		arch = "amd64"
+	}
+	targetPlatform := osName + "/" + arch
+	if platform.Variant != "" {
+		targetPlatform += "/" + platform.Variant
+	}
+	return map[string]string{
+		"TARGETOS":       osName,
+		"TARGETARCH":     arch,
+		"TARGETVARIANT":  platform.Variant,
+		"TARGETPLATFORM": targetPlatform,
+		"BUILDOS":        osName,
+		"BUILDARCH":      arch,
+		"BUILDVARIANT":   platform.Variant,
+		"BUILDPLATFORM":  targetPlatform,
+	}
+}
+
+func loadDockerIgnore(contextDir string) (*patternmatcher.PatternMatcher, bool, error) {
+	ignorePath := filepath.Join(contextDir, ".dockerignore")
+	f, err := os.Open(ignorePath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("open .dockerignore: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+
+	patterns, err := ignorefile.ReadAll(f)
+	if err != nil {
+		return nil, false, fmt.Errorf("parse .dockerignore: %w", err)
+	}
+	if len(patterns) == 0 {
+		return nil, false, nil
+	}
+	hasExceptions := slices.ContainsFunc(patterns, func(p string) bool {
+		return strings.HasPrefix(p, "!")
+	})
+	pm, err := patternmatcher.New(patterns)
+	if err != nil {
+		return nil, false, fmt.Errorf("compile .dockerignore patterns: %w", err)
+	}
+	return pm, hasExceptions, nil
+}
+
+// IsIgnored reports whether relPath inside the build context is excluded by .dockerignore.
+func (d *PlannedDockerfile) IsIgnored(relPath string) (bool, error) {
+	if d.IgnoreMatcher == nil {
+		return false, nil
+	}
+	cleaned := strings.TrimPrefix(path.Clean("/"+filepath.ToSlash(relPath)), "/")
+	if cleaned == "" {
+		return false, nil
+	}
+	return d.IgnoreMatcher.MatchesOrParentMatches(cleaned)
+}
+
+func determineStageMode(cmds []instructions.Command, contextDir string) StageExecMode {
+	mode := ModeFast
+	for _, cmd := range cmds {
+		switch typed := cmd.(type) {
+		case *instructions.RunCommand:
+			return ModePRoot
+		case *instructions.AddCommand:
+			if addNeedsUnpack(typed, contextDir) {
+				mode = ModeUnpack
+			}
+		}
+	}
+	return mode
+}
+
+func addNeedsUnpack(cmd *instructions.AddCommand, contextDir string) bool {
+	if cmd.Unpack != nil && !*cmd.Unpack {
+		return false
+	}
+	for _, src := range cmd.SourcePaths {
+		if isHTTPURL(src) {
+			continue
+		}
+		if strings.Contains(src, "$") {
+			return true
+		}
+		cleaned := strings.TrimLeft(src, "/")
+		matches, err := filepath.Glob(filepath.Join(contextDir, filepath.FromSlash(cleaned)))
+		if err != nil || len(matches) == 0 {
+			candidate := filepath.Join(contextDir, filepath.FromSlash(cleaned))
+			if isTarArchiveFile(candidate) {
+				return true
+			}
+			continue
+		}
+		if slices.ContainsFunc(matches, isTarArchiveFile) {
+			return true
+		}
+	}
+	return false
+}
+
+func markCopyFromReferences(
+	cmds []instructions.Command,
+	curStage int,
+	stageByName map[string]int,
+	needCopyFrom map[int]bool,
+) {
+	for _, cmd := range cmds {
+		cp, ok := cmd.(*instructions.CopyCommand)
+		if !ok || cp.From == "" {
+			continue
+		}
+		if idx, found := resolveStageRef(cp.From, curStage, stageByName); found {
+			needCopyFrom[idx] = true
+		}
+	}
+}
+
+func resolveStageRef(from string, curStage int, stageByName map[string]int) (int, bool) {
+	if idx, err := strconv.Atoi(from); err == nil {
+		if idx >= 0 && idx < curStage {
+			return idx, true
+		}
+		return 0, false
+	}
+	if idx, ok := stageByName[strings.ToLower(from)]; ok && idx < curStage {
+		return idx, true
+	}
+	return 0, false
+}
+
+func isHTTPURL(s string) bool {
+	return strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://")
+}
+
+// isTarArchiveFile checks magic bytes for raw tar, gzip, or bzip2 archives.
+func isTarArchiveFile(hostPath string) bool {
+	info, err := os.Stat(hostPath)
+	if err != nil || info.IsDir() {
+		return false
+	}
+	f, err := os.Open(hostPath)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+
+	header := make([]byte, 512)
+	n, err := io.ReadFull(f, header)
+	if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
+		return false
+	}
+	header = header[:n]
+
+	// gzip magic
+	if len(header) >= 2 && header[0] == 0x1f && header[1] == 0x8b {
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return false
+		}
+		gz, err := gzip.NewReader(f)
+		if err != nil {
+			return false
+		}
+		defer func() { _ = gz.Close() }()
+		tarHead := make([]byte, 512)
+		tn, _ := io.ReadFull(gz, tarHead)
+		return looksLikeTarHeader(tarHead[:tn])
+	}
+
+	// bzip2 magic ("BZh")
+	if len(header) >= 3 && bytes.Equal(header[:3], []byte("BZh")) {
+		return true
+	}
+
+	return looksLikeTarHeader(header)
+}
+
+func looksLikeTarHeader(buf []byte) bool {
+	// POSIX ustar magic at offset 257 ("ustar\x00" or "ustar ")
+	if len(buf) >= 263 && bytes.Equal(buf[257:262], []byte("ustar")) {
+		return true
+	}
+	return false
+}
+
+func expandWord(shlex *shell.Lex, word string, envSlice []string) (string, error) {
+	envs := shell.EnvsFromSlice(envSlice)
+	res, err := shlex.ProcessWordWithMatches(word, envs)
+	if err != nil {
+		return "", err
+	}
+	return res.Result, nil
+}
+
+func newWordExpander(shlex *shell.Lex, envSlice []string) instructions.SingleWordExpander {
+	envs := shell.EnvsFromSlice(envSlice)
+	return func(word string) (string, error) {
+		res, err := shlex.ProcessWordWithMatches(word, envs)
+		if err != nil {
+			return "", err
+		}
+		return res.Result, nil
+	}
+}
+
+func mapToEnvSlice(m map[string]string) []string {
+	keys := slices.Sorted(maps.Keys(m))
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, k+"="+m[k])
+	}
+	return out
+}
