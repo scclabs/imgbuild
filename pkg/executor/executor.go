@@ -33,7 +33,7 @@ import (
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
-	"github.com/google/go-containerregistry/pkg/v1/tarball"
+	"github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/moby/buildkit/frontend/dockerfile/instructions"
 	"github.com/moby/buildkit/frontend/dockerfile/shell"
 )
@@ -56,7 +56,10 @@ func NewWithDeps(opts Options, reg *RegistryClient, runner PRootRunner) (*Execut
 		return nil, err
 	}
 	if reg == nil {
-		reg = NewRegistryClient(opts)
+		var err error
+		if reg, err = NewRegistryClient(opts.RegistryOptions); err != nil {
+			return nil, err
+		}
 	}
 	if runner == nil {
 		runner = DefaultPRootRunner{}
@@ -64,16 +67,20 @@ func NewWithDeps(opts Options, reg *RegistryClient, runner PRootRunner) (*Execut
 	return &Executor{opts: opts, reg: reg, runner: runner}, nil
 }
 
-// Run parses the Dockerfile, executes every stage, pushes all destination tags,
-// and writes the resulting manifest digest to the termination log.
-func (e *Executor) Run(ctx context.Context) (*BuildResult, error) {
-	for _, sub := range []string{"stages", "layers", "tmp"} {
+// Build parses the Dockerfile, executes every stage and writes the final image
+// to the OCI layout directory. It never pushes.
+func (e *Executor) Build(ctx context.Context) (*BuildResult, error) {
+	for _, sub := range []string{"stages", "tmp"} {
 		if err := os.MkdirAll(filepath.Join(e.opts.WorkDir, sub), defaultDirPerm); err != nil {
 			return nil, fmt.Errorf("create workdir subdirectory %q: %w", sub, err)
 		}
 	}
+	blobs := blobDir(e.opts.OCILayout)
+	if err := os.MkdirAll(blobs, defaultDirPerm); err != nil {
+		return nil, fmt.Errorf("create oci layout %q: %w", e.opts.OCILayout, err)
+	}
 
-	plan, err := PlanDockerfile(e.opts.DockerfilePath, e.opts.ContextDir, e.opts.Platform)
+	plan, err := PlanDockerfile(e.opts.DockerfilePath, e.opts.ContextDir, e.opts.Platform, e.opts.BuildArgs)
 	if err != nil {
 		return nil, err
 	}
@@ -82,6 +89,7 @@ func (e *Executor) Run(ctx context.Context) (*BuildResult, error) {
 		exec:        e,
 		plan:        plan,
 		shlex:       shell.NewLex(plan.EscapeToken),
+		blobDir:     blobs,
 		stageImages: make(map[int]v1.Image, len(plan.Stages)),
 		stageByName: make(map[string]int, len(plan.Stages)),
 		stageRootfs: make(map[int]string),
@@ -108,39 +116,73 @@ func (e *Executor) Run(ctx context.Context) (*BuildResult, error) {
 		finalImg = img
 	}
 
-	digest, err := e.reg.Push(ctx, finalImg, e.opts.Destinations)
+	written, err := writeLayout(e.opts.OCILayout, finalImg, e.reg.Sources())
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("write oci layout %q: %w", e.opts.OCILayout, err)
 	}
-	if err := WriteTerminationLog(e.opts.TerminationLog, digest); err != nil {
-		return nil, err
-	}
-
-	return &BuildResult{
-		Digest:       digest,
-		Destinations: slices.Clone(e.opts.Destinations),
+	res := &BuildResult{
+		Digest:       written.digest.String(),
 		FastPath:     allFast,
-	}, nil
+		LocalLayers:  written.localLayers,
+		RemoteLayers: written.remoteLayers,
+	}
+	e.opts.Logger("Built image digest=%s fastPath=%t localLayers=%d remoteLayers=%d layout=%s",
+		res.Digest, res.FastPath, res.LocalLayers, res.RemoteLayers, e.opts.OCILayout)
+	return res, nil
+}
+
+// Push validates the OCI layout written by Build, pushes it once and tags the
+// other destinations, and writes the manifest digest to the termination log.
+func Push(ctx context.Context, opts PushOptions) (string, error) {
+	if err := opts.Validate(); err != nil {
+		return "", err
+	}
+	pushReg, err := NewRegistryClient(opts.RegistryOptions)
+	if err != nil {
+		return "", err
+	}
+	pullOpts := opts.RegistryOptions
+	pullOpts.AuthDirs = opts.PullAuthDirs
+	if len(opts.PullAuthDirs) == 0 && len(opts.AuthDirs) > 0 {
+		// Never let remote layer fetches fall back to push credentials or the default keychain.
+		pullOpts.Keychain = &dirKeychain{}
+	}
+	pullReg, err := NewRegistryClient(pullOpts)
+	if err != nil {
+		return "", err
+	}
+	img, err := loadLayout(ctx, opts.OCILayout, opts.MaxLayoutBytes, pullReg.RemoteLayer)
+	if err != nil {
+		return "", fmt.Errorf("load oci layout %q: %w", opts.OCILayout, err)
+	}
+	defer func() { _ = img.Close() }()
+	digest, err := pushReg.Push(ctx, img, opts.Destinations)
+	if err != nil {
+		return "", err
+	}
+	if digest != img.digest.String() {
+		return "", fmt.Errorf("pushed digest %s does not match oci layout digest %s", digest, img.digest)
+	}
+	if err := WriteTerminationLog(opts.TerminationLog, digest); err != nil {
+		return "", err
+	}
+	opts.Logger("Pushed image digest=%s destinations=%s", digest, strings.Join(opts.Destinations, ","))
+	return digest, nil
 }
 
 type buildSession struct {
 	exec            *Executor
 	plan            *PlannedDockerfile
 	shlex           *shell.Lex
+	blobDir         string
 	stageImages     map[int]v1.Image
 	stageByName     map[string]int
 	stageRootfs     map[int]string
 	stageMeta       map[int]*MetaStore
 	extRootfs       map[string]string
 	extMeta         map[string]*MetaStore
-	layerSeq        int
 	stickyNoSeccomp bool
 	now             time.Time
-}
-
-func (s *buildSession) nextLayerPath(prefix string) string {
-	s.layerSeq++
-	return filepath.Join(s.exec.opts.WorkDir, "layers", fmt.Sprintf("%s-%04d.tar", prefix, s.layerSeq))
 }
 
 type stageState struct {
@@ -155,6 +197,10 @@ type stageState struct {
 	ms             *MetaStore
 	fastBuilder    *fastLayerBuilder
 	emptyHistories []v1.History
+	layerMT        types.MediaType
+	// snap is the rootfs snapshot after the last step, reused as the next RUN
+	// pre-snapshot; nil when it must be taken again.
+	snap map[string]SnapshotEntry
 }
 
 func (s *buildSession) runStage(ctx context.Context, ps PlannedStage) (v1.Image, error) {
@@ -181,15 +227,16 @@ func (s *buildSession) runStage(ctx context.Context, ps PlannedStage) (v1.Image,
 		env:      slices.Clone(cf.Config.Env),
 		args:     make(map[string]string),
 		shellCmd: shellCmd,
+		layerMT:  layerMediaType(baseImg),
 	}
 
 	if ps.Mode == ModeFast {
-		st.fastBuilder = newFastLayerBuilder(s.now)
+		st.fastBuilder = newFastLayerBuilder(s.now, baseImg, ps.IsScratch)
 	} else {
 		rootfs := filepath.Join(s.exec.opts.WorkDir, "stages", strconv.Itoa(ps.Index), "rootfs")
 		ms := NewMetaStore()
 		if !ps.IsScratch {
-			if err := UnpackImageToDir(baseImg, rootfs, ms); err != nil {
+			if err := UnpackImageToDir(baseImg, rootfs, ms, s.exec.opts.Limits); err != nil {
 				return nil, fmt.Errorf("unpack base image: %w", err)
 			}
 		} else if err := os.MkdirAll(rootfs, defaultDirPerm); err != nil {
@@ -209,15 +256,8 @@ func (s *buildSession) runStage(ctx context.Context, ps PlannedStage) (v1.Image,
 	}
 
 	if st.mode == ModeFast {
-		layerPath := s.nextLayerPath(fmt.Sprintf("fast-stage-%d", ps.Index))
-		hasLayer, err := st.fastBuilder.WriteTar(layerPath)
-		if err != nil {
+		if _, err := s.appendLayer(st, st.fastBuilder.WriteTar, "imgbuild fast layer"); err != nil {
 			return nil, err
-		}
-		if hasLayer {
-			if err := s.appendTarLayer(st, layerPath, "imgbuild fast layer"); err != nil {
-				return nil, err
-			}
 		}
 	}
 
@@ -231,7 +271,7 @@ func (s *buildSession) runStage(ctx context.Context, ps PlannedStage) (v1.Image,
 		if st.mode == ModeFast {
 			rootfs := filepath.Join(s.exec.opts.WorkDir, "stages", strconv.Itoa(ps.Index), "rootfs")
 			ms := NewMetaStore()
-			if err := UnpackImageToDir(st.img, rootfs, ms); err != nil {
+			if err := UnpackImageToDir(st.img, rootfs, ms, s.exec.opts.Limits); err != nil {
 				return nil, fmt.Errorf("materialize stage %d for COPY --from: %w", ps.Index, err)
 			}
 			st.rootfs = rootfs
@@ -338,7 +378,9 @@ func (s *buildSession) applyArgCommand(
 	expander instructions.SingleWordExpander,
 ) error {
 	for _, kv := range cmd.Args {
-		if kv.Value != nil {
+		if v, ok := s.plan.BuildArgs[kv.Key]; ok {
+			st.args[kv.Key] = v
+		} else if kv.Value != nil {
 			expanded, err := expander(*kv.Value)
 			if err != nil {
 				return fmt.Errorf("expand ARG %s: %w", kv.Key, err)
@@ -429,7 +471,7 @@ func (s *buildSession) applyVolumeCommand(
 		rel := strings.TrimPrefix(vol, "/")
 		if rel != "" {
 			if st.mode == ModeFast {
-				if err := st.fastBuilder.EnsureDir(rel, 0, 0, defaultDirPerm, false); err != nil {
+				if err := st.fastBuilder.WriteDir(rel, 0, 0, defaultDirPerm, false); err != nil {
 					return err
 				}
 			} else {
@@ -455,7 +497,7 @@ func (s *buildSession) applyWorkdirCommand(
 	st.cfg.Config.WorkingDir = nextWD
 	rel := strings.TrimPrefix(nextWD, "/")
 	if st.mode == ModeFast {
-		if err := st.fastBuilder.EnsureDir(rel, 0, 0, defaultDirPerm, false); err != nil {
+		if err := st.fastBuilder.WriteDir(rel, 0, 0, defaultDirPerm, false); err != nil {
 			return err
 		}
 		st.emptyHistories = append(st.emptyHistories, emptyHistory(s.now, "WORKDIR "+nextWD))
@@ -469,15 +511,10 @@ func (s *buildSession) ensureDirWithDiff(st *stageState, rel, createdBy string) 
 		st.emptyHistories = append(st.emptyHistories, emptyHistory(s.now, createdBy))
 		return nil
 	}
-	preSnap, err := TakeSnapshot(st.rootfs)
-	if err != nil {
-		return err
-	}
 	sink := &rootfsCopySink{rootfs: st.rootfs, ms: st.ms, now: s.now}
-	if err := sink.EnsureDir(rel, 0, 0, defaultDirPerm, false); err != nil {
-		return err
-	}
-	return s.commitRootfsDiff(st, preSnap, 0, 0, nil, createdBy)
+	return s.trackedStep(st, 0, 0, createdBy, func() error {
+		return sink.EnsureDir(rel, 0, 0, defaultDirPerm, false)
+	})
 }
 
 func (s *buildSession) applyCopyCommand(
@@ -527,19 +564,14 @@ func (s *buildSession) applyCopyCommand(
 		)
 	}
 
-	preSnap, err := TakeSnapshot(st.rootfs)
-	if err != nil {
-		return err
-	}
 	sink := &rootfsCopySink{rootfs: st.rootfs, ms: st.ms, now: s.now}
-	if err := copySourcesToSink(
-		cmd.SourcePaths, cmd.DestPath, st.cfg.Config.WorkingDir,
-		srcRoot, srcMeta, s.plan, respectIgnore,
-		sink, uid, gid, explicitOwner, chmodMode,
-	); err != nil {
-		return err
-	}
-	return s.commitRootfsDiff(st, preSnap, uid, gid, nil, "COPY")
+	return s.trackedStep(st, uid, gid, "COPY", func() error {
+		return copySourcesToSink(
+			cmd.SourcePaths, cmd.DestPath, st.cfg.Config.WorkingDir,
+			srcRoot, srcMeta, s.plan, respectIgnore,
+			sink, uid, gid, explicitOwner, chmodMode,
+		)
+	})
 }
 
 func (s *buildSession) applyAddCommand(
@@ -560,18 +592,6 @@ func (s *buildSession) applyAddCommand(
 		return err
 	}
 
-	var sink copySink
-	var preSnap map[string]SnapshotEntry
-	if st.mode == ModeFast {
-		sink = st.fastBuilder
-	} else {
-		preSnap, err = TakeSnapshot(st.rootfs)
-		if err != nil {
-			return err
-		}
-		sink = &rootfsCopySink{rootfs: st.rootfs, ms: st.ms, now: s.now}
-	}
-
 	var localPaths []string
 	var urlSources []string
 	for _, src := range cmd.SourcePaths {
@@ -582,21 +602,22 @@ func (s *buildSession) applyAddCommand(
 		}
 	}
 
-	if len(urlSources) > 0 {
-		if err := s.applyAddURLs(ctx, st, urlSources, cmd, sink, uid, gid, chmodMode); err != nil {
-			return err
+	apply := func(sink copySink) error {
+		if len(urlSources) > 0 {
+			if err := s.applyAddURLs(ctx, st, urlSources, cmd, sink, uid, gid, chmodMode); err != nil {
+				return err
+			}
 		}
-	}
-	if len(localPaths) > 0 {
-		if err := s.applyAddLocal(st, localPaths, cmd, sink, uid, gid, explicitOwner, chmodMode); err != nil {
-			return err
+		if len(localPaths) > 0 {
+			return s.applyAddLocal(st, localPaths, cmd, sink, uid, gid, explicitOwner, chmodMode)
 		}
-	}
-
-	if st.mode == ModeFast {
 		return nil
 	}
-	return s.commitRootfsDiff(st, preSnap, uid, gid, nil, "ADD")
+	if st.mode == ModeFast {
+		return apply(st.fastBuilder)
+	}
+	sink := &rootfsCopySink{rootfs: st.rootfs, ms: st.ms, now: s.now}
+	return s.trackedStep(st, uid, gid, "ADD", func() error { return apply(sink) })
 }
 
 func (s *buildSession) applyAddURLs(
@@ -613,7 +634,9 @@ func (s *buildSession) applyAddURLs(
 	tmpDir := filepath.Join(s.exec.opts.WorkDir, "tmp")
 
 	for _, rawURL := range urlSources {
-		tmpPath, fileName, size, err := downloadURLToTemp(ctx, s.exec.opts.HTTPClient, rawURL, tmpDir)
+		tmpPath, fileName, size, err := downloadURLToTemp(
+			ctx, s.exec.opts.HTTPClient, rawURL, tmpDir, s.exec.opts.MaxDownloadBytes, s.exec.opts.DownloadTimeout,
+		)
 		if err != nil {
 			return err
 		}
@@ -622,7 +645,9 @@ func (s *buildSession) applyAddURLs(
 			if strings.TrimSpace(cmd.Chown) != "" {
 				uPtr, gPtr = &uid, &gid
 			}
-			err = extractArchiveToRootfs(tmpPath, destRel, st.rootfs, st.ms, uPtr, gPtr, chmodMode)
+			err = extractArchiveToRootfs(
+				sourceFile{temp: tmpPath}, destRel, st.rootfs, st.ms, uPtr, gPtr, chmodMode, s.exec.opts.Limits,
+			)
 			_ = os.Remove(tmpPath)
 			if err != nil {
 				return err
@@ -632,17 +657,13 @@ func (s *buildSession) applyAddURLs(
 
 		targetRel := destRel
 		if destIsDir {
-			if destRel == "" {
-				targetRel = fileName
-			} else {
-				targetRel = destRel + "/" + fileName
-			}
+			targetRel = joinRel(destRel, fileName)
 		}
 		mode := int64(0o600)
 		if chmodMode != nil {
 			mode = *chmodMode
 		}
-		if err := sink.WriteFile(targetRel, tmpPath, size, uid, gid, mode, s.now, true); err != nil {
+		if err := sink.WriteFile(targetRel, sourceFile{temp: tmpPath}, size, uid, gid, mode, s.now); err != nil {
 			_ = os.Remove(tmpPath)
 			return err
 		}
@@ -671,15 +692,11 @@ func (s *buildSession) applyAddLocal(
 			return fmt.Errorf("ADD source %q matched no files", rawSrc)
 		}
 
-		allPlain := true
-		if unpack && st.mode != ModeFast {
-			for _, m := range matches {
-				if !m.info.IsDir() && isTarArchiveFile(m.hostPath) {
-					allPlain = false
-					break
-				}
-			}
+		ctxDir := s.exec.opts.ContextDir
+		isArchive := func(m matchedSource) bool {
+			return m.info.Mode().IsRegular() && isTarArchive(sourceFile{root: ctxDir, rel: m.rootRel})
 		}
+		allPlain := !unpack || st.mode == ModeFast || !slices.ContainsFunc(matches, isArchive)
 		if allPlain {
 			plainSrcs = append(plainSrcs, rawSrc)
 			continue
@@ -691,9 +708,10 @@ func (s *buildSession) applyAddLocal(
 			uPtr, gPtr = &uid, &gid
 		}
 		for _, m := range matches {
-			if !m.info.IsDir() && isTarArchiveFile(m.hostPath) {
+			if isArchive(m) {
 				err := extractArchiveToRootfs(
-					m.hostPath, destRel, st.rootfs, st.ms, uPtr, gPtr, chmodMode,
+					sourceFile{root: ctxDir, rel: m.rootRel}, destRel, st.rootfs, st.ms, uPtr, gPtr, chmodMode,
+					s.exec.opts.Limits,
 				)
 				if err != nil {
 					return err
@@ -733,13 +751,22 @@ func (s *buildSession) applyRunCommand(
 	if workDir == "" {
 		workDir = "/"
 	}
-	if err := ensureInitialRootfsDirs(st.rootfs, workDir, st.ms, s.now); err != nil {
-		return err
-	}
-
-	preSnap, err := TakeSnapshot(st.rootfs)
+	// Directories made for the RUN itself are not part of its layer: they only
+	// refresh the cached snapshot.
+	st.ms.BeginTrack()
+	err = ensureInitialRootfsDirs(st.rootfs, workDir, st.ms, s.now)
+	paths, removed := st.ms.EndTrack()
 	if err != nil {
 		return err
+	}
+	s.refreshStageSnapshot(st, append(paths, "tmp"), removed)
+
+	preSnap := st.snap
+	st.snap = nil
+	if preSnap == nil {
+		if preSnap, err = TakeSnapshot(st.rootfs); err != nil {
+			return err
+		}
 	}
 	restore, excludeUnchanged, err := PrepareBindTargets(st.rootfs)
 	if err != nil {
@@ -773,42 +800,105 @@ func (s *buildSession) applyRunCommand(
 		return fmt.Errorf("RUN %s: %w", strings.Join(runCmd, " "), runErr)
 	}
 
-	return s.commitRootfsDiff(st, preSnap, uid, gid, excludeUnchanged, "RUN "+strings.Join(runCmd, " "))
+	createdBy := "RUN " + strings.Join(runCmd, " ")
+	postSnap, normalized, err := snapshotAndNormalize(st.rootfs)
+	if err != nil {
+		return err
+	}
+	has, err := s.appendLayer(st, func(w io.Writer) (bool, error) {
+		return BuildDiffLayer(st.rootfs, preSnap, postSnap, st.ms, uid, gid, excludeUnchanged, w)
+	}, createdBy)
+	if err != nil {
+		return err
+	}
+	if !has {
+		st.emptyHistories = append(st.emptyHistories, emptyHistory(s.now, createdBy))
+	}
+	refreshSnapshot(st.rootfs, postSnap, normalized)
+	st.snap = postSnap
+	return nil
 }
 
-func (s *buildSession) commitRootfsDiff(
-	st *stageState,
-	preSnap map[string]SnapshotEntry,
-	uid, gid int,
-	excludeUnchanged map[string]bool,
-	createdBy string,
-) error {
-	postSnap, err := TakeSnapshot(st.rootfs)
+// trackedStep runs a non-RUN step on an unpacked rootfs and commits the paths
+// it changed, without walking the whole rootfs.
+func (s *buildSession) trackedStep(st *stageState, uid, gid int, createdBy string, fn func() error) error {
+	st.ms.BeginTrack()
+	err := fn()
+	paths, removed := st.ms.EndTrack()
+	if err != nil {
+		st.snap = nil
+		return err
+	}
+	s.refreshStageSnapshot(st, paths, removed)
+	has, err := s.appendLayer(st, func(w io.Writer) (bool, error) {
+		return writeTrackedLayer(st.rootfs, st.ms, paths, uid, gid, w)
+	}, createdBy)
 	if err != nil {
 		return err
 	}
-	layerPath := s.nextLayerPath(fmt.Sprintf("stage-%d", st.index))
-	hasChanges, err := BuildDiffLayer(st.rootfs, preSnap, postSnap, st.ms, uid, gid, excludeUnchanged, layerPath)
-	if err != nil {
-		return err
-	}
-	if err := NormalizeRootfsPerms(st.rootfs); err != nil {
-		return fmt.Errorf("normalize rootfs permissions: %w", err)
-	}
-	if !hasChanges {
+	if !has {
 		st.emptyHistories = append(st.emptyHistories, emptyHistory(s.now, createdBy))
+	}
+	return nil
+}
+
+// refreshStageSnapshot keeps the cached snapshot in sync with changed paths,
+// dropping it when something was removed.
+func (s *buildSession) refreshStageSnapshot(st *stageState, paths []string, removed bool) {
+	if st.snap == nil {
+		return
+	}
+	if removed {
+		st.snap = nil
+		return
+	}
+	refreshSnapshot(st.rootfs, st.snap, paths)
+}
+
+// flushEmptyHistories records the pending empty-layer history entries before
+// the next layer so the image history keeps the Dockerfile order.
+func (s *buildSession) flushEmptyHistories(st *stageState) error {
+	if len(st.emptyHistories) == 0 {
 		return nil
 	}
-	return s.appendTarLayer(st, layerPath, createdBy)
+	cf, err := st.img.ConfigFile()
+	if err != nil {
+		return err
+	}
+	cf = cf.DeepCopy()
+	cf.History = append(cf.History, st.emptyHistories...)
+	img, err := mutate.ConfigFile(st.img, cf)
+	if err != nil {
+		return err
+	}
+	st.img = img
+	st.emptyHistories = nil
+	return nil
 }
 
-func (s *buildSession) appendTarLayer(st *stageState, layerPath, createdBy string) error {
-	opener := func() (io.ReadCloser, error) {
-		return os.Open(layerPath)
-	}
-	layer, err := tarball.LayerFromOpener(opener, tarball.WithCompressedCaching)
+// appendLayer streams one layer through write into the OCI layout blobs and
+// appends it to the stage image. It returns false, appending nothing, when
+// write produced no entry.
+func (s *buildSession) appendLayer(
+	st *stageState,
+	write func(io.Writer) (bool, error),
+	createdBy string,
+) (bool, error) {
+	lw, err := newLayerWriter(s.blobDir)
 	if err != nil {
-		return fmt.Errorf("create layer from %q: %w", layerPath, err)
+		return false, err
+	}
+	has, err := write(lw)
+	if err != nil || !has {
+		lw.Abort()
+		return false, err
+	}
+	layer, err := lw.Commit(st.layerMT)
+	if err != nil {
+		return false, err
+	}
+	if err := s.flushEmptyHistories(st); err != nil {
+		return false, err
 	}
 	nextImg, err := mutate.Append(st.img, mutate.Addendum{
 		Layer: layer,
@@ -816,12 +906,13 @@ func (s *buildSession) appendTarLayer(st *stageState, layerPath, createdBy strin
 			Created:   v1.Time{Time: s.now},
 			CreatedBy: createdBy,
 		},
+		MediaType: st.layerMT,
 	})
 	if err != nil {
-		return fmt.Errorf("append layer %q: %w", layerPath, err)
+		return false, fmt.Errorf("append layer %s: %w", layer.digest, err)
 	}
 	st.img = nextImg
-	return nil
+	return true, nil
 }
 
 func (s *buildSession) resolveChown(st *stageState, spec string) (uid, gid int, explicit bool, err error) {
@@ -863,7 +954,7 @@ func (s *buildSession) resolveCopyFromSource(
 	}
 	extDir := filepath.Join(s.exec.opts.WorkDir, "external", strconv.Itoa(len(s.extRootfs)), "rootfs")
 	extMS := NewMetaStore()
-	if err := UnpackImageToDir(extImg, extDir, extMS); err != nil {
+	if err := UnpackImageToDir(extImg, extDir, extMS, s.exec.opts.Limits); err != nil {
 		return "", nil, fmt.Errorf("unpack COPY --from=%q image: %w", fromSpec, err)
 	}
 	s.extRootfs[fromSpec] = extDir

@@ -119,6 +119,47 @@ func readAllImageEntries(t *testing.T, img v1.Image) map[string]tarSpecEntry {
 	return combined
 }
 
+// buildAndPush runs Build into a temporary OCI layout and pushes the layout
+// to dests, like the build and push containers of a build pod.
+func buildAndPush(t *testing.T, opts Options, runner PRootRunner, termLog string, dests ...string) *BuildResult {
+	t.Helper()
+	opts.AllowLoopback = true
+	if opts.OCILayout == "" {
+		opts.OCILayout = filepath.Join(t.TempDir(), "oci")
+	}
+	if opts.WorkDir == "" {
+		opts.WorkDir = filepath.Join(t.TempDir(), "work")
+	}
+	e, err := NewWithDeps(opts, nil, runner)
+	if err != nil {
+		t.Fatalf("New executor: %v", err)
+	}
+	res, err := e.Build(context.Background())
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if termLog == "" {
+		termLog = filepath.Join(t.TempDir(), "termination-log")
+	}
+	digest, err := Push(context.Background(), PushOptions{
+		RegistryOptions: RegistryOptions{
+			RegistryMirrors:    opts.RegistryMirrors,
+			InsecureRegistries: opts.InsecureRegistries,
+			AllowLoopback:      true,
+		},
+		OCILayout:      opts.OCILayout,
+		Destinations:   dests,
+		TerminationLog: termLog,
+	})
+	if err != nil {
+		t.Fatalf("Push: %v", err)
+	}
+	if digest != res.Digest {
+		t.Fatalf("pushed digest %s != built digest %s", digest, res.Digest)
+	}
+	return res
+}
+
 func writeTestFile(t *testing.T, filePath, content string, perm os.FileMode) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(filePath), 0o755); err != nil {
@@ -158,20 +199,11 @@ ENTRYPOINT ["/bin/app"]
 
 	dest1 := regHost + "/team/scratch-app:v1"
 	dest2 := regHost + "/team/scratch-app:latest"
-	execInst, err := New(Options{
+	res := buildAndPush(t, Options{
 		ContextDir:     ctxDir,
 		DockerfilePath: dfPath,
-		Destinations:   []string{dest1, dest2},
 		WorkDir:        workDir,
-		TerminationLog: termLog,
-	})
-	if err != nil {
-		t.Fatalf("New executor: %v", err)
-	}
-	res, err := execInst.Run(context.Background())
-	if err != nil {
-		t.Fatalf("Run failed: %v", err)
-	}
+	}, nil, termLog, dest1, dest2)
 	if !res.FastPath {
 		t.Errorf("expected FastPath=true")
 	}
@@ -270,20 +302,11 @@ func TestFastPathRemoteBaseSymbolicChownAndDockerignore(t *testing.T) {
 	writeTestFile(t, dfPath, dockerfile, 0o644)
 
 	dest := regHost + "/out/app:v1"
-	execInst, err := New(Options{
+	res := buildAndPush(t, Options{
 		ContextDir:     ctxDir,
 		DockerfilePath: dfPath,
-		Destinations:   []string{dest},
 		WorkDir:        filepath.Join(tmp, "work"),
-		TerminationLog: filepath.Join(tmp, "term"),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	res, err := execInst.Run(context.Background())
-	if err != nil {
-		t.Fatalf("Run: %v", err)
-	}
+	}, nil, filepath.Join(tmp, "term"), dest)
 	if !res.FastPath {
 		t.Errorf("expected FastPath=true")
 	}
@@ -337,22 +360,14 @@ func TestMirrorPullFallbackAndPushNeverMirrored(t *testing.T) {
 	writeTestFile(t, dfPath, dockerfile, 0o644)
 
 	destRef := destHost + "/pushed/result:v1"
-	execInst, err := New(Options{
+	buildAndPush(t, Options{
 		ContextDir:     ctxDir,
 		DockerfilePath: dfPath,
-		Destinations:   []string{destRef},
 		WorkDir:        filepath.Join(tmp, "work"),
-		TerminationLog: filepath.Join(tmp, "term"),
-		RegistryMirrors: map[string]string{
+		RegistryOptions: RegistryOptions{RegistryMirrors: map[string]string{
 			upstreamHost: "http://" + mirrorHost,
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := execInst.Run(context.Background()); err != nil {
-		t.Fatalf("Run: %v", err)
-	}
+		}},
+	}, nil, filepath.Join(tmp, "term"), destRef)
 
 	img := pullTestImage(t, destRef)
 	entries := readAllImageEntries(t, img)
@@ -410,19 +425,11 @@ func TestAddHTTPAndLocalTarExtraction(t *testing.T) {
 	writeTestFile(t, dfPath, dockerfile, 0o644)
 
 	dest := regHost + "/add/test:v1"
-	execInst, err := New(Options{
+	buildAndPush(t, Options{
 		ContextDir:     ctxDir,
 		DockerfilePath: dfPath,
-		Destinations:   []string{dest},
 		WorkDir:        filepath.Join(tmp, "work"),
-		TerminationLog: filepath.Join(tmp, "term"),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := execInst.Run(context.Background()); err != nil {
-		t.Fatalf("Run: %v", err)
-	}
+	}, nil, filepath.Join(tmp, "term"), dest)
 
 	img := pullTestImage(t, dest)
 	entries := readAllImageEntries(t, img)
@@ -483,20 +490,11 @@ func TestPRootMultiStageWithFakeRunnerAndDockerConfigIsolation(t *testing.T) {
 	}
 
 	dest := regHost + "/multi/app:v1"
-	execInst, err := NewWithDeps(Options{
+	res := buildAndPush(t, Options{
 		ContextDir:     ctxDir,
 		DockerfilePath: dfPath,
-		Destinations:   []string{dest},
 		WorkDir:        filepath.Join(tmp, "work"),
-		TerminationLog: filepath.Join(tmp, "term"),
-	}, nil, fakeRunner)
-	if err != nil {
-		t.Fatal(err)
-	}
-	res, err := execInst.Run(context.Background())
-	if err != nil {
-		t.Fatalf("Run: %v", err)
-	}
+	}, fakeRunner, filepath.Join(tmp, "term"), dest)
 	if res.FastPath {
 		t.Errorf("expected FastPath=false when stage 0 uses RUN")
 	}
@@ -554,20 +552,12 @@ printf '%s\n' "ok" > "$rootfs/ran.txt"
 	writeTestFile(t, dfPath, "FROM "+regHost+"/base/img:v1\nRUN echo ok\n", 0o644)
 
 	dest := regHost + "/script/test:v1"
-	execInst, err := New(Options{
+	buildAndPush(t, Options{
 		ContextDir:     ctxDir,
 		DockerfilePath: dfPath,
-		Destinations:   []string{dest},
 		WorkDir:        filepath.Join(tmp, "work"),
-		TerminationLog: filepath.Join(tmp, "term"),
 		PRootBin:       fakeProot,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := execInst.Run(context.Background()); err != nil {
-		t.Fatalf("Run with DefaultPRootRunner: %v", err)
-	}
+	}, nil, filepath.Join(tmp, "term"), dest)
 
 	img := pullTestImage(t, dest)
 	entries := readAllImageEntries(t, img)

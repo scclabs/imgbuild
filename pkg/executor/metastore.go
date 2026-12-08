@@ -63,6 +63,37 @@ type FileMeta struct {
 type MetaStore struct {
 	mu      sync.RWMutex
 	entries map[string]FileMeta
+	// track collects the paths set between BeginTrack and EndTrack; removed
+	// records whether any path was deleted in that window.
+	track   map[string]struct{}
+	removed bool
+}
+
+// BeginTrack starts recording the paths changed through Set.
+func (m *MetaStore) BeginTrack() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.track = make(map[string]struct{})
+	m.removed = false
+}
+
+// markRemoved records a deletion made outside the store while tracking.
+func (m *MetaStore) markRemoved() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.removed = m.removed || m.track != nil
+}
+
+// EndTrack stops recording and returns the sorted changed paths and whether
+// any path was deleted while tracking.
+func (m *MetaStore) EndTrack() ([]string, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	paths := slices.Sorted(maps.Keys(m.track))
+	removed := m.removed
+	m.track = nil
+	m.removed = false
+	return paths, removed
 }
 
 // NewMetaStore constructs an empty MetaStore.
@@ -79,6 +110,9 @@ func (m *MetaStore) Set(relPath string, meta FileMeta) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.entries[p] = meta
+	if m.track != nil {
+		m.track[p] = struct{}{}
+	}
 }
 
 // Get retrieves recorded metadata for a clean relative POSIX path.
@@ -96,20 +130,20 @@ func (m *MetaStore) Delete(relPath string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.entries, p)
+	m.removed = m.removed || m.track != nil
 }
 
 // DeleteTree removes relPath and all descendants beneath it.
 func (m *MetaStore) DeleteTree(relPath string) {
 	p := normalizeMetaKey(relPath)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.removed = m.removed || m.track != nil
 	if p == "" {
-		m.mu.Lock()
-		defer m.mu.Unlock()
 		clear(m.entries)
 		return
 	}
 	prefix := p + "/"
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	delete(m.entries, p)
 	for k := range m.entries {
 		if strings.HasPrefix(k, prefix) {
@@ -123,6 +157,7 @@ func (m *MetaStore) ClearDir(dirRel string) {
 	p := normalizeMetaKey(dirRel)
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.removed = m.removed || m.track != nil
 	if p == "" {
 		clear(m.entries)
 		return
@@ -234,7 +269,8 @@ func diskFileMode(mode int64) fs.FileMode {
 
 // UnpackImageToDir extracts every layer of img sequentially into rootfs, tracking
 // original POSIX metadata in ms and handling OCI whiteouts safely as non-root.
-func UnpackImageToDir(img v1.Image, rootfs string, ms *MetaStore) error {
+// Every layer is bounded by lim.
+func UnpackImageToDir(img v1.Image, rootfs string, ms *MetaStore, lim Limits) error {
 	if err := os.MkdirAll(rootfs, defaultDirPerm); err != nil {
 		return fmt.Errorf("create rootfs %q: %w", rootfs, err)
 	}
@@ -247,7 +283,7 @@ func UnpackImageToDir(img v1.Image, rootfs string, ms *MetaStore) error {
 		if err != nil {
 			return fmt.Errorf("open layer %d stream: %w", idx, err)
 		}
-		unpackErr := UnpackLayerTar(rc, rootfs, ms)
+		unpackErr := unpackLayerTar(rc, rootfs, ms, lim, true)
 		closeErr := rc.Close()
 		if unpackErr != nil {
 			return fmt.Errorf("unpack layer %d: %w", idx, unpackErr)
@@ -259,9 +295,22 @@ func UnpackImageToDir(img v1.Image, rootfs string, ms *MetaStore) error {
 	return nil
 }
 
-// UnpackLayerTar extracts one tar layer stream into rootfs using ms for virtual metadata.
+// ErrLimitExceeded reports a layer or archive over the extraction limits.
+var ErrLimitExceeded = errors.New("extraction limit exceeded")
+
+// UnpackLayerTar extracts one tar layer stream into rootfs using ms for virtual
+// metadata, bounded by DefaultLimits.
 func UnpackLayerTar(r io.Reader, rootfs string, ms *MetaStore) error {
+	return unpackLayerTar(r, rootfs, ms, DefaultLimits(), true)
+}
+
+// unpackLayerTar extracts a tar stream bounded by lim. With whiteouts false
+// (ADD archives) .wh. entries are extracted as ordinary files.
+func unpackLayerTar(r io.Reader, rootfs string, ms *MetaStore, lim Limits, whiteouts bool) error {
+	lim = lim.withDefaults()
 	tr := tar.NewReader(r)
+	var entries int
+	var total int64
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
@@ -273,6 +322,19 @@ func UnpackLayerTar(r io.Reader, rootfs string, ms *MetaStore) error {
 		if hdr.Typeflag == tar.TypeXHeader || hdr.Typeflag == tar.TypeXGlobalHeader ||
 			hdr.Typeflag == tar.TypeGNULongName || hdr.Typeflag == tar.TypeGNULongLink {
 			continue
+		}
+		entries++
+		if entries > lim.MaxLayerEntries {
+			return fmt.Errorf("%w: more than %d entries", ErrLimitExceeded, lim.MaxLayerEntries)
+		}
+		if hdr.Size < 0 || hdr.Size > lim.MaxFileBytes {
+			return fmt.Errorf("%w: entry %q has %d bytes, limit %d", ErrLimitExceeded, hdr.Name, hdr.Size, lim.MaxFileBytes)
+		}
+		if isRegularTarEntry(hdr.Typeflag) {
+			total += hdr.Size
+			if total > lim.MaxLayerBytes {
+				return fmt.Errorf("%w: more than %d bytes", ErrLimitExceeded, lim.MaxLayerBytes)
+			}
 		}
 
 		cleanRel, err := CleanTarPath(hdr.Name)
@@ -289,13 +351,13 @@ func UnpackLayerTar(r io.Reader, rootfs string, ms *MetaStore) error {
 			parent = ""
 		}
 
-		if base == opaqueWhiteout {
+		if whiteouts && base == opaqueWhiteout {
 			if err := applyOpaqueWhiteout(rootfs, parent, ms); err != nil {
 				return err
 			}
 			continue
 		}
-		if targetName, ok := strings.CutPrefix(base, whiteoutPrefix); ok {
+		if targetName, ok := strings.CutPrefix(base, whiteoutPrefix); whiteouts && ok {
 			if targetName != "" {
 				if err := applyEntryWhiteout(rootfs, parent, targetName, ms); err != nil {
 					return err
@@ -308,6 +370,10 @@ func UnpackLayerTar(r io.Reader, rootfs string, ms *MetaStore) error {
 			return err
 		}
 	}
+}
+
+func isRegularTarEntry(typ byte) bool {
+	return typ == tar.TypeReg || typ == 0 || typ == tar.TypeGNUSparse
 }
 
 func applyOpaqueWhiteout(rootfs, parent string, ms *MetaStore) error {
@@ -422,14 +488,17 @@ func unpackTarEntry(tr io.Reader, hdr *tar.Header, rootfs, parent, base string, 
 			return fmt.Errorf("unpack dir %q: %w", destRel, err)
 		}
 		ms.Set(destRel, meta)
-	case tar.TypeReg, 0:
+	case tar.TypeReg, 0, tar.TypeGNUSparse:
 		meta.Type = tar.TypeReg
-		if err := unpackRegEntry(tr, destHost, meta.Mode, hdr.ModTime); err != nil {
+		if err := replaceExisting(destHost, destRel, ms); err != nil {
+			return fmt.Errorf("prepare file %q: %w", destRel, err)
+		}
+		if err := unpackRegEntry(tr, destHost, meta.Mode, hdr.Size, hdr.ModTime); err != nil {
 			return fmt.Errorf("unpack file %q: %w", destRel, err)
 		}
 		ms.Set(destRel, meta)
 	case tar.TypeSymlink:
-		if err := removeExisting(destHost); err != nil {
+		if err := replaceExisting(destHost, destRel, ms); err != nil {
 			return fmt.Errorf("prepare symlink %q: %w", destRel, err)
 		}
 		if err := os.Symlink(hdr.Linkname, destHost); err != nil {
@@ -450,7 +519,7 @@ func unpackTarEntry(tr io.Reader, hdr *tar.Header, rootfs, parent, base string, 
 			ms.Set(destRel, meta)
 			return nil
 		}
-		if err := removeExisting(destHost); err != nil {
+		if err := replaceExisting(destHost, destRel, ms); err != nil {
 			return fmt.Errorf("prepare hardlink %q: %w", destRel, err)
 		}
 		if err := os.Link(targetHost, destHost); err != nil {
@@ -486,15 +555,12 @@ func unpackDirEntry(destHost string, mode int64) error {
 	return os.Mkdir(destHost, diskDirMode(mode))
 }
 
-func unpackRegEntry(r io.Reader, destHost string, mode int64, modTime time.Time) error {
-	if err := removeExisting(destHost); err != nil {
-		return err
-	}
+func unpackRegEntry(r io.Reader, destHost string, mode, size int64, modTime time.Time) error {
 	f, err := os.OpenFile(destHost, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, diskFileMode(mode))
 	if err != nil {
 		return err
 	}
-	_, copyErr := io.Copy(f, r)
+	_, copyErr := io.CopyN(f, r, size)
 	closeErr := f.Close()
 	if copyErr != nil {
 		return copyErr
@@ -508,7 +574,9 @@ func unpackRegEntry(r io.Reader, destHost string, mode int64, modTime time.Time)
 	return nil
 }
 
-func removeExisting(destHost string) error {
+// replaceExisting removes destHost before it is replaced; a removed directory
+// also drops its subtree from ms.
+func replaceExisting(destHost, destRel string, ms *MetaStore) error {
 	info, err := os.Lstat(destHost)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -517,7 +585,11 @@ func removeExisting(destHost string) error {
 		return err
 	}
 	if info.IsDir() {
-		return os.RemoveAll(destHost)
+		if err := os.RemoveAll(destHost); err != nil {
+			return err
+		}
+		ms.DeleteTree(destRel)
+		return nil
 	}
 	return os.Remove(destHost)
 }
@@ -532,6 +604,7 @@ type SnapshotEntry struct {
 	DevIno      string
 	IsDir       bool
 	IsSymlink   bool
+	IsFifo      bool
 }
 
 // isKernelPseudoPath reports whether relPath lies under /proc, /dev, or /sys.
@@ -542,8 +615,24 @@ func isKernelPseudoPath(relPath string) bool {
 }
 
 // TakeSnapshot records os.Lstat metadata for all non-pseudo files inside rootfs.
+// Sockets and devices are skipped; FIFOs are recorded.
 func TakeSnapshot(rootfs string) (map[string]SnapshotEntry, error) {
+	snap, _, err := walkSnapshot(rootfs, false)
+	return snap, err
+}
+
+// snapshotAndNormalize snapshots rootfs and, in the same walk, gives the build
+// user rwx on every directory and rw on every file (clearing setuid/setgid/
+// sticky bits on disk) so later steps and cleanup never fail with EACCES. The
+// snapshot keeps the modes seen before normalization; the returned paths were
+// changed and must be refreshed with refreshSnapshot after diffing.
+func snapshotAndNormalize(rootfs string) (map[string]SnapshotEntry, []string, error) {
+	return walkSnapshot(rootfs, true)
+}
+
+func walkSnapshot(rootfs string, normalize bool) (map[string]SnapshotEntry, []string, error) {
 	snap := make(map[string]SnapshotEntry)
+	var changed []string
 	err := filepath.WalkDir(rootfs, func(fullPath string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -566,78 +655,93 @@ func TakeSnapshot(rootfs string) (map[string]SnapshotEntry, error) {
 		if err != nil {
 			return err
 		}
-		entry := SnapshotEntry{
-			RelPath:     rel,
-			Mode:        info.Mode(),
-			Size:        info.Size(),
-			ModTimeNano: info.ModTime().UnixNano(),
-			IsDir:       info.IsDir(),
-			IsSymlink:   info.Mode()&os.ModeSymlink != 0,
-		}
-		if entry.IsSymlink {
-			target, rerr := os.Readlink(fullPath)
-			if rerr == nil {
-				entry.Linkname = target
-			}
-		}
-		if st, ok := info.Sys().(*syscall.Stat_t); ok {
-			entry.DevIno = fmt.Sprintf("%d:%d", st.Dev, st.Ino)
+		entry, ok := snapshotEntryFor(rel, fullPath, info)
+		if !ok {
+			return nil
 		}
 		snap[rel] = entry
+		if normalize && normalizeHostPerm(fullPath, info) {
+			changed = append(changed, rel)
+		}
 		return nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("snapshot rootfs %q: %w", rootfs, err)
+		return nil, nil, fmt.Errorf("snapshot rootfs %q: %w", rootfs, err)
 	}
-	return snap, nil
+	return snap, changed, nil
 }
 
-// NormalizeRootfsPerms ensures directories retain 0700 and files retain 0600 on disk
-// so UID 1000 never fails with EACCES during subsequent steps or cleanup.
-func NormalizeRootfsPerms(rootfs string) error {
-	return filepath.WalkDir(rootfs, func(fullPath string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
+// snapshotEntryFor builds the snapshot entry of one path, or false for sockets
+// and devices, which are never part of a layer.
+func snapshotEntryFor(rel, fullPath string, info fs.FileInfo) (SnapshotEntry, bool) {
+	m := info.Mode()
+	if m&(fs.ModeSocket|fs.ModeDevice|fs.ModeCharDevice|fs.ModeIrregular) != 0 {
+		return SnapshotEntry{}, false
+	}
+	entry := SnapshotEntry{
+		RelPath:     rel,
+		Mode:        m,
+		Size:        info.Size(),
+		ModTimeNano: info.ModTime().UnixNano(),
+		IsDir:       info.IsDir(),
+		IsSymlink:   m&os.ModeSymlink != 0,
+		IsFifo:      m&os.ModeNamedPipe != 0,
+	}
+	if entry.IsSymlink {
+		if target, err := os.Readlink(fullPath); err == nil {
+			entry.Linkname = target
 		}
-		relOS, err := filepath.Rel(rootfs, fullPath)
+	}
+	if entry.IsFifo || entry.IsDir || entry.IsSymlink {
+		entry.Size = 0
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		entry.DevIno = fmt.Sprintf("%d:%d", st.Dev, st.Ino)
+	}
+	return entry, true
+}
+
+// normalizeHostPerm applies the on-disk permission floor and reports a change.
+func normalizeHostPerm(fullPath string, info fs.FileInfo) bool {
+	m := info.Mode()
+	if m&os.ModeSymlink != 0 || m&os.ModeNamedPipe != 0 {
+		return false
+	}
+	perm := m.Perm()
+	floor := fs.FileMode(0o600)
+	special := os.ModeSetuid | os.ModeSetgid
+	if info.IsDir() {
+		floor = 0o700
+		special |= os.ModeSticky
+	}
+	desired := perm | floor
+	if desired == perm && m&special == 0 {
+		return false
+	}
+	return os.Chmod(fullPath, desired) == nil
+}
+
+// refreshSnapshot updates snap entries for rels from the disk.
+func refreshSnapshot(rootfs string, snap map[string]SnapshotEntry, rels []string) {
+	for _, rel := range rels {
+		fullPath := hostPath(rootfs, rel)
+		info, err := os.Lstat(fullPath)
 		if err != nil {
-			return err
+			delete(snap, rel)
+			continue
 		}
-		if relOS == "." {
-			return nil
+		if entry, ok := snapshotEntryFor(rel, fullPath, info); ok {
+			snap[rel] = entry
+		} else {
+			delete(snap, rel)
 		}
-		if isKernelPseudoPath(filepath.ToSlash(relOS)) {
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if d.Type()&os.ModeSymlink != 0 {
-			return nil
-		}
-		info, err := d.Info()
-		if err != nil {
-			return err
-		}
-		perm := info.Mode().Perm()
-		if info.IsDir() {
-			desired := perm | 0o700
-			if desired != perm || info.Mode()&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky) != 0 {
-				_ = os.Chmod(fullPath, desired)
-			}
-			return nil
-		}
-		desired := perm | 0o600
-		if desired != perm || info.Mode()&(os.ModeSetuid|os.ModeSetgid) != 0 {
-			_ = os.Chmod(fullPath, desired)
-		}
-		return nil
-	})
+	}
 }
 
 func snapshotEqual(a, b SnapshotEntry) bool {
 	return a.IsDir == b.IsDir &&
 		a.IsSymlink == b.IsSymlink &&
+		a.IsFifo == b.IsFifo &&
 		a.Mode == b.Mode &&
 		a.Size == b.Size &&
 		a.ModTimeNano == b.ModTimeNano &&
@@ -652,14 +756,15 @@ type diffItem struct {
 }
 
 // BuildDiffLayer compares pre and post snapshots, updates ms with merged metadata,
-// and writes added/modified files plus OCI whiteouts to tarOutPath.
+// and writes added/modified files plus OCI whiteouts as a tar stream to w. It
+// writes nothing and returns false when there is no change.
 func BuildDiffLayer(
 	rootfs string,
 	pre, post map[string]SnapshotEntry,
 	ms *MetaStore,
 	defaultUID, defaultGID int,
 	excludeUnchanged map[string]bool,
-	tarOutPath string,
+	w io.Writer,
 ) (bool, error) {
 	deleted := collectDeletedPaths(pre, post, excludeUnchanged)
 	var items []diffItem
@@ -704,7 +809,7 @@ func BuildDiffLayer(
 		return strings.Compare(a.relPath, b.relPath)
 	})
 
-	if err := writeDiffTar(rootfs, items, tarOutPath); err != nil {
+	if err := writeDiffTar(rootfs, items, w); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -760,10 +865,13 @@ func mergeSnapshotMeta(
 	}
 
 	var typ byte = tar.TypeReg
-	if cur.IsDir {
+	switch {
+	case cur.IsDir:
 		typ = tar.TypeDir
-	} else if cur.IsSymlink {
+	case cur.IsSymlink:
 		typ = tar.TypeSymlink
+	case cur.IsFifo:
+		typ = tar.TypeFifo
 	}
 
 	return FileMeta{
@@ -790,32 +898,16 @@ func fullModeFromFS(m fs.FileMode) int64 {
 	return mode
 }
 
-func writeDiffTar(rootfs string, items []diffItem, tarOutPath string) error {
-	if err := os.MkdirAll(filepath.Dir(tarOutPath), defaultDirPerm); err != nil {
-		return fmt.Errorf("create layer dir: %w", err)
-	}
-	out, err := os.Create(tarOutPath)
-	if err != nil {
-		return fmt.Errorf("create layer tar %q: %w", tarOutPath, err)
-	}
-	tw := tar.NewWriter(out)
+func writeDiffTar(rootfs string, items []diffItem, w io.Writer) error {
+	tw := tar.NewWriter(w)
 	seenInodes := make(map[string]string)
-
 	for _, item := range items {
 		if err := writeDiffTarItem(rootfs, tw, item, seenInodes); err != nil {
-			_ = tw.Close()
-			_ = out.Close()
-			_ = os.Remove(tarOutPath)
 			return err
 		}
 	}
-
 	if err := tw.Close(); err != nil {
-		_ = out.Close()
 		return fmt.Errorf("close tar writer: %w", err)
-	}
-	if err := out.Close(); err != nil {
-		return fmt.Errorf("close tar file %q: %w", tarOutPath, err)
 	}
 	return nil
 }
@@ -859,6 +951,11 @@ func writeDiffTarItem(rootfs string, tw *tar.Writer, item diffItem, seenInodes m
 		return tw.WriteHeader(hdr)
 	}
 
+	if item.entry.IsFifo {
+		// A FIFO is never opened: reading it would block the build.
+		return tw.WriteHeader(fifoHeader(item.relPath, item.meta))
+	}
+
 	if item.entry.DevIno != "" {
 		if firstPath, ok := seenInodes[item.entry.DevIno]; ok {
 			hdr := &tar.Header{
@@ -876,8 +973,7 @@ func writeDiffTarItem(rootfs string, tw *tar.Writer, item diffItem, seenInodes m
 		seenInodes[item.entry.DevIno] = item.relPath
 	}
 
-	hostPath := filepath.Join(rootfs, filepath.FromSlash(item.relPath))
-	f, err := os.Open(hostPath)
+	f, err := openRegularNoFollow(filepath.Join(rootfs, filepath.FromSlash(item.relPath)))
 	if err != nil {
 		return fmt.Errorf("open diff file %q: %w", item.relPath, err)
 	}

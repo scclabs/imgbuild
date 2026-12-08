@@ -7,22 +7,14 @@ rules:
 - apiGroups:
   - ""
   resources:
-  - configmaps
+  - namespaces
   verbs:
   - create
   - delete
   - get
+  - list
   - patch
-  - update
-- apiGroups:
-  - ""
-  resources:
-  - namespaces
-  verbs:
-  - create
-  - get
-  - patch
-  - update
+  - watch
 - apiGroups:
   - ""
   resources:
@@ -36,12 +28,8 @@ rules:
   resources:
   - secrets
   verbs:
-  - create
-  - delete
   - get
   - list
-  - patch
-  - update
 - apiGroups:
   - batch
   resources:
@@ -67,7 +55,6 @@ rules:
   - get
   - list
   - patch
-  - update
   - watch
 - apiGroups:
   - imgbuild.scclabs.dev
@@ -84,14 +71,12 @@ rules:
   - patch
   - update
 - apiGroups:
-  - rbac.authorization.k8s.io
+  - networking.k8s.io
   resources:
-  - rolebindings
+  - networkpolicies
   verbs:
   - create
-  - delete
   - get
   - list
   - patch
-  - update
   - watch

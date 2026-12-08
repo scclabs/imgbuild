@@ -1,0 +1,328 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Package netguard blocks server-side request forgery from builds. Every
+// outbound connection is checked at the resolved IP layer right before it is
+// dialed, so DNS rebinding and redirects to internal addresses are caught too.
+package netguard
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/netip"
+	"slices"
+	"strings"
+	"time"
+)
+
+const (
+	schemeHTTP  = "http"
+	schemeHTTPS = "https"
+)
+
+// MaxRedirects bounds the redirects an HTTP client of a Policy follows.
+const MaxRedirects = 5
+
+// ErrBlocked is wrapped by every error returned for a blocked destination.
+var ErrBlocked = errors.New("destination blocked by network policy")
+
+// blockedNames are host names that always point at the node, the cluster API
+// or a cloud metadata service.
+var blockedNames = []string{
+	"localhost",
+	"metadata",
+	"metadata.google.internal",
+	"metadata.goog",
+	"metadata.azure.com",
+	"instance-data",
+	"kubernetes",
+	"kubernetes.default",
+	"kubernetes.default.svc",
+}
+
+// privatePrefixes are internal ranges blocked unless a host or CIDR is allowed.
+var privatePrefixes = []netip.Prefix{
+	netip.MustParsePrefix("10.0.0.0/8"),
+	netip.MustParsePrefix("172.16.0.0/12"),
+	netip.MustParsePrefix("192.168.0.0/16"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("fc00::/7"),
+}
+
+// Policy decides which destinations builds may reach.
+//
+// Loopback, link-local (including cloud metadata at 169.254.169.254),
+// unspecified, multicast and broadcast addresses are always blocked unless an
+// AllowedCIDRs entry covers them. Private ranges (RFC 1918, CGNAT, ULA) are
+// blocked unless the host is in AllowedHosts or the IP is in AllowedCIDRs.
+type Policy struct {
+	// AllowedHosts are host names (without port) allowed to resolve to private
+	// addresses, such as the in-cluster registry and its mirrors.
+	AllowedHosts []string
+	// AllowedCIDRs are address ranges that are always allowed.
+	AllowedCIDRs []netip.Prefix
+	// AllowLoopback permits loopback addresses. Only tests set it.
+	AllowLoopback bool
+	// Resolver resolves host names; nil uses net.DefaultResolver.
+	Resolver *net.Resolver
+}
+
+// ParseCIDRs parses CIDR strings, accepting bare IPs as single-address prefixes.
+func ParseCIDRs(raw []string) ([]netip.Prefix, error) {
+	out := make([]netip.Prefix, 0, len(raw))
+	for _, s := range raw {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if !strings.Contains(s, "/") {
+			addr, err := netip.ParseAddr(s)
+			if err != nil {
+				return nil, fmt.Errorf("invalid CIDR %q: %w", s, err)
+			}
+			out = append(out, netip.PrefixFrom(addr.Unmap(), addr.Unmap().BitLen()))
+			continue
+		}
+		p, err := netip.ParsePrefix(s)
+		if err != nil {
+			return nil, fmt.Errorf("invalid CIDR %q: %w", s, err)
+		}
+		out = append(out, p.Masked())
+	}
+	return out, nil
+}
+
+// NormalizeHost lower-cases host, strips a port, brackets and a trailing dot.
+func NormalizeHost(host string) string {
+	h := strings.TrimSpace(host)
+	if hh, _, err := net.SplitHostPort(h); err == nil {
+		h = hh
+	}
+	h = strings.TrimSuffix(strings.TrimPrefix(h, "["), "]")
+	return strings.ToLower(strings.TrimSuffix(h, "."))
+}
+
+// IsBlockedHostname reports whether host names a node-local, cluster API or
+// metadata endpoint, or is an IP literal that is always blocked.
+func IsBlockedHostname(host string) bool {
+	h := NormalizeHost(host)
+	if h == "" {
+		return true
+	}
+	if slices.Contains(blockedNames, h) || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	if addr, err := netip.ParseAddr(h); err == nil {
+		return alwaysBlocked(addr.Unmap())
+	}
+	return false
+}
+
+func alwaysBlocked(addr netip.Addr) bool {
+	return addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
+		addr.IsInterfaceLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() ||
+		addr == netip.AddrFrom4([4]byte{255, 255, 255, 255}) ||
+		(addr.Is4() && addr.As4()[0] == 0)
+}
+
+func isPrivate(addr netip.Addr) bool {
+	for _, p := range privatePrefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return addr.IsPrivate()
+}
+
+func (p *Policy) hostAllowed(host string) bool {
+	h := NormalizeHost(host)
+	for _, a := range p.AllowedHosts {
+		if NormalizeHost(a) == h {
+			return true
+		}
+	}
+	return false
+}
+
+// CheckIP reports whether host may be reached at ip.
+func (p *Policy) CheckIP(host string, ip netip.Addr) error {
+	ip = ip.Unmap()
+	for _, c := range p.AllowedCIDRs {
+		if c.Contains(ip) {
+			return nil
+		}
+	}
+	if ip.IsLoopback() && p.AllowLoopback {
+		return nil
+	}
+	if alwaysBlocked(ip) {
+		return fmt.Errorf("%w: %s resolves to %s", ErrBlocked, host, ip)
+	}
+	if isPrivate(ip) && !p.hostAllowed(host) {
+		return fmt.Errorf("%w: %s resolves to private address %s", ErrBlocked, host, ip)
+	}
+	return nil
+}
+
+// CheckHost rejects host names that are always blocked, unless allowed.
+func (p *Policy) CheckHost(host string) error {
+	h := NormalizeHost(host)
+	if p.hostAllowed(h) {
+		return nil
+	}
+	if addr, err := netip.ParseAddr(h); err == nil {
+		return p.CheckIP(h, addr)
+	}
+	if slices.Contains(blockedNames, h) || strings.HasSuffix(h, ".localhost") {
+		if h == "localhost" && p.AllowLoopback {
+			return nil
+		}
+		return fmt.Errorf("%w: host %s", ErrBlocked, h)
+	}
+	return nil
+}
+
+func (p *Policy) resolver() *net.Resolver {
+	if p.Resolver != nil {
+		return p.Resolver
+	}
+	return net.DefaultResolver
+}
+
+// Resolve resolves host and returns its first allowed address. Callers that
+// hand the address to another program (git) pin it so DNS cannot rebind.
+func (p *Policy) Resolve(ctx context.Context, host string) (netip.Addr, error) {
+	h := NormalizeHost(host)
+	if err := p.CheckHost(h); err != nil {
+		return netip.Addr{}, err
+	}
+	if addr, err := netip.ParseAddr(h); err == nil {
+		return addr.Unmap(), nil
+	}
+	addrs, err := p.resolver().LookupNetIP(ctx, "ip", h)
+	if err != nil {
+		return netip.Addr{}, fmt.Errorf("resolve %s: %w", h, err)
+	}
+	var firstErr error
+	for _, a := range addrs {
+		if cerr := p.CheckIP(h, a); cerr != nil {
+			if firstErr == nil {
+				firstErr = cerr
+			}
+			continue
+		}
+		return a.Unmap(), nil
+	}
+	if firstErr == nil {
+		firstErr = fmt.Errorf("resolve %s: no addresses", h)
+	}
+	return netip.Addr{}, firstErr
+}
+
+// DialContext returns a dial function that resolves the host, checks every
+// candidate address and dials only an allowed one.
+func (p *Policy) DialContext(d *net.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	if d == nil {
+		d = &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+	}
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, err
+		}
+		if err := p.CheckHost(host); err != nil {
+			return nil, err
+		}
+		var addrs []netip.Addr
+		if ip, perr := netip.ParseAddr(NormalizeHost(host)); perr == nil {
+			addrs = []netip.Addr{ip}
+		} else {
+			addrs, err = p.resolver().LookupNetIP(ctx, "ip", host)
+			if err != nil {
+				return nil, err
+			}
+		}
+		var lastErr error
+		for _, a := range addrs {
+			if cerr := p.CheckIP(host, a); cerr != nil {
+				lastErr = cerr
+				continue
+			}
+			conn, derr := d.DialContext(ctx, network, net.JoinHostPort(a.Unmap().String(), port))
+			if derr == nil {
+				return conn, nil
+			}
+			lastErr = derr
+		}
+		if lastErr == nil {
+			lastErr = fmt.Errorf("dial %s: no addresses", host)
+		}
+		return nil, lastErr
+	}
+}
+
+// Transport returns an HTTP transport that dials through the policy. When
+// insecureTLS is true the transport skips certificate verification; callers
+// must only use such a transport for explicitly configured insecure hosts.
+func (p *Policy) Transport(insecureTLS bool) *http.Transport {
+	tr := &http.Transport{
+		Proxy:                 nil,
+		DialContext:           p.DialContext(nil),
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   16,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: time.Second,
+		ResponseHeaderTimeout: 2 * time.Minute,
+		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
+	}
+	if insecureTLS {
+		tr.TLSClientConfig.InsecureSkipVerify = true //nolint:gosec // only for configured insecure registries
+	}
+	return tr
+}
+
+// HTTPClient returns a client that dials through the policy, follows at most
+// MaxRedirects redirects, refuses HTTPS to HTTP downgrades and gives up after
+// timeout (0 means no overall timeout).
+func (p *Policy) HTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Transport:     p.Transport(false),
+		Timeout:       timeout,
+		CheckRedirect: CheckRedirect,
+	}
+}
+
+// CheckRedirect limits redirects and refuses scheme downgrades. The dialer
+// still checks the address of every hop.
+func CheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= MaxRedirects {
+		return fmt.Errorf("stopped after %d redirects", MaxRedirects)
+	}
+	if req.URL.Scheme != schemeHTTP && req.URL.Scheme != schemeHTTPS {
+		return fmt.Errorf("%w: redirect to scheme %q", ErrBlocked, req.URL.Scheme)
+	}
+	if len(via) > 0 && via[0].URL.Scheme == schemeHTTPS && req.URL.Scheme != schemeHTTPS {
+		return fmt.Errorf("%w: redirect downgrades https to %s", ErrBlocked, req.URL.Scheme)
+	}
+	return nil
+}

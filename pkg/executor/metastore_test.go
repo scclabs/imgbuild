@@ -37,7 +37,7 @@ type tarSpecEntry struct {
 	linkname string
 }
 
-func makeTarStream(t *testing.T, entries []tarSpecEntry) []byte {
+func makeTarStream(t testing.TB, entries []tarSpecEntry) []byte {
 	t.Helper()
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
@@ -289,10 +289,10 @@ func TestBuildDiffLayerAndWhiteoutDedup(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	outTar := filepath.Join(tmp, "diff.tar")
+	var outTar bytes.Buffer
 	hasChanges, err := BuildDiffLayer(
 		rootfs, preSnap, postSnap, ms, 0, 0,
-		map[string]bool{"etc/resolv.conf": true}, outTar,
+		map[string]bool{"etc/resolv.conf": true}, &outTar,
 	)
 	if err != nil {
 		t.Fatalf("BuildDiffLayer: %v", err)
@@ -301,12 +301,7 @@ func TestBuildDiffLayerAndWhiteoutDedup(t *testing.T) {
 		t.Fatalf("expected diff layer to have changes")
 	}
 
-	f, err := os.Open(outTar)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = f.Close() }()
-	entries := readTarEntries(t, f)
+	entries := readTarEntries(t, &outTar)
 
 	if _, ok := entries["etc/resolv.conf"]; ok {
 		t.Errorf("unchanged etc/resolv.conf should not appear in diff")

@@ -4,12 +4,21 @@
 
 ```bash
 helm install imgbuild oci://ghcr.io/scclabs/charts/imgbuild \
-  --version 0.5.0 \
+  --version 1.0.0 \
   --namespace imgbuild-system --create-namespace \
   --set config.registry=harbor.example.com
 ```
 
-Chart 会安装 `ImageBuild` CRD、ClusterRole/Binding（含供 `workspace` 聚合的 `imgbuild-member-edit`、`imgbuild-member-view` 与隔离构建命名空间只读角色 `imgbuild-build-view`）、ServiceAccount 与算子 Deployment。若未设置 `config.registry` 且 `ImageBuild` 未单独指定 `spec.destination.registry`，构建将立即失败。
+Chart 会安装以下资源：
+
+- `ImageBuild` CRD。
+- 算子的 ClusterRole/Binding（由 `make manifests` 从 `config/rbac/role.yaml` 生成）。
+- 用户角色：
+  - `imgbuild-edit` 与 `imgbuild-view`：默认聚合到内置 `admin`/`edit`/`view`。
+  - `imgbuild-build-view`：构建命名空间只读角色。
+- ServiceAccount 与算子 Deployment。
+
+若未设置 `config.registry`，且 `ImageBuild` 未单独指定 `spec.destination.registry`，构建会立即失败。
 
 验证安装：
 
@@ -18,28 +27,50 @@ kubectl -n imgbuild-system get deploy imgbuild
 kubectl get imb -A
 ```
 
-## 构建模式与可选沙箱
+## 推送与拉取凭据
 
-- **默认 `userspace` 模式（`config.builderMode: userspace`）**：使用 `ghcr.io/scclabs/imgbuild-executor:<appVersion>` 在用户态完成 Dockerfile 解析、构建与 OCI 推送（无 `RUN` 的阶段直接流式追加镜像层；含 `RUN` 的阶段通过 `proot` 在非特权根文件系统中运行）。Build Pod 满足 Kubernetes `restricted` PSS，无需向节点安装自定义 seccomp 文件。
-- **可选 `RuntimeClassName` 沙箱（`config.runtimeClassName`）**：可设置为 `gvisor`、`kata` 等集群已配置的 `RuntimeClass` 名称，为不可信工作负载提供强隔离内核沙箱。
-- **兼容 `buildkit` 模式（`config.builderMode: buildkit`）**：保留 Rootless BuildKit 模式；`<ns>-build` 使用 `baseline` PSS 与 `Localhost` seccomp 配置 `operator/imgbuild.json`（若同时配置了 `config.runtimeClassName` 且将 `config.seccompProfile` 置空 `""`，则自动使用 `RuntimeDefault`）。
-
-## Seccomp 配置文件（仅 `buildkit` 模式）
-
-默认 `userspace` 模式使用容器运行时 `RuntimeDefault` seccomp，无需节点配置。仅当启用 `config.builderMode=buildkit` 时，BuildKit Job 使用受限的 `Localhost` seccomp 配置 `operator/imgbuild.json`（由 `config.seccompProfile` 指定）。容器运行时默认配置会拦截 rootlesskit 所需的 user namespace 系统调用，而 `baseline` Pod 安全级别禁止 `Unconfined`；因此 Chart 在 [`charts/imgbuild/files/seccomp/imgbuild.json`](../charts/imgbuild/files/seccomp/imgbuild.json) 中提供了基于运行时默认策略补齐 rootlesskit 所需调用并移除高危调用的配置文件。
-
-该文件需存在于调度目标节点的 kubelet seccomp 目录（`/var/lib/kubelet/seccomp/operator/imgbuild.json`）。若集群已安装 [Security Profiles Operator](https://github.com/kubernetes-sigs/security-profiles-operator)，可开启自动分发：
+每个业务命名空间 `<ns>` 的构建都运行在隔离命名空间 `<ns>-build` 中。该命名空间强制 `restricted` PSS，在首个构建时由算子自动创建，也可预先创建。凭据只放在 `<ns>-build` 中：
 
 ```bash
---set config.builderMode=buildkit \
---set seccompProfile.install=true
+kubectl create namespace team-a-build   # 可选，首个 ImageBuild 会自动创建
+kubectl -n team-a-build create secret docker-registry imgbuild-registry \
+  --docker-server=harbor.example.com --docker-username=robot --docker-password='***'
 ```
 
-对于未安装该配置的节点，可通过 `config.excludeNodes` 将构建 Pod 排除。
+- **推送 Secret**：默认名为 `imgbuild-registry`，也可用 `spec.destination.credentialsSecretRef` 指定其他名称。类型须为 `kubernetes.io/dockerconfigjson`。它只挂载到 `push` 容器，执行不可信 `RUN` 的 `build` 容器读不到。缺少该 Secret 时，构建保持 `Pending` 并提示所缺的 Secret，每 10 秒重试一次。
+- **拉取 Secret**：`<ns>-build` 中带 `imgbuild.scclabs.dev/pull-secret=true` 标签的 `dockerconfigjson` Secret，会以只读方式挂载到 `build` 与 `push` 容器，用于拉取私有基础镜像。
+- 算子只按名称引用这些 Secret，从不复制或合并凭据，因此不需要 Secret 写权限。
+- 仅拥有 `<ns>` 中 `pods/exec` 等权限的普通成员无法接触 `<ns>-build` 中的凭据。如需让他们查看构建日志，可在 `<ns>-build` 中绑定 `imgbuild-build-view`。该角色不含 Secret 读权限。
+
+删除业务命名空间 `<ns>` 时，算子会回收由它创建的 `<ns>-build`，其中的 Job、Pod 与 Secret 一并删除。不带 `app.kubernetes.io/managed-by=imgbuild` 标签的同名命名空间不会被删除。
+
+## 网络访问控制
+
+构建容器（clone、build、push）在建立每条连接前都会检查解析后的 IP，因此 DNS rebinding 与重定向到内网的请求同样会被拦截：
+
+- **始终禁止**：loopback、link-local（含云元数据 `169.254.169.254`）、组播、未指定地址；`localhost`、`metadata.*`、`kubernetes.default` 等名称。
+- **默认禁止私有网段**（RFC 1918、CGNAT、ULA 等）。例外有三类：
+  - 目标主机是 `config.registry` 或镜像代理的主机。
+  - 目标主机在 `config.allowedHosts` 中。
+  - 目标地址落在 `config.allowedCIDRs` 中。
+- `config.registryInsecure` 只对 `config.registry` 主机放开 HTTP 或不校验证书的 TLS，其他仓库始终校验 TLS。
+
+开启 `config.buildNetworkPolicy.enabled` 后，算子会在每个 `<ns>-build` 中创建 NetworkPolicy `imgbuild-build`，作为网络层兜底：
+
+- 拒绝所有入站。
+- 出站放行 DNS。
+- 放行集群内所有 Pod（显式写为 `namespaceSelector: {}`，因为 Cilium 等 CNI 的 `ipBlock` 不匹配 Pod 地址），允许访问哪些集群内主机仍由执行器校验。
+- 放行除 `deniedCIDRs` 以外的所有集群外地址，`deniedCIDRs` 默认为 link-local。
+
+## 构建隔离与可选沙箱
+
+- **零特权执行器**：`ghcr.io/scclabs/imgbuild-executor:<appVersion>` 在用户态完成 clone、build、push 三个阶段。`RUN` 通过 `proot` 在隔离的根文件系统中执行。执行器镜像自带从源码编译的 PRoot 5.4。发行版自带的 PRoot 5.1 不转换 `statx` 系统调用，`stat`、`ls`、`go build` 等会读到执行器自身的文件系统，因此不能使用。所有容器满足 `restricted` PSS，无需在节点安装自定义 seccomp 文件。
+- **可选 `RuntimeClassName` 沙箱（`config.runtimeClassName`）**：可设为集群已配置的 `gvisor`、`kata` 等，为不可信构建提供内核级隔离。
+- **调度**：用 `config.buildNodeSelector` 与 `config.buildTolerations` 把构建 Pod 调度到专用节点池。
 
 ## 镜像加速代理（Registry Mirrors）
 
-通过 `config.registryMirrors` 可将拉取基础镜像的请求转发至集群内缓存镜像代理（仅作用于拉取阶段，不影响推送目标；代理失败时自动回退至源仓库）：
+`config.registryMirrors` 可把拉取基础镜像的请求转发到镜像代理。它只作用于拉取，不影响推送目标：
 
 ```yaml
 config:
@@ -48,48 +79,81 @@ config:
     ghcr.io: mirror.example.com/ghcr.io
 ```
 
+## 基础镜像层缓存（可选）
+
+设置 `config.buildCacheClaimName` 后，`build` 容器会把每个 `<ns>-build` 中的同名 PVC 挂载到 `/workspace/cache`，按内容摘要缓存已拉取的基础镜像层，供后续构建复用。PVC 需要自行创建：
+
+```bash
+kubectl -n team-a-build apply -f - <<'EOF'
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: imgbuild-cache
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 20Gi
+EOF
+```
+
 ## Chart 参数（`charts/imgbuild/values.yaml`）
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
 | `image.repository` / `image.tag` / `image.pullPolicy` | `ghcr.io/scclabs/imgbuild` / Chart `appVersion` / `IfNotPresent` | 算子镜像 |
-| `executorImage.repository` / `executorImage.tag` | `ghcr.io/scclabs/imgbuild-executor` / Chart `appVersion` | 默认 `userspace` 模式执行器镜像 |
+| `executorImage.repository` / `executorImage.tag` | `ghcr.io/scclabs/imgbuild-executor` / Chart `appVersion` | 执行器镜像 |
 | `replicas` | `1` | 算子副本数 |
 | `leaderElection` | `false` | `--leader-elect`（开启时自动安装选主 `Role`/`RoleBinding`） |
-| `maxConcurrentReconciles` | `16` | `--max-concurrent-reconciles`，并发调谐工作协程数 |
+| `maxConcurrentReconciles` | `32` | `--max-concurrent-reconciles` |
+| `kubeAPI.qps` / `kubeAPI.burst` | `200` / `400` | `--kube-api-qps` / `--kube-api-burst` |
 | `extraArgs` | `[]` | 追加的算子命令行参数 |
-| `config.builderMode` | `userspace` | 构建执行模式：`userspace`（默认，零特权 `restricted` PSS）或 `buildkit` |
-| `config.runtimeClassName` | `""` | 可选构建 Pod `RuntimeClassName`（如 `gvisor`、`kata`） |
-| `config.registry` | `""` | 默认推送仓库域名（如 `harbor.example.com`） |
-| `config.registryProjectPrefix` | `""` | 默认仓库项目前缀；空字符串表示与命名空间同名（1:1 对应 `workspace` 算子创建的项目），兼容旧集群可设为 `ws-` |
-| `config.registryInsecure` | `false` | 是否允许纯 HTTP / 不安全 TLS 推送 |
-| `config.builderImage` | `""` | 显式覆盖构建器镜像（含 tag）；为空时按模式自动选用 `executorImage` 或 `moby/buildkit:v0.34.1-rootless` |
-| `config.gitImage` | `alpine/git:v2.54.0` | Git 克隆 initContainer 镜像 |
-| `config.seccompProfile` | `operator/imgbuild.json` | 仅 `buildkit` 模式使用：构建 Pod 的 `Localhost` seccomp 路径；配合 `runtimeClassName` 时可设为 `""` |
-| `config.registryMirrors` | `{}` | 基础镜像拉取加速代理映射 |
-| `config.excludeNodes` | `[]` | 禁止调度构建 Pod 的节点列表 |
-| `seccompProfile.install` / `seccompProfile.name` | `false` / `imgbuild` | 是否通过 Security Profiles Operator 分发 `SeccompProfile`（仅 `buildkit` 模式需要） |
+| `config.executorImage` | `""` | 显式覆盖执行器镜像（含 tag），对应 `--executor-image` |
+| `config.runtimeClassName` | `""` | 可选构建 Pod `RuntimeClassName` |
+| `config.registry` | `""` | 默认推送仓库（域名加可选路径） |
+| `config.defaultRepositoryPrefix` | `""` | 默认仓库路径 `<registry>/<prefix><namespace>/<repository>` 中的前缀 |
+| `config.registryInsecure` | `false` | 仅对 `config.registry` 主机允许 HTTP 或不校验证书的 TLS |
+| `config.registryMirrors` | `{}` | 基础镜像拉取代理映射 |
+| `config.allowedHosts` | `[]` | 允许解析到私有地址的额外主机（如内网 Git） |
+| `config.allowedCIDRs` | `[]` | 构建始终可访问的地址段 |
+| `config.buildNodeSelector` / `config.buildTolerations` | `{}` / `[]` | 构建 Pod 调度约束 |
+| `config.buildResources.*` | `100m` / `256Mi` / `4` / `4Gi` | build 容器的 CPU、内存 requests 与 limits |
+| `config.buildStorageLimit` | `10Gi` | 每个临时卷（源码、根文件系统、OCI 布局）的大小上限 |
+| `config.jobTTL` | `1h` | 失败 Job 的保留时长；成功 Job 在写入结果后立即删除 |
+| `config.buildCacheClaimName` | `""` | 可选基础镜像层缓存 PVC |
+| `config.buildNetworkPolicy.enabled` / `.deniedCIDRs` | `false` / link-local | 构建命名空间 NetworkPolicy |
+| `rbac.aggregateToDefaultRoles` | `true` | 是否把 `imgbuild-edit`、`imgbuild-view` 聚合到内置角色 |
 | `resources` | requests `50m`/`128Mi`，limits `512Mi` | 算子资源 |
-| `imagePullSecrets`、`nodeSelector`、`tolerations`、`affinity`、`podAnnotations`、`podLabels` | 空 | 常规调度与元数据 |
+| `imagePullSecrets`、`nodeSelector`、`tolerations`、`affinity`、`podAnnotations`、`podLabels` | 空 | 算子 Pod 调度与元数据 |
 | `nameOverride` / `fullnameOverride` | `""` | 资源命名 |
 
 ## 算子命令行参数
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
-| `--builder-mode` | `userspace` | 构建执行模式：`userspace` 或 `buildkit` |
+| `--executor-image` | `ghcr.io/scclabs/imgbuild-executor:latest` | 执行 clone、build、push 的执行器镜像 |
 | `--runtime-class-name` | `""` | 可选构建 Pod `RuntimeClassName` |
-| `--registry` | `""` | 默认推送仓库域名 |
-| `--registry-project-prefix` | `""` | 默认仓库项目前缀 |
-| `--registry-insecure` | `false` | 允许纯 HTTP / 不安全 TLS 推送 |
-| `--builder-image` | `""` | 构建器镜像；为空时按 `--builder-mode` 选择默认镜像 |
-| `--git-image` | `alpine/git:v2.54.0` | Git 克隆 initContainer 镜像 |
-| `--seccomp-profile` | `""` | 仅 `buildkit` 模式使用；为空且未设置 `--runtime-class-name` 时回退至 `operator/imgbuild.json` |
+| `--registry` | `""` | 默认推送仓库 |
+| `--default-repository-prefix` | `""` | 默认仓库路径前缀 |
+| `--registry-insecure` | `false` | 仅对 `--registry` 主机允许 HTTP 或不安全 TLS |
 | `--registry-mirror` | — | 可重复，格式 `host=mirror` |
-| `--exclude-node` | — | 可重复，禁止调度构建 Pod 的节点名 |
+| `--allowed-host` | — | 可重复，允许解析到私有地址的主机 |
+| `--allowed-cidr` | — | 可重复，构建始终可访问的地址段 |
+| `--build-node-selector` | — | 可重复，格式 `key=value` |
+| `--build-tolerations` | `""` | 构建 Pod tolerations（JSON 列表） |
+| `--build-cpu-request` / `--build-memory-request` | `100m` / `256Mi` | build 容器 requests |
+| `--build-cpu-limit` / `--build-memory-limit` | `4` / `4Gi` | build 容器 limits，空字符串表示不限制 |
+| `--build-storage-limit` | `10Gi` | 每个临时卷的大小上限 |
+| `--job-ttl` | `1h` | 失败 Job 保留时长 |
+| `--build-cache-claim-name` | `""` | 基础镜像层缓存 PVC 名称 |
+| `--build-network-policy` | `false` | 在构建命名空间创建 NetworkPolicy |
+| `--build-denied-cidr` | link-local | 可重复，NetworkPolicy 禁止的出站地址段 |
+| `--max-concurrent-reconciles` | `32` | 并发调谐工作协程数 |
+| `--kube-api-qps` / `--kube-api-burst` | `200` / `400` | 访问 Kubernetes API 的客户端限速 |
 | `--leader-elect` | `false` | 选主开关 |
-| `--max-concurrent-reconciles` | `16` | 并发调谐工作协程数 |
 | `--health-probe-bind-address` | `:8081` | `/healthz`、`/readyz` |
 | `--metrics-bind-address` | `0` | 指标服务地址 |
 | `--metrics-secure` | `true` | 指标走 HTTPS |
-| `--enable-http2` | `false` | 是否启用 HTTP/2 |
+| `--enable-http2` | `false` | 是否为指标服务启用 HTTP/2 |
+
+`cmd/main_test.go` 中的 `TestHelmValuesAndCLIFlagsParity` 检查三处是否一致：每个构建参数都由 Chart 渲染、都在本文档中出现，Chart 也不渲染未知参数。

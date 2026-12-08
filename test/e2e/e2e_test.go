@@ -1,5 +1,4 @@
 //go:build e2e
-// +build e2e
 
 /*
 Copyright 2026.
@@ -20,11 +19,13 @@ limitations under the License.
 package e2e
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
+	"regexp"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -33,307 +34,207 @@ import (
 	"github.com/scclabs/imgbuild/test/utils"
 )
 
-// namespace where the project is deployed in
-const namespace = "imgbuild-system"
+const buildTimeout = 10 * time.Minute
 
-// serviceAccountName created for the project
-const serviceAccountName = "imgbuild-controller-manager"
+var digestRE = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
 
-// metricsServiceName is the name of the metrics service of the project
-const metricsServiceName = "imgbuild-controller-manager-metrics-service"
+func kubectl(args ...string) (string, error) {
+	if kubeContext != "" {
+		args = append([]string{"--context", kubeContext}, args...)
+	}
+	return utils.Run(exec.Command("kubectl", args...))
+}
 
-// metricsRoleBindingName is the name of the RBAC that will be created to allow get the metrics data
-const metricsRoleBindingName = "imgbuild-metrics-binding"
+func mustKubectl(args ...string) string {
+	out, err := kubectl(args...)
+	ExpectWithOffset(1, err).NotTo(HaveOccurred())
+	return out
+}
 
-var _ = Describe("Manager", Ordered, func() {
-	var controllerPodName string
+func apply(manifest string) {
+	args := []string{"apply", "-f", "-"}
+	if kubeContext != "" {
+		args = append([]string{"--context", kubeContext}, args...)
+	}
+	cmd := exec.Command("kubectl", args...)
+	cmd.Stdin = strings.NewReader(manifest)
+	_, err := utils.Run(cmd)
+	ExpectWithOffset(1, err).NotTo(HaveOccurred())
+}
 
-	// Before running the tests, set up the environment by creating the namespace,
-	// enforce the restricted security policy to the namespace, installing CRDs,
-	// and deploying the controller.
+func jsonpath(ns, kind, name, path string) string {
+	out, _ := kubectl("-n", ns, "get", kind, name, "-o", "jsonpath="+path)
+	return strings.TrimSpace(out)
+}
+
+// imageBuild renders an ImageBuild with an inline Dockerfile.
+func imageBuild(ns, name, dockerfile string, tags ...string) string {
+	if len(tags) == 0 {
+		tags = []string{"v1"}
+	}
+	spec := map[string]any{
+		"apiVersion": "imgbuild.scclabs.dev/v1alpha1",
+		"kind":       "ImageBuild",
+		"metadata":   map[string]any{"name": name, "namespace": ns},
+		"spec": map[string]any{
+			"source":      map[string]any{"dockerfile": dockerfile},
+			"destination": map[string]any{"repository": "e2e/" + name, "tags": tags},
+		},
+	}
+	b, _ := json.Marshal(spec)
+	return string(b)
+}
+
+// waitPhase waits for a terminal phase and returns it with the status message.
+func waitPhase(ns, name string) (string, string) {
+	var phase string
+	EventuallyWithOffset(1, func() string {
+		phase = jsonpath(ns, "imagebuild", name, "{.status.phase}")
+		return phase
+	}, buildTimeout, 2*time.Second).Should(BeElementOf("Succeeded", "Failed"))
+	return phase, jsonpath(ns, "imagebuild", name, "{.status.message}")
+}
+
+func expectSucceeded(ns, name string) {
+	phase, msg := waitPhase(ns, name)
+	if phase != "Succeeded" {
+		logs, _ := kubectl("-n", ns+"-build", "logs", "-l", "imgbuild.scclabs.dev/image-build="+name,
+			"--all-containers", "--tail=50")
+		Fail(fmt.Sprintf("ImageBuild %s/%s failed: %s\n%s", ns, name, msg, logs), 1)
+	}
+	ExpectWithOffset(1, jsonpath(ns, "imagebuild", name, "{.status.digest}")).To(MatchRegexp(digestRE.String()))
+}
+
+var _ = Describe("imgbuild", Ordered, func() {
+	ns := fmt.Sprintf("imgbuild-e2e-%d", time.Now().Unix()%100000)
+	bns := ns + "-build"
+	var registry string
+
 	BeforeAll(func() {
-		By("creating manager namespace")
-		cmd := exec.Command("kubectl", "create", "ns", namespace)
-		_, err := utils.Run(cmd)
-		Expect(err).NotTo(HaveOccurred(), "Failed to create namespace")
-
-		By("labeling the namespace to enforce the restricted security policy")
-		cmd = exec.Command("kubectl", "label", "--overwrite", "ns", namespace,
-			"pod-security.kubernetes.io/enforce=restricted")
-		_, err = utils.Run(cmd)
-		Expect(err).NotTo(HaveOccurred(), "Failed to label namespace with restricted policy")
-
-		By("installing CRDs")
-		cmd = exec.Command("make", "install")
-		_, err = utils.Run(cmd)
-		Expect(err).NotTo(HaveOccurred(), "Failed to install CRDs")
-
-		By("deploying the controller-manager")
-		cmd = exec.Command("make", "deploy", fmt.Sprintf("IMG=%s", managerImage))
-		_, err = utils.Run(cmd)
-		Expect(err).NotTo(HaveOccurred(), "Failed to deploy the controller-manager")
-	})
-
-	// After all tests have been executed, clean up by undeploying the controller, uninstalling CRDs,
-	// and deleting the namespace.
-	AfterAll(func() {
-		By("cleaning up the curl pod for metrics")
-		cmd := exec.Command("kubectl", "delete", "pod", "curl-metrics", "-n", namespace)
-		_, _ = utils.Run(cmd)
-
-		By("undeploying the controller-manager")
-		cmd = exec.Command("make", "undeploy")
-		_, _ = utils.Run(cmd)
-
-		By("uninstalling CRDs")
-		cmd = exec.Command("make", "uninstall")
-		_, _ = utils.Run(cmd)
-
-		By("removing manager namespace")
-		cmd = exec.Command("kubectl", "delete", "ns", namespace)
-		_, _ = utils.Run(cmd)
-	})
-
-	// After each test, check for failures and collect logs, events,
-	// and pod descriptions for debugging.
-	AfterEach(func() {
-		specReport := CurrentSpecReport()
-		if specReport.Failed() {
-			By("Fetching controller manager pod logs")
-			cmd := exec.Command("kubectl", "logs", controllerPodName, "-n", namespace)
-			controllerLogs, err := utils.Run(cmd)
-			if err == nil {
-				_, _ = fmt.Fprintf(GinkgoWriter, "Controller logs:\n %s", controllerLogs)
-			} else {
-				_, _ = fmt.Fprintf(GinkgoWriter, "Failed to get Controller logs: %s", err)
-			}
-
-			By("Fetching Kubernetes events")
-			cmd = exec.Command("kubectl", "get", "events", "-n", namespace, "--sort-by=.lastTimestamp")
-			eventsOutput, err := utils.Run(cmd)
-			if err == nil {
-				_, _ = fmt.Fprintf(GinkgoWriter, "Kubernetes events:\n%s", eventsOutput)
-			} else {
-				_, _ = fmt.Fprintf(GinkgoWriter, "Failed to get Kubernetes events: %s", err)
-			}
-
-			By("Fetching curl-metrics logs")
-			cmd = exec.Command("kubectl", "logs", "curl-metrics", "-n", namespace)
-			metricsOutput, err := utils.Run(cmd)
-			if err == nil {
-				_, _ = fmt.Fprintf(GinkgoWriter, "Metrics logs:\n %s", metricsOutput)
-			} else {
-				_, _ = fmt.Fprintf(GinkgoWriter, "Failed to get curl-metrics logs: %s", err)
-			}
-
-			By("Fetching controller manager pod description")
-			cmd = exec.Command("kubectl", "describe", "pod", controllerPodName, "-n", namespace)
-			podDescription, err := utils.Run(cmd)
-			if err == nil {
-				fmt.Println("Pod description:\n", podDescription)
-			} else {
-				fmt.Println("Failed to describe controller pod")
-			}
+		By("checking that the operator is running")
+		Eventually(func() string {
+			return jsonpath(operatorNS, "deployment", "imgbuild", "{.status.availableReplicas}")
+		}, 2*time.Minute, 2*time.Second).Should(Equal("1"))
+		args := jsonpath(operatorNS, "deployment", "imgbuild", "{.spec.template.spec.containers[0].args}")
+		m := regexp.MustCompile(`--registry=([^",]+)`).FindStringSubmatch(args)
+		Expect(m).NotTo(BeNil(), "the operator has no --registry")
+		registry = m[1]
+		if registryHost == "" {
+			registryHost = strings.SplitN(registry, "/", 2)[0]
 		}
+		mustKubectl("create", "namespace", ns)
 	})
 
-	SetDefaultEventuallyTimeout(2 * time.Minute)
-	SetDefaultEventuallyPollingInterval(time.Second)
+	AfterAll(func() {
+		_, _ = kubectl("delete", "namespace", ns, "--ignore-not-found", "--wait=false")
+	})
 
-	Context("Manager", func() {
-		It("should run successfully", func() {
-			By("validating that the controller-manager pod is running as expected")
-			verifyControllerUp := func(g Gomega) {
-				By("getting the name of the controller-manager pod")
-				cmd := exec.Command("kubectl", "get",
-					"pods", "-l", "control-plane=controller-manager",
-					"-o", "go-template={{ range .items }}"+
-						"{{ if not .metadata.deletionTimestamp }}"+
-						"{{ .metadata.name }}"+
-						"{{ \"\\n\" }}{{ end }}{{ end }}",
-					"-n", namespace,
-				)
+	It("creates a restricted build namespace and waits for the push Secret", func() {
+		apply(imageBuild(ns, "inline", "ARG STAGE=builder\nFROM alpine:3.20 AS builder\n"+
+			"RUN mkdir -p /out && echo imgbuild-e2e > /out/hello\n"+
+			"FROM alpine:3.20\nARG STAGE\nCOPY --from=${STAGE} /out/hello /hello\nRUN test \"$(cat /hello)\" = imgbuild-e2e\n",
+			"v1", "latest"))
+		Eventually(func() string { return jsonpath(ns, "imagebuild", "inline", "{.status.message}") },
+			time.Minute, time.Second).Should(ContainSubstring("waiting for the push Secret imgbuild-registry"))
+		Expect(jsonpath("", "namespace", bns, `{.metadata.labels.pod-security\.kubernetes\.io/enforce}`)).To(Equal("restricted"))
+		Expect(jsonpath("", "namespace", bns, `{.metadata.labels.imgbuild\.scclabs\.dev/source-namespace}`)).To(Equal(ns))
+	})
 
-				podOutput, err := utils.Run(cmd)
-				g.Expect(err).NotTo(HaveOccurred(), "Failed to retrieve controller-manager pod information")
-				podNames := utils.GetNonEmptyLines(podOutput)
-				g.Expect(podNames).To(HaveLen(1), "expected 1 controller pod running")
-				controllerPodName = podNames[0]
-				g.Expect(controllerPodName).To(ContainSubstring("controller-manager"))
+	It("builds a multi-stage inline Dockerfile and pushes every tag", func() {
+		auth := base64.StdEncoding.EncodeToString([]byte("e2e:e2e"))
+		cfg := fmt.Sprintf(`{"auths":{%q:{"auth":%q}}}`, registryHost, auth)
+		apply(fmt.Sprintf(`{"apiVersion":"v1","kind":"Secret","type":"kubernetes.io/dockerconfigjson",
+			"metadata":{"name":"imgbuild-registry","namespace":%q},"data":{".dockerconfigjson":%q}}`,
+			bns, base64.StdEncoding.EncodeToString([]byte(cfg))))
+		expectSucceeded(ns, "inline")
+		Expect(jsonpath(ns, "imagebuild", "inline", "{.status.images}")).To(And(
+			ContainSubstring(registry+"/"+ns+"/e2e/inline:v1"), ContainSubstring(registry+"/"+ns+"/e2e/inline:latest")))
+		By("deleting the Job of the successful build")
+		Eventually(func() string {
+			out, _ := kubectl("-n", bns, "get", "job", "inline", "--ignore-not-found", "-o", "name")
+			return out
+		}, time.Minute, time.Second).Should(BeEmpty())
+	})
 
-				By("validating the pod's status")
-				cmd = exec.Command("kubectl", "get",
-					"pods", controllerPodName, "-o", "jsonpath={.status.phase}",
-					"-n", namespace,
-				)
-				output, err := utils.Run(cmd)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(output).To(Equal("Running"), "Incorrect controller-manager pod status")
-			}
-			Eventually(verifyControllerUp).Should(Succeed())
+	It("pulls the pushed image back as a base image", func() {
+		apply(imageBuild(ns, "reuse", fmt.Sprintf("FROM %s/%s/e2e/inline:latest\nRUN test \"$(cat /hello)\" = imgbuild-e2e\n", registry, ns)))
+		expectSucceeded(ns, "reuse")
+	})
+
+	It("runs and copies into a merged-/usr base image", func() {
+		apply(imageBuild(ns, "mergedusr", "FROM alpine:3.20 AS src\nRUN echo merged > /f\n"+
+			"FROM debian:bookworm-slim\nCOPY --from=src /f /bin/merged-file\n"+
+			"RUN test -L /bin && test \"$(cat /usr/bin/merged-file)\" = merged && echo ok > /bin/run-file\n"+
+			"RUN test -f /usr/bin/run-file\n"))
+		expectSucceeded(ns, "mergedusr")
+	})
+
+	It("builds from baseImage and script", func() {
+		apply(fmt.Sprintf(`{"apiVersion":"imgbuild.scclabs.dev/v1alpha1","kind":"ImageBuild",
+			"metadata":{"name":"script","namespace":%q},
+			"spec":{"source":{"baseImage":"alpine:3.20","script":"echo script-ok > /script-ok\n"},"destination":{"repository":"e2e/script","tags":["v1"]}}}`,
+			ns))
+		expectSucceeded(ns, "script")
+		Expect(jsonpath(ns, "imagebuild", "script", "{.status.images}")).To(ContainSubstring(registry + "/" + ns + "/e2e/script:v1"))
+	})
+
+	It("retains the Job when imgbuild.scclabs.dev/retain-job is true", func() {
+		apply(fmt.Sprintf(`{"apiVersion":"imgbuild.scclabs.dev/v1alpha1","kind":"ImageBuild",
+			"metadata":{"name":"retained","namespace":%q,"annotations":{"imgbuild.scclabs.dev/retain-job":"true"}},
+			"spec":{"source":{"dockerfile":"FROM alpine:3.20\nENV RETAINED=1\n"},"destination":{"repository":"e2e/retained","tags":["v1"]}}}`,
+			ns))
+		expectSucceeded(ns, "retained")
+		Consistently(func() string {
+			return jsonpath(bns, "job", "retained", "{.metadata.name}")
+		}, 5*time.Second, time.Second).Should(Equal("retained"))
+	})
+
+	It("builds from a Git repository", func() {
+		src := map[string]any{"git": map[string]any{"url": gitURL, "revision": "main"}}
+		if os.Getenv("E2E_GIT_USE_REPO_DOCKERFILE") != "true" {
+			src["dockerfile"] = "FROM alpine:3.20\nCOPY go.mod /repo/go.mod\nRUN test -s /repo/go.mod && grep -q '^module ' /repo/go.mod\n"
+		}
+		spec, err := json.Marshal(map[string]any{
+			"apiVersion": "imgbuild.scclabs.dev/v1alpha1",
+			"kind":       "ImageBuild",
+			"metadata":   map[string]any{"name": "git", "namespace": ns},
+			"spec": map[string]any{
+				"source":      src,
+				"destination": map[string]any{"repository": "e2e/git", "tags": []string{"v1"}},
+			},
 		})
+		Expect(err).NotTo(HaveOccurred())
+		apply(string(spec))
+		expectSucceeded(ns, "git")
+	})
 
-		It("should ensure the metrics endpoint is serving metrics", func() {
-			By("creating a ClusterRoleBinding for the service account to allow access to metrics")
-			cmd := exec.Command("kubectl", "create", "clusterrolebinding", metricsRoleBindingName,
-				"--clusterrole=imgbuild-metrics-reader",
-				fmt.Sprintf("--serviceaccount=%s:%s", namespace, serviceAccountName),
-			)
-			_, err := utils.Run(cmd)
-			Expect(err).NotTo(HaveOccurred(), "Failed to create ClusterRoleBinding")
+	It("reports the failing container and keeps the failed Job", func() {
+		apply(imageBuild(ns, "fails", "FROM alpine:3.20\nRUN echo about-to-fail && exit 3\n"))
+		phase, msg := waitPhase(ns, "fails")
+		Expect(phase).To(Equal("Failed"))
+		Expect(msg).To(ContainSubstring("the build container exited with code"))
+		Expect(jsonpath(bns, "job", "fails", "{.metadata.name}")).To(Equal("fails"))
+	})
 
-			By("validating that the metrics service is available")
-			cmd = exec.Command("kubectl", "get", "service", metricsServiceName, "-n", namespace)
-			_, err = utils.Run(cmd)
-			Expect(err).NotTo(HaveOccurred(), "Metrics service should exist")
+	It("blocks SSRF to the metadata service", func() {
+		apply(imageBuild(ns, "ssrf", "FROM alpine:3.20\nADD http://169.254.169.254/latest/meta-data/ /meta\n"))
+		phase, msg := waitPhase(ns, "ssrf")
+		Expect(phase).To(Equal("Failed"))
+		Expect(msg).To(ContainSubstring("blocked"))
 
-			By("getting the service account token")
-			token, err := serviceAccountToken()
-			Expect(err).NotTo(HaveOccurred())
-			Expect(token).NotTo(BeEmpty())
+		apply(fmt.Sprintf(`{"apiVersion":"imgbuild.scclabs.dev/v1alpha1","kind":"ImageBuild",
+			"metadata":{"name":"ssrf-git","namespace":%q},
+			"spec":{"source":{"git":{"url":"https://localhost/repo.git"}},"destination":{"repository":"e2e/x","tags":["v1"]}}}`, ns))
+		phase, msg = waitPhase(ns, "ssrf-git")
+		Expect(phase).To(Equal("Failed"))
+		Expect(msg).To(ContainSubstring("not allowed"))
+	})
 
-			By("ensuring the controller pod is ready")
-			verifyControllerPodReady := func(g Gomega) {
-				cmd := exec.Command("kubectl", "get", "pod", controllerPodName, "-n", namespace,
-					"-o", "jsonpath={.status.conditions[?(@.type=='Ready')].status}")
-				output, err := utils.Run(cmd)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(output).To(Equal("True"), "Controller pod not ready")
-			}
-			Eventually(verifyControllerPodReady, 3*time.Minute, time.Second).Should(Succeed())
-
-			By("verifying that the controller manager is serving the metrics server")
-			verifyMetricsServerStarted := func(g Gomega) {
-				cmd := exec.Command("kubectl", "logs", controllerPodName, "-n", namespace)
-				output, err := utils.Run(cmd)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(output).To(ContainSubstring("Serving metrics server"),
-					"Metrics server not yet started")
-			}
-			Eventually(verifyMetricsServerStarted, 3*time.Minute, time.Second).Should(Succeed())
-
-			// +kubebuilder:scaffold:e2e-metrics-webhooks-readiness
-
-			By("creating the curl-metrics pod to access the metrics endpoint")
-			cmd = exec.Command("kubectl", "run", "curl-metrics", "--restart=Never",
-				"--namespace", namespace,
-				"--image=curlimages/curl:latest",
-				"--overrides",
-				fmt.Sprintf(`{
-					"spec": {
-						"containers": [{
-							"name": "curl",
-							"image": "curlimages/curl:latest",
-							"command": ["/bin/sh", "-c"],
-							"args": [
-								"for i in $(seq 1 30); do curl -v -k -H 'Authorization: Bearer %s' https://%s.%s.svc.cluster.local:8443/metrics && exit 0 || sleep 2; done; exit 1"
-							],
-							"securityContext": {
-								"readOnlyRootFilesystem": true,
-								"allowPrivilegeEscalation": false,
-								"capabilities": {
-									"drop": ["ALL"]
-								},
-								"runAsNonRoot": true,
-								"runAsUser": 1000,
-								"seccompProfile": {
-									"type": "RuntimeDefault"
-								}
-							}
-						}],
-						"serviceAccountName": "%s"
-					}
-				}`, token, metricsServiceName, namespace, serviceAccountName))
-			_, err = utils.Run(cmd)
-			Expect(err).NotTo(HaveOccurred(), "Failed to create curl-metrics pod")
-
-			By("waiting for the curl-metrics pod to complete.")
-			verifyCurlUp := func(g Gomega) {
-				cmd := exec.Command("kubectl", "get", "pods", "curl-metrics",
-					"-o", "jsonpath={.status.phase}",
-					"-n", namespace)
-				output, err := utils.Run(cmd)
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(output).To(Equal("Succeeded"), "curl pod in wrong status")
-			}
-			Eventually(verifyCurlUp, 5*time.Minute).Should(Succeed())
-
-			By("getting the metrics by checking curl-metrics logs")
-			verifyMetricsAvailable := func(g Gomega) {
-				metricsOutput, err := getMetricsOutput()
-				g.Expect(err).NotTo(HaveOccurred(), "Failed to retrieve logs from curl pod")
-				g.Expect(metricsOutput).NotTo(BeEmpty())
-				g.Expect(metricsOutput).To(ContainSubstring("< HTTP/1.1 200 OK"))
-			}
-			Eventually(verifyMetricsAvailable, 2*time.Minute).Should(Succeed())
-		})
-
-		// +kubebuilder:scaffold:e2e-webhooks-checks
-
-		// TODO: Customize the e2e test suite with scenarios specific to your project.
-		// Consider applying sample/CR(s) and check their status and/or verifying
-		// the reconciliation by using the metrics, i.e.:
-		// metricsOutput, err := getMetricsOutput()
-		// Expect(err).NotTo(HaveOccurred(), "Failed to retrieve logs from curl pod")
-		// Expect(metricsOutput).To(ContainSubstring(
-		//    fmt.Sprintf(`controller_runtime_reconcile_total{controller="%s",result="success"} 1`,
-		//    strings.ToLower(<Kind>),
-		// ))
+	It("deletes the build namespace with its source namespace", func() {
+		mustKubectl("delete", "namespace", ns, "--wait=false")
+		Eventually(func() string {
+			out, _ := kubectl("get", "namespace", bns, "--ignore-not-found", "-o", "jsonpath={.status.phase}")
+			return strings.TrimSpace(out)
+		}, 3*time.Minute, 2*time.Second).Should(BeElementOf("", "Terminating"))
 	})
 })
-
-// serviceAccountToken returns a token for the specified service account in the given namespace.
-// It uses the Kubernetes TokenRequest API to generate a token by directly sending a request
-// and parsing the resulting token from the API response.
-func serviceAccountToken() (string, error) {
-	const tokenRequestRawString = `{
-		"apiVersion": "authentication.k8s.io/v1",
-		"kind": "TokenRequest"
-	}`
-
-	By("creating temporary file to store the token request")
-	secretName := fmt.Sprintf("%s-token-request", serviceAccountName)
-	tokenRequestFile := filepath.Join("/tmp", secretName)
-	err := os.WriteFile(tokenRequestFile, []byte(tokenRequestRawString), os.FileMode(0o644))
-	if err != nil {
-		return "", err
-	}
-
-	var out string
-	verifyTokenCreation := func(g Gomega) {
-		By("executing kubectl command to create the token")
-		cmd := exec.Command("kubectl", "create", "--raw", fmt.Sprintf(
-			"/api/v1/namespaces/%s/serviceaccounts/%s/token",
-			namespace,
-			serviceAccountName,
-		), "-f", tokenRequestFile)
-
-		output, err := cmd.CombinedOutput()
-		g.Expect(err).NotTo(HaveOccurred())
-
-		By("parsing the JSON output to extract the token")
-		var token tokenRequest
-		err = json.Unmarshal(output, &token)
-		g.Expect(err).NotTo(HaveOccurred())
-
-		out = token.Status.Token
-	}
-	Eventually(verifyTokenCreation).Should(Succeed())
-
-	return out, err
-}
-
-// getMetricsOutput retrieves and returns the logs from the curl pod used to access the metrics endpoint.
-func getMetricsOutput() (string, error) {
-	By("getting the curl-metrics logs")
-	cmd := exec.Command("kubectl", "logs", "curl-metrics", "-n", namespace)
-	return utils.Run(cmd)
-}
-
-// tokenRequest is a simplified representation of the Kubernetes TokenRequest API response,
-// containing only the token field that we need to extract.
-type tokenRequest struct {
-	Status struct {
-		Token string `json:"token"`
-	} `json:"status"`
-}

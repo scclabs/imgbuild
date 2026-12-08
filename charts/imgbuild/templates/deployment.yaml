@@ -41,37 +41,55 @@ spec:
         - name: manager
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          {{- $builderMode := .Values.config.builderMode | default "userspace" }}
-          {{- $builderImage := .Values.config.builderImage }}
-          {{- if not $builderImage }}
-          {{- if eq $builderMode "buildkit" }}
-          {{- $builderImage = "moby/buildkit:v0.34.1-rootless" }}
-          {{- else }}
-          {{- $builderImage = printf "%s:%s" .Values.executorImage.repository (.Values.executorImage.tag | default .Chart.AppVersion) }}
-          {{- end }}
-          {{- end }}
+          {{- $executorImage := .Values.config.executorImage | default (printf "%s:%s" .Values.executorImage.repository (.Values.executorImage.tag | default .Chart.AppVersion)) }}
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
           args:
             - --metrics-bind-address=0
             - --health-probe-bind-address=:8081
             - --leader-elect={{ .Values.leaderElection }}
             - --max-concurrent-reconciles={{ .Values.maxConcurrentReconciles }}
-            - --builder-mode={{ $builderMode }}
-            {{- if .Values.config.runtimeClassName }}
-            - --runtime-class-name={{ .Values.config.runtimeClassName }}
+            - --kube-api-qps={{ .Values.kubeAPI.qps }}
+            - --kube-api-burst={{ .Values.kubeAPI.burst }}
+            - --executor-image={{ $executorImage }}
+            {{- with .Values.config.runtimeClassName }}
+            - --runtime-class-name={{ . }}
             {{- end }}
             - --registry={{ .Values.config.registry }}
-            - --registry-project-prefix={{ .Values.config.registryProjectPrefix }}
+            - --default-repository-prefix={{ .Values.config.defaultRepositoryPrefix }}
             - --registry-insecure={{ .Values.config.registryInsecure }}
-            - --builder-image={{ $builderImage }}
-            - --git-image={{ .Values.config.gitImage }}
-            {{- if and (eq $builderMode "buildkit") .Values.config.seccompProfile }}
-            - --seccomp-profile={{ .Values.config.seccompProfile }}
-            {{- end }}
             {{- range $host, $mirror := .Values.config.registryMirrors }}
             - --registry-mirror={{ $host }}={{ $mirror }}
             {{- end }}
-            {{- range .Values.config.excludeNodes }}
-            - --exclude-node={{ . }}
+            {{- range .Values.config.allowedHosts }}
+            - --allowed-host={{ . }}
+            {{- end }}
+            {{- range .Values.config.allowedCIDRs }}
+            - --allowed-cidr={{ . }}
+            {{- end }}
+            {{- range $k, $v := .Values.config.buildNodeSelector }}
+            - --build-node-selector={{ $k }}={{ $v }}
+            {{- end }}
+            {{- with .Values.config.buildTolerations }}
+            - --build-tolerations={{ toJson . }}
+            {{- end }}
+            - --build-cpu-request={{ .Values.config.buildResources.cpuRequest }}
+            - --build-memory-request={{ .Values.config.buildResources.memoryRequest }}
+            - --build-cpu-limit={{ .Values.config.buildResources.cpuLimit }}
+            - --build-memory-limit={{ .Values.config.buildResources.memoryLimit }}
+            - --build-storage-limit={{ .Values.config.buildStorageLimit }}
+            - --job-ttl={{ .Values.config.jobTTL }}
+            {{- with .Values.config.buildCacheClaimName }}
+            - --build-cache-claim-name={{ . }}
+            {{- end }}
+            {{- if .Values.config.buildNetworkPolicy.enabled }}
+            - --build-network-policy=true
+            {{- range .Values.config.buildNetworkPolicy.deniedCIDRs }}
+            - --build-denied-cidr={{ . }}
+            {{- end }}
             {{- end }}
             {{- with .Values.extraArgs }}
             {{- toYaml . | nindent 12 }}

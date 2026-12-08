@@ -18,33 +18,63 @@ package executor
 
 import (
 	"context"
-	"crypto/tls"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/google/go-containerregistry/pkg/v1/cache"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 )
 
-// RegistryClient pulls base images (with mirror fallback) and pushes built OCI images.
-type RegistryClient struct {
-	insecure          bool
-	mirrors           map[string]string
-	platform          v1.Platform
-	keychain          authn.Keychain
-	secureTransport   http.RoundTripper
-	insecureTransport http.RoundTripper
-	logger            func(format string, args ...any)
+// LayerSource is the repository a layer left out of an OCI layout is fetched from.
+type LayerSource struct {
+	Repository string `json:"repository"`
+	Insecure   bool   `json:"insecure"`
 }
 
-// NewRegistryClient constructs a RegistryClient configured with DOCKER_CONFIG auth,
-// platform selection, optional registry mirrors, and optional insecure TLS/HTTP push.
-func NewRegistryClient(opts Options) *RegistryClient {
+// RegistryClient pulls images (with mirror fallback) and pushes built images.
+// Every connection goes through the network policy, and TLS verification is
+// only skipped for the configured insecure registries.
+type RegistryClient struct {
+	mirrors   map[string]string
+	insecure  map[string]bool
+	platform  v1.Platform
+	keychain  authn.Keychain
+	secure    http.RoundTripper
+	insecureT http.RoundTripper
+	cache     cache.Cache
+	logger    func(format string, args ...any)
+
+	mu      sync.Mutex
+	sources map[string]LayerSource
+	pullers map[bool]*remote.Puller
+}
+
+// NewRegistryClient constructs a RegistryClient from opts.
+func NewRegistryClient(opts RegistryOptions) (*RegistryClient, error) {
+	if err := opts.normalize(); err != nil {
+		return nil, err
+	}
+	var (
+		kc  authn.Keychain
+		err error
+	)
+	if opts.Keychain != nil {
+		kc = opts.Keychain
+	} else {
+		kc, err = LoadKeychain(opts.AuthDirs)
+		if err != nil {
+			return nil, err
+		}
+	}
 	mirrors := make(map[string]string, len(opts.RegistryMirrors)*2)
 	for host, mirror := range opts.RegistryMirrors {
 		h := strings.ToLower(strings.TrimSpace(host))
@@ -55,62 +85,101 @@ func NewRegistryClient(opts Options) *RegistryClient {
 		mirrors[h] = m
 		switch h {
 		case "docker.io":
-			mirrors["index.docker.io"] = m
-		case "index.docker.io":
+			mirrors[name.DefaultRegistry] = m
+		case name.DefaultRegistry:
 			mirrors["docker.io"] = m
 		}
 	}
-
-	insecureTransport := newInsecureTransport()
-	logger := opts.Logger
-	if logger == nil {
-		logger = func(string, ...any) {}
-	}
-
-	return &RegistryClient{
-		insecure:          opts.RegistryInsecure,
-		mirrors:           mirrors,
-		platform:          opts.Platform,
-		keychain:          authn.DefaultKeychain,
-		secureTransport:   remote.DefaultTransport,
-		insecureTransport: insecureTransport,
-		logger:            logger,
-	}
-}
-
-func newInsecureTransport() http.RoundTripper {
-	if base, ok := remote.DefaultTransport.(*http.Transport); ok {
-		tr := base.Clone()
-		if tr.TLSClientConfig == nil {
-			tr.TLSClientConfig = &tls.Config{}
+	insecure := make(map[string]bool, len(opts.InsecureRegistries))
+	for _, h := range opts.InsecureRegistries {
+		if h = strings.ToLower(strings.TrimSpace(h)); h != "" {
+			insecure[h] = true
 		}
-		tr.TLSClientConfig.InsecureSkipVerify = true
-		return tr
 	}
-	return &http.Transport{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+	// A mirror given as http:// is plain HTTP for pulls and for push-time layer fetches.
+	for _, m := range mirrors {
+		if strings.HasPrefix(m, "http://") {
+			insecure[strings.ToLower(mirrorHost(m))] = true
+		}
+	}
+	policy := opts.Policy()
+	c := &RegistryClient{
+		mirrors:   mirrors,
+		insecure:  insecure,
+		platform:  opts.Platform,
+		keychain:  kc,
+		secure:    policy.Transport(false),
+		insecureT: policy.Transport(true),
+		logger:    opts.Logger,
+		sources:   map[string]LayerSource{},
+		pullers:   map[bool]*remote.Puller{},
+	}
+	if opts.CacheDir != "" {
+		if err := os.MkdirAll(opts.CacheDir, defaultDirPerm); err != nil {
+			return nil, fmt.Errorf("create cache dir %q: %w", opts.CacheDir, err)
+		}
+		c.cache = cache.NewFilesystemCache(filepath.Clean(opts.CacheDir))
+	}
+	return c, nil
+}
+
+// isInsecure reports whether registry (host or host:port) is configured insecure.
+func (c *RegistryClient) isInsecure(registry string) bool {
+	r := strings.ToLower(registry)
+	if c.insecure[r] {
+		return true
+	}
+	if host, _, ok := strings.Cut(r, ":"); ok {
+		return c.insecure[host]
+	}
+	return false
+}
+
+func (c *RegistryClient) options(ctx context.Context, insecure bool) []remote.Option {
+	tr := c.secure
+	if insecure {
+		tr = c.insecureT
+	}
+	return []remote.Option{
+		remote.WithContext(ctx),
+		remote.WithAuthFromKeychain(c.keychain),
+		remote.WithTransport(tr),
+		remote.WithJobs(runtime.GOMAXPROCS(0)),
 	}
 }
 
-// Pull fetches a base image matching the configured platform, trying any configured
-// pull-through mirror first and falling back to the upstream registry on error.
+// parseReference parses raw, allowing plain HTTP only for insecure registries.
+func (c *RegistryClient) parseReference(raw string) (name.Reference, bool, error) {
+	raw = strings.TrimSpace(raw)
+	ref, err := name.ParseReference(raw)
+	if err != nil {
+		return nil, false, err
+	}
+	if c.isInsecure(ref.Context().RegistryStr()) {
+		ref, err = name.ParseReference(raw, name.Insecure)
+		return ref, true, err
+	}
+	return ref, false, nil
+}
+
+// Pull fetches an image matching the configured platform, trying a configured
+// mirror first and falling back to the upstream registry. The repository that
+// served each layer is recorded for Sources.
 func (c *RegistryClient) Pull(ctx context.Context, rawRef string) (v1.Image, error) {
-	origRef, err := c.parseReference(rawRef, c.insecure)
+	origRef, insecure, err := c.parseReference(rawRef)
 	if err != nil {
 		return nil, fmt.Errorf("parse image reference %q: %w", rawRef, err)
 	}
-
 	regHost := strings.ToLower(origRef.Context().RegistryStr())
 	if mirrorSpec, ok := c.mirrors[regHost]; ok {
 		img, merr := c.pullFromMirror(ctx, origRef, mirrorSpec)
 		if merr == nil {
 			return img, nil
 		}
-		c.logger("Mirror pull failed, falling back to upstream registry: upstream=%s mirror=%s err=%v",
+		c.logger("Mirror pull failed, falling back to upstream registry image=%s mirror=%s err=%v",
 			origRef.Name(), mirrorSpec, merr)
 	}
-
-	img, err := c.pullParsed(ctx, origRef, c.insecure)
+	img, err := c.pullParsed(ctx, origRef, insecure)
 	if err != nil {
 		return nil, fmt.Errorf("pull image %q: %w", rawRef, err)
 	}
@@ -122,47 +191,36 @@ func (c *RegistryClient) pullFromMirror(
 	origRef name.Reference,
 	mirrorSpec string,
 ) (v1.Image, error) {
-	forceHTTP := false
-	forceHTTPS := false
 	cleanMirror := mirrorSpec
-	if rest, ok := strings.CutPrefix(mirrorSpec, "http://"); ok {
-		forceHTTP = true
-		cleanMirror = rest
-	} else if rest, ok := strings.CutPrefix(mirrorSpec, "https://"); ok {
-		forceHTTPS = true
-		cleanMirror = rest
+	var insecure bool
+	switch {
+	case strings.HasPrefix(mirrorSpec, "http://"):
+		cleanMirror, insecure = strings.TrimPrefix(mirrorSpec, "http://"), true
+	case strings.HasPrefix(mirrorSpec, "https://"):
+		cleanMirror = strings.TrimPrefix(mirrorSpec, "https://")
+	default:
+		insecure = c.isInsecure(mirrorHost(mirrorSpec))
 	}
 	cleanMirror = strings.TrimRight(cleanMirror, "/")
 	if cleanMirror == "" {
 		return nil, fmt.Errorf("empty mirror host in %q", mirrorSpec)
 	}
-
-	mirrorRefStr := buildMirrorRef(cleanMirror, origRef)
-
-	if forceHTTP {
-		return c.pullString(ctx, mirrorRefStr, true)
+	refStr := buildMirrorRef(cleanMirror, origRef)
+	var ref name.Reference
+	var err error
+	if insecure {
+		ref, err = name.ParseReference(refStr, name.Insecure)
+	} else {
+		ref, err = name.ParseReference(refStr)
 	}
-	if forceHTTPS {
-		return c.pullString(ctx, mirrorRefStr, c.insecure)
+	if err != nil {
+		return nil, err
 	}
-
-	img, err := c.pullString(ctx, mirrorRefStr, c.insecure)
-	if err == nil {
-		return img, nil
-	}
-	// If no scheme was specified on the mirror and HTTPS failed, try plain HTTP on the mirror
-	// before falling back to upstream.
-	if !c.insecure {
-		if httpImg, httpErr := c.pullString(ctx, mirrorRefStr, true); httpErr == nil {
-			return httpImg, nil
-		}
-	}
-	return nil, err
+	return c.pullParsed(ctx, ref, insecure)
 }
 
 func buildMirrorRef(cleanMirror string, origRef name.Reference) string {
-	repoPath := origRef.Context().RepositoryStr()
-	base := cleanMirror + "/" + repoPath
+	base := cleanMirror + "/" + origRef.Context().RepositoryStr()
 	switch typedRef := origRef.(type) {
 	case name.Digest:
 		return base + "@" + typedRef.DigestStr()
@@ -173,56 +231,111 @@ func buildMirrorRef(cleanMirror string, origRef name.Reference) string {
 	}
 }
 
-func (c *RegistryClient) pullString(ctx context.Context, refStr string, allowInsecure bool) (v1.Image, error) {
-	ref, err := c.parseReference(refStr, allowInsecure)
+func (c *RegistryClient) pullParsed(ctx context.Context, ref name.Reference, insecure bool) (v1.Image, error) {
+	opts := append(c.options(ctx, insecure), remote.WithPlatform(c.platform))
+	img, err := remote.Image(ref, opts...)
 	if err != nil {
 		return nil, err
 	}
-	return c.pullParsed(ctx, ref, allowInsecure)
-}
-
-func (c *RegistryClient) pullParsed(ctx context.Context, ref name.Reference, allowInsecure bool) (v1.Image, error) {
-	tr := c.secureTransport
-	if allowInsecure {
-		tr = c.insecureTransport
+	if err := c.recordSources(img, ref.Context(), insecure); err != nil {
+		return nil, err
 	}
-	return remote.Image(
-		ref,
-		remote.WithContext(ctx),
-		remote.WithAuthFromKeychain(c.keychain),
-		remote.WithPlatform(c.platform),
-		remote.WithTransport(tr),
-	)
+	if c.cache != nil {
+		img = cache.Image(img, c.cache)
+	}
+	return img, nil
 }
 
-// Push writes img to every destination reference (never using pull mirrors)
-// and returns the canonical manifest digest (sha256:...).
+func (c *RegistryClient) recordSources(img v1.Image, repo name.Repository, insecure bool) error {
+	m, err := img.Manifest()
+	if err != nil {
+		return fmt.Errorf("read manifest of %s: %w", repo.Name(), err)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, l := range m.Layers {
+		if _, ok := c.sources[l.Digest.String()]; !ok {
+			c.sources[l.Digest.String()] = LayerSource{Repository: repo.Name(), Insecure: insecure}
+		}
+	}
+	return nil
+}
+
+// Sources returns the repositories the pulled layers were fetched from, by digest.
+func (c *RegistryClient) Sources() map[string]LayerSource {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return maps.Clone(c.sources)
+}
+
+// RemoteLayer returns the layer with digest from repository, as a mountable
+// layer so registries can mount it across repositories instead of copying it.
+func (c *RegistryClient) RemoteLayer(ctx context.Context, repository string, digest v1.Hash) (v1.Layer, error) {
+	repo, err := name.NewRepository(repository)
+	if err != nil {
+		return nil, fmt.Errorf("invalid layer source repository %q: %w", repository, err)
+	}
+	insecure := c.isInsecure(repo.RegistryStr())
+	opts := []name.Option{}
+	if insecure {
+		opts = append(opts, name.Insecure)
+	}
+	ref, err := name.NewDigest(repo.Name()+"@"+digest.String(), opts...)
+	if err != nil {
+		return nil, err
+	}
+	p, err := c.puller(ctx, insecure)
+	if err != nil {
+		return nil, err
+	}
+	return p.Layer(ctx, ref)
+}
+
+// puller returns a shared puller so layers from one repository reuse one token.
+func (c *RegistryClient) puller(ctx context.Context, insecure bool) (*remote.Puller, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if p, ok := c.pullers[insecure]; ok {
+		return p, nil
+	}
+	p, err := remote.NewPuller(c.options(ctx, insecure)...)
+	if err != nil {
+		return nil, err
+	}
+	c.pullers[insecure] = p
+	return p, nil
+}
+
+// Push writes img once to the first destination and tags every other
+// destination in the same repository, returning the manifest digest.
 func (c *RegistryClient) Push(ctx context.Context, img v1.Image, destRefs []string) (string, error) {
 	if len(destRefs) == 0 {
 		return "", fmt.Errorf("at least one destination reference is required")
 	}
-
-	tr := c.secureTransport
-	if c.insecure {
-		tr = c.insecureTransport
-	}
-
-	for _, rawDst := range destRefs {
-		ref, err := c.parseReference(rawDst, c.insecure)
+	refs := make([]name.Reference, 0, len(destRefs))
+	insecure := make([]bool, 0, len(destRefs))
+	for _, raw := range destRefs {
+		ref, ins, err := c.parseReference(raw)
 		if err != nil {
-			return "", fmt.Errorf("parse destination %q: %w", rawDst, err)
+			return "", fmt.Errorf("parse destination %q: %w", raw, err)
 		}
-		if err := remote.Write(
-			ref,
-			img,
-			remote.WithContext(ctx),
-			remote.WithAuthFromKeychain(c.keychain),
-			remote.WithTransport(tr),
-		); err != nil {
-			return "", fmt.Errorf("push image %q: %w", rawDst, err)
-		}
+		refs = append(refs, ref)
+		insecure = append(insecure, ins)
 	}
-
+	var written []name.Repository
+	for i, ref := range refs {
+		opts := c.options(ctx, insecure[i])
+		if containsRepo(written, ref.Context()) {
+			if err := remote.Put(ref, img, opts...); err != nil {
+				return "", fmt.Errorf("tag image %q: %w", ref.Name(), err)
+			}
+			continue
+		}
+		if err := remote.Write(ref, img, opts...); err != nil {
+			return "", fmt.Errorf("push image %q: %w", ref.Name(), err)
+		}
+		written = append(written, ref.Context())
+	}
 	digest, err := img.Digest()
 	if err != nil {
 		return "", fmt.Errorf("compute image digest: %w", err)
@@ -230,11 +343,13 @@ func (c *RegistryClient) Push(ctx context.Context, img v1.Image, destRefs []stri
 	return digest.String(), nil
 }
 
-func (c *RegistryClient) parseReference(raw string, allowInsecure bool) (name.Reference, error) {
-	if allowInsecure {
-		return name.ParseReference(strings.TrimSpace(raw), name.Insecure)
+func containsRepo(list []name.Repository, r name.Repository) bool {
+	for _, x := range list {
+		if x.Name() == r.Name() {
+			return true
+		}
 	}
-	return name.ParseReference(strings.TrimSpace(raw))
+	return false
 }
 
 // WriteTerminationLog writes "<digest>\n" to terminationLogPath when non-empty.

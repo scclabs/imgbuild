@@ -15,6 +15,10 @@ limitations under the License.
 */
 
 // Package executor implements a zero-privilege userspace OCI Dockerfile builder.
+//
+// A build runs in three isolated steps: Clone fetches the build context, Build
+// executes the Dockerfile and writes the result as an OCI image layout without
+// any push credentials, and Push validates that layout and uploads it.
 package executor
 
 import (
@@ -22,23 +26,43 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
+	"github.com/google/go-containerregistry/pkg/authn"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
+
+	"github.com/scclabs/imgbuild/pkg/netguard"
 )
 
 const (
 	// DefaultWorkDir is the default scratch directory for unpacking layers and stages.
 	DefaultWorkDir = "/workspace/work"
+	// DefaultOCILayout is the default OCI image layout directory handed from build to push.
+	DefaultOCILayout = "/workspace/oci"
 	// DefaultTerminationLog is the Kubernetes termination message file path.
 	DefaultTerminationLog = "/dev/termination-log"
 	// DefaultPRootBin is the default proot binary name resolved via PATH.
 	DefaultPRootBin = "proot"
 	// DefaultPATH is the default PATH supplied to RUN child processes when unset in image ENV.
 	DefaultPATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+	// DefaultMaxDownloadBytes bounds one ADD <url> download.
+	DefaultMaxDownloadBytes int64 = 512 << 20
+	// DefaultDownloadTimeout bounds one ADD <url> download.
+	DefaultDownloadTimeout = 5 * time.Minute
+	// DefaultMaxFileBytes bounds one file extracted from a layer or archive.
+	DefaultMaxFileBytes int64 = 4 << 30
+	// DefaultMaxLayerBytes bounds the bytes extracted from one layer or archive.
+	DefaultMaxLayerBytes int64 = 16 << 30
+	// DefaultMaxLayerEntries bounds the entries extracted from one layer or archive.
+	DefaultMaxLayerEntries = 500000
+	// DefaultMaxLayoutBytes bounds the local blobs of an OCI layout accepted by push.
+	DefaultMaxLayoutBytes int64 = 64 << 30
 
 	// PRootNoSeccompAuto probes/falls back to PROOT_NO_SECCOMP=1 when seccomp errors occur.
 	PRootNoSeccompAuto = "auto"
@@ -48,72 +72,182 @@ const (
 	PRootNoSeccompNever = "false"
 )
 
-// Options configures one Dockerfile build and push execution.
-type Options struct {
-	ContextDir       string
-	DockerfilePath   string
-	Destinations     []string
-	WorkDir          string
-	TerminationLog   string
-	RegistryInsecure bool
-	RegistryMirrors  map[string]string
-	PRootBin         string
-	PRootNoSeccomp   string
-	Platform         v1.Platform
-	HTTPClient       *http.Client
-	Logger           func(format string, args ...any)
-	Stdout           io.Writer
-	Stderr           io.Writer
+// Limits bounds archive and layer extraction so a tar or gzip bomb cannot
+// exhaust the disk or the inodes of the node.
+type Limits struct {
+	MaxFileBytes    int64
+	MaxLayerBytes   int64
+	MaxLayerEntries int
 }
 
-// BuildResult summarizes a completed build and push.
+// DefaultLimits returns the default extraction limits.
+func DefaultLimits() Limits {
+	return Limits{
+		MaxFileBytes:    DefaultMaxFileBytes,
+		MaxLayerBytes:   DefaultMaxLayerBytes,
+		MaxLayerEntries: DefaultMaxLayerEntries,
+	}
+}
+
+func (l Limits) withDefaults() Limits {
+	d := DefaultLimits()
+	if l.MaxFileBytes <= 0 {
+		l.MaxFileBytes = d.MaxFileBytes
+	}
+	if l.MaxLayerBytes <= 0 {
+		l.MaxLayerBytes = d.MaxLayerBytes
+	}
+	if l.MaxLayerEntries <= 0 {
+		l.MaxLayerEntries = d.MaxLayerEntries
+	}
+	return l
+}
+
+// RegistryOptions configures registry access and the network policy shared by
+// build and push.
+type RegistryOptions struct {
+	// InsecureRegistries are registry hosts (host or host:port) reached over
+	// plain HTTP or TLS without verification. Every other registry verifies TLS.
+	InsecureRegistries []string
+	// RegistryMirrors maps a registry host to a pull-only mirror, optionally
+	// prefixed with http:// (insecure) or https://.
+	RegistryMirrors map[string]string
+	// AuthDirs hold dockerconfigjson files; later files override earlier ones.
+	// Empty uses the default Docker keychain.
+	AuthDirs []string
+	// Keychain, when non-nil, overrides loading AuthDirs.
+	Keychain authn.Keychain
+	// AllowedHosts may resolve to private addresses.
+	AllowedHosts []string
+	// AllowedCIDRs are always reachable.
+	AllowedCIDRs []netip.Prefix
+	// AllowLoopback permits loopback destinations. Only tests set it.
+	AllowLoopback bool
+	// CacheDir optional caches pulled layers on disk.
+	CacheDir string
+	// Platform selects the platform of pulled images.
+	Platform v1.Platform
+	// Logger receives progress logs.
+	Logger func(format string, args ...any)
+}
+
+// Policy returns the network policy: allowed hosts include the mirrors and the
+// insecure registries.
+func (r RegistryOptions) Policy() *netguard.Policy {
+	hosts := make([]string, 0, len(r.AllowedHosts)+len(r.InsecureRegistries)+len(r.RegistryMirrors))
+	hosts = append(hosts, r.AllowedHosts...)
+	hosts = append(hosts, r.InsecureRegistries...)
+	for _, m := range r.RegistryMirrors {
+		hosts = append(hosts, mirrorHost(m))
+	}
+	return &netguard.Policy{
+		AllowedHosts:  hosts,
+		AllowedCIDRs:  r.AllowedCIDRs,
+		AllowLoopback: r.AllowLoopback,
+	}
+}
+
+func (r *RegistryOptions) normalize() error {
+	if r.Platform.OS == "" {
+		r.Platform.OS = runtime.GOOS
+	}
+	if r.Platform.Architecture == "" {
+		r.Platform.Architecture = runtime.GOARCH
+	}
+	if r.Logger == nil {
+		r.Logger = log.Printf
+	}
+	for host, mirror := range r.RegistryMirrors {
+		if strings.TrimSpace(host) == "" || mirrorHost(mirror) == "" {
+			return fmt.Errorf("invalid registry mirror %q=%q", host, mirror)
+		}
+	}
+	return nil
+}
+
+// mirrorHost returns the host[:port] of a mirror spec such as http://m.example/docker.io.
+func mirrorHost(spec string) string {
+	s := strings.TrimSpace(spec)
+	s = strings.TrimPrefix(strings.TrimPrefix(s, "http://"), "https://")
+	host, _, _ := strings.Cut(s, "/")
+	return host
+}
+
+// Options configures one Dockerfile build into an OCI image layout.
+type Options struct {
+	RegistryOptions
+
+	ContextDir     string
+	DockerfilePath string
+	// OCILayout is the directory the built image is written to.
+	OCILayout string
+	WorkDir   string
+	// BuildArgs override ARG defaults.
+	BuildArgs map[string]string
+	// MaxDownloadBytes and DownloadTimeout bound every ADD <url>.
+	MaxDownloadBytes int64
+	DownloadTimeout  time.Duration
+	// Limits bound layer and archive extraction.
+	Limits         Limits
+	PRootBin       string
+	PRootNoSeccomp string
+	// HTTPClient downloads ADD <url> sources; nil uses a client bound by the network policy.
+	HTTPClient *http.Client
+	Stdout     io.Writer
+	Stderr     io.Writer
+}
+
+// BuildResult summarizes a completed build.
 type BuildResult struct {
-	Digest       string
-	Destinations []string
-	FastPath     bool
+	// Digest is the manifest digest of the built image.
+	Digest string
+	// FastPath reports that no stage unpacked a root filesystem.
+	FastPath bool
+	// LocalLayers counts the layer blobs written to the layout.
+	LocalLayers int
+	// RemoteLayers counts the layers left in their source registries.
+	RemoteLayers int
+}
+
+func absPath(kind, p string) (string, error) {
+	if strings.TrimSpace(p) == "" {
+		return "", fmt.Errorf("%s is required", kind)
+	}
+	a, err := filepath.Abs(p)
+	if err != nil {
+		return "", fmt.Errorf("resolve %s %q: %w", kind, p, err)
+	}
+	return a, nil
 }
 
 // Validate normalizes defaults and checks required fields.
 func (o *Options) Validate() error {
-	if strings.TrimSpace(o.ContextDir) == "" {
-		return fmt.Errorf("context directory is required")
+	var err error
+	if o.ContextDir, err = absPath("context directory", o.ContextDir); err != nil {
+		return err
 	}
-	absCtx, err := filepath.Abs(o.ContextDir)
-	if err != nil {
-		return fmt.Errorf("resolve context directory %q: %w", o.ContextDir, err)
+	if o.DockerfilePath, err = absPath("dockerfile path", o.DockerfilePath); err != nil {
+		return err
 	}
-	o.ContextDir = absCtx
-
-	if strings.TrimSpace(o.DockerfilePath) == "" {
-		return fmt.Errorf("dockerfile path is required")
+	if strings.TrimSpace(o.OCILayout) == "" {
+		o.OCILayout = DefaultOCILayout
 	}
-	absDF, err := filepath.Abs(o.DockerfilePath)
-	if err != nil {
-		return fmt.Errorf("resolve dockerfile path %q: %w", o.DockerfilePath, err)
+	if o.OCILayout, err = absPath("oci layout", o.OCILayout); err != nil {
+		return err
 	}
-	o.DockerfilePath = absDF
-
-	if len(o.Destinations) == 0 {
-		return fmt.Errorf("at least one destination reference is required")
-	}
-	for _, dst := range o.Destinations {
-		if strings.TrimSpace(dst) == "" {
-			return fmt.Errorf("destination reference must not be empty")
-		}
-	}
-
 	if strings.TrimSpace(o.WorkDir) == "" {
 		o.WorkDir = DefaultWorkDir
 	}
-	absWork, err := filepath.Abs(o.WorkDir)
-	if err != nil {
-		return fmt.Errorf("resolve workdir %q: %w", o.WorkDir, err)
+	if o.WorkDir, err = absPath("workdir", o.WorkDir); err != nil {
+		return err
 	}
-	o.WorkDir = absWork
-
-	if strings.TrimSpace(o.TerminationLog) == "" {
-		o.TerminationLog = DefaultTerminationLog
+	if o.MaxDownloadBytes <= 0 {
+		o.MaxDownloadBytes = DefaultMaxDownloadBytes
 	}
+	if o.DownloadTimeout <= 0 {
+		o.DownloadTimeout = DefaultDownloadTimeout
+	}
+	o.Limits = o.Limits.withDefaults()
 	if strings.TrimSpace(o.PRootBin) == "" {
 		o.PRootBin = DefaultPRootBin
 	}
@@ -127,15 +261,8 @@ func (o *Options) Validate() error {
 	default:
 		return fmt.Errorf("invalid proot-no-seccomp value %q (want auto, true, or false)", o.PRootNoSeccomp)
 	}
-
-	if o.Platform.OS == "" {
-		o.Platform.OS = runtime.GOOS
-	}
-	if o.Platform.Architecture == "" {
-		o.Platform.Architecture = runtime.GOARCH
-	}
-	if o.Logger == nil {
-		o.Logger = log.Printf
+	if err := o.normalize(); err != nil {
+		return err
 	}
 	if o.Stdout == nil {
 		o.Stdout = os.Stdout
@@ -144,7 +271,48 @@ func (o *Options) Validate() error {
 		o.Stderr = os.Stderr
 	}
 	if o.HTTPClient == nil {
-		o.HTTPClient = http.DefaultClient
+		o.HTTPClient = o.Policy().HTTPClient(0)
 	}
 	return nil
+}
+
+// PushOptions configures pushing an OCI image layout.
+type PushOptions struct {
+	RegistryOptions
+
+	// PullAuthDirs hold dockerconfigjson files used only to fetch unbundled
+	// base layers listed in imgbuild-sources.json.
+	PullAuthDirs []string
+
+	OCILayout      string
+	Destinations   []string
+	TerminationLog string
+	// MaxLayoutBytes bounds the local blobs accepted from the layout.
+	MaxLayoutBytes int64
+}
+
+// Validate normalizes defaults and checks required fields.
+func (o *PushOptions) Validate() error {
+	if strings.TrimSpace(o.OCILayout) == "" {
+		o.OCILayout = DefaultOCILayout
+	}
+	var err error
+	if o.OCILayout, err = absPath("oci layout", o.OCILayout); err != nil {
+		return err
+	}
+	if len(o.Destinations) == 0 {
+		return fmt.Errorf("at least one destination reference is required")
+	}
+	for _, dst := range o.Destinations {
+		if strings.TrimSpace(dst) == "" {
+			return fmt.Errorf("destination reference must not be empty")
+		}
+	}
+	if strings.TrimSpace(o.TerminationLog) == "" {
+		o.TerminationLog = DefaultTerminationLog
+	}
+	if o.MaxLayoutBytes <= 0 {
+		o.MaxLayoutBytes = DefaultMaxLayoutBytes
+	}
+	return o.normalize()
 }

@@ -93,15 +93,18 @@ var _ = BeforeSuite(func() {
 		Metrics: metricsserver.Options{BindAddress: "0"},
 	})
 	Expect(err).NotTo(HaveOccurred())
+	guarded := NewGuardedClient(mgr.GetClient(), "imgbuild-system")
 	Expect((&ImageBuildReconciler{
-		Client:    mgr.GetClient(),
-		APIReader: mgr.GetAPIReader(),
-		Recorder:  mgr.GetEventRecorder("imgbuild"),
+		Client:        guarded,
+		APIReader:     mgr.GetAPIReader(),
+		Recorder:      mgr.GetEventRecorder("imgbuild"),
+		NetworkPolicy: &NetworkPolicyConfig{DeniedCIDRs: DefaultDeniedCIDRs},
 		Config: imagebuild.Config{
-			GitImage: "alpine/git:v2.54.0",
-			Registry: "cr.example.com:7443",
+			ExecutorImage: "ghcr.io/scclabs/imgbuild-executor:test",
+			Registry:      "cr.example.com:7443",
 		},
 	}).SetupWithManager(mgr)).To(Succeed())
+	Expect((&BuildNamespaceGCReconciler{Client: guarded, APIReader: mgr.GetAPIReader()}).SetupWithManager(mgr)).To(Succeed())
 	go func() {
 		defer GinkgoRecover()
 		Expect(mgr.Start(ctx)).To(Succeed())

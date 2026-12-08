@@ -1,31 +1,83 @@
 # 架构与安全边界
 
-`imgbuild` 只负责 `ImageBuild` CRD 编排与构建 Job 执行（默认零特权 `userspace` 执行器 `imgbuild-executor`，可选 `buildkit` 兼容模式），不直接调用 Harbor 等仓库 API。
+`imgbuild` 只负责 `ImageBuild` CRD 编排与构建 Job 执行，不调用 Harbor 等仓库的管理 API。
 
-## 安全隔离边界
+## 构建流程
 
-- **隔离构建命名空间 `<ns>-build`**：每次构建作为独立 Kubernetes `Job` 运行在 `<ns>-build` 命名空间中。
-  - **默认 `userspace` 模式**：命名空间强制执行 `restricted` Pod 安全标准。构建 Pod 及克隆 initContainer 均以非 root UID `1000` 运行，启用 `readOnlyRootFilesystem: true`、`allowPrivilegeEscalation: false`、`capabilities.drop: [ALL]` 与 `RuntimeDefault` seccomp；仅通过 `EmptyDir` 挂载 `/workspace/src`、`/workspace/work` 与 `/tmp`。构建阶段中的 `RUN` 指令在 `proot` 隔离的目标镜像根文件系统中运行，且子进程环境变量仅保留镜像 `ENV`/`ARG`，不会泄露宿主容器挂载的 `DOCKER_CONFIG`（`/var/run/imgbuild/docker/config.json`）。
-  - **兼容 `buildkit` 模式**：命名空间强制执行 `baseline` Pod 安全标准，使用 Rootless BuildKit（UID `1000`、`SETUID`/`SETGID`、`Localhost` seccomp `operator/imgbuild.json`；若配置了 `runtimeClassName` 且未显式指定 `seccompProfile`，自动改用 `RuntimeDefault`）。
-  - **可选沙箱隔离**：通过 `config.runtimeClassName`（如 `gvisor` 或 `kata`）为构建 Pod 指定内核隔离运行时。
-  - **成员只读隔离**：项目成员仅在 `<ns>-build` 中获得 Job、Pod 与日志的只读权限（`imgbuild-build-view`），无法读取镜像仓库 Push Secret。
-- **Push / Pull 凭据分离**：Push Secret 优先直接从 `<ns>-build` 读取（避免业务命名空间中拥有 `pods/exec` 的成员读出写权限凭据）；业务命名空间 `<ns>` 中带 `imgbuild.scclabs.dev/pull-secret=true` 标签的外部 `dockerconfigjson` Secret 会合并进运行时 Docker 配置，用于拉取私有基础镜像（域名冲突时以 Push Secret 为准）。
-- **跨命名空间清理**：由于 Kubernetes `OwnerReference` 不能跨命名空间，控制器通过 finalizer `imgbuild.scclabs.dev/finalizer` 在删除 `ImageBuild` 时清理 `<ns>-build` 中的 Job、Dockerfile ConfigMap 与运行时 Secret。
+```text
+<ns>/ImageBuild ──▶ operator ──▶ <ns>-build/Job (restricted PSS)
+                                   ├─ init  clone  ── Git 源码 ──▶ /workspace/src (emptyDir)
+                                   ├─ init  build  ── Dockerfile ──▶ /workspace/oci (OCI 布局)
+                                   └─ main  push   ── 校验布局 ──▶ registry
+```
 
-## Workspace 与凭据集成
+1. 首个 `ImageBuild` 到来时，算子创建 `<ns>-build`，并打上三个标签：
+   - `app.kubernetes.io/managed-by=imgbuild`
+   - `imgbuild.scclabs.dev/source-namespace=<ns>`
+   - `pod-security.kubernetes.io/enforce=restricted`
+2. 算子检查推送 Secret 是否就绪，并按元数据列出拉取 Secret，然后创建 Job。内联 Dockerfile 通过 Pod 注解和 downward API 投射到 `build` 容器，不再创建 ConfigMap。
+3. `push` 容器把镜像 digest 写入终止消息。算子写入 `status.digest` 与 `status.images` 后立即删除成功的 Job。失败的 Job 保留到 `jobTTL`，便于查看日志；带 `imgbuild.scclabs.dev/retain-job=true` 注解的构建会保留 Job。
+4. 构建失败时，`status.message` 指出第一个非零退出的容器及其终止消息尾部。终止消息策略为 `FallbackToLogsOnError`，所以没有终止消息时取日志尾部。
 
-- **Workspace 标识**：算子从业务命名空间读取 `workspace.scclabs.dev/name`（兼容历史 `workspace.scclabs.dev/project`，缺省回退至业务命名空间名称）后，在 `<ns>-build` Namespace 上写入 `imgbuild.scclabs.dev/workspace` 标签标识归属工作区，避免写入受 `workspace-namespace-label-guard` `ValidatingAdmissionPolicy` 限制的 `workspace.scclabs.dev/*` Namespace 标签；Job、Pod、ConfigMap、Secret 与 RoleBinding 仍保留 `workspace.scclabs.dev/name` 与 `workspace.scclabs.dev/project` 标签。
-- **Push 凭据查找顺序**：按 `imgbuild-registry` → `workspace-registry` → `project-registry`（或 `spec.destination.credentialsSecretRef`）查找 `kubernetes.io/dockerconfigjson` Secret。**优先在 `<ns>-build` 中查找**；若仅存在于业务命名空间 `<ns>`，控制器兼容回退并在事件中发出 `DeprecatedPushSecretLocation` 告警。
-- **外部 Pull 凭据合并**：业务命名空间 `<ns>` 中带 `imgbuild.scclabs.dev/pull-secret=true` 标签的 `dockerconfigjson` Secret 会自动合并到构建容器的运行时 Docker 配置中。
-- **成员日志权限同步**：业务命名空间 `<ns>` 中带 workspace/project 标签且名称以 `project-member-` 开头的 `RoleBinding` 会自动以 `imgbuild-build-view` 投影至 `<ns>-build`。
+## 三阶段特权拆分
 
-## RBAC 角色说明
+| 容器 | 运行用户代码 | 挂载凭据 | 可写卷 |
+|---|---|---|---|
+| `clone` | 否（`git`，仅 https，不跟随重定向，解析地址固定） | 无 | `src`、`tmp` |
+| `build` | 是（`RUN` 在 `proot` 隔离根文件系统中执行） | 拉取 Secret（只读） | `work`、`oci`、`tmp`（`src` 只读） |
+| `push` | 否（纯 Go） | 拉取 Secret、推送 Secret（只读） | `tmp`（`oci` 只读） |
 
-Chart 安装以下集群角色：
+- `push` 用 `os.Root` 打开 OCI 布局，并逐个校验 blob 的 sha256 与大小，因此 `build` 阶段即使被攻破，也无法借符号链接或伪造的 blob 让 `push` 读取布局之外的文件。
+- 基础镜像层不写入布局。`build` 在 `imgbuild-sources.json` 中记录这些层来自哪个仓库，`push` 推送时跨仓库挂载或直接复制，避免重复下载和上传。
+- 所有容器以 UID `1000` 运行，并启用 `readOnlyRootFilesystem`、`allowPrivilegeEscalation: false`、`capabilities.drop: [ALL]` 与 `RuntimeDefault` seccomp。Pod 不挂载 ServiceAccount token，不注入 Service 环境变量。每个 `emptyDir` 都有大小上限。
+- 可选 `config.runtimeClassName`（`gvisor`、`kata`）提供内核级隔离。
 
-- `<fullname>`：算子控制器自身权限（读写 `<ns>-build` 中的 Job/ConfigMap/Secret/Namespace/RoleBinding，只读 Pod 状态、只读业务命名空间 RoleBinding/Secret 及 CRD 状态更新）。
-- `imgbuild-member-edit` / `imgbuild-member-view`：分别带 `workspace.scclabs.dev/aggregate-to-member: edit` / `view` 标签，供 `workspace` 算子聚合到项目成员角色。
-- `imgbuild-build-view`：绑定给 `<ns>-build` 中的项目成员，仅允许只读查看 `jobs`、`pods` 与 `pods/log`，隔离仓库凭据。
+## 网络防护（SSRF）
+
+- 执行器在建立每条连接前校验解析出的 IP，因此 DNS rebinding 与重定向到内网的请求同样会被拦截。
+- loopback、link-local（含 `169.254.169.254`）、组播、未指定地址以及 `localhost`、`metadata.*`、`kubernetes.default` 等名称始终被拒绝。
+- 私有网段（RFC 1918、CGNAT、ULA）默认拒绝。只有 `--registry` 主机、镜像代理主机、`--allowed-host` 中的主机以及 `--allowed-cidr` 地址段例外。
+- HTTP 重定向最多 5 次，禁止从 https 降级到 http。
+- `--registry-insecure` 只对 `--registry` 主机生效，其他仓库始终校验 TLS。
+- 控制面在创建 Job 前拒绝两类明显的目标：`spec.source.git.url` 与 `spec.destination.registry` 使用上述被拒绝的名称或 IP 字面量。
+- `--build-network-policy` 在每个 `<ns>-build` 中创建 NetworkPolicy `imgbuild-build`，作为网络层兜底：
+  - 拒绝所有入站。
+  - 出站放行 DNS。
+  - 放行集群内 Pod（`namespaceSelector: {}`，兼容 Cilium 等 `ipBlock` 不匹配 Pod 地址的 CNI）。
+  - 放行除 `--build-denied-cidr` 以外的地址，默认排除 link-local。
+
+## 凭据
+
+- **推送 Secret**：
+  - 位于 `<ns>-build`，默认名为 `imgbuild-registry`，可用 `spec.destination.credentialsSecretRef` 改名。
+  - 构建开始前读取一次，只校验类型与键。
+  - 缺失时构建保持 `Pending`，并在 `status.message` 中说明所缺的 Secret。
+- **拉取 Secret**：`<ns>-build` 中带 `imgbuild.scclabs.dev/pull-secret=true` 标签的 `dockerconfigjson` Secret，以 `Optional` projected volume 只读挂载。`build` 通过 `--auth-dir` 读取拉取凭据；`push` 通过 `--pull-auth-dir` 仅在拉取未打包基础层时使用拉取凭据，并通过 `--auth-dir` 仅在推送目标镜像时使用推送凭据，两者物理隔离、互不混用。
+- 算子不缓存 Secret，也不复制或合并凭据，对 Secret 只有 `get`/`list` 权限。
+
+## 控制面
+
+- **写操作守卫**：算子的所有写操作都经过 `guardedClient`。只允许写入名称以 `-build` 结尾的命名空间及其中的对象，以及 `ImageBuild` 本身。`kube-system`、`default`、算子所在命名空间等受保护命名空间一律拒绝。
+- **跨命名空间清理**：OwnerReference 不能跨命名空间，所以由 finalizer `imgbuild.scclabs.dev/finalizer` 在删除 `ImageBuild` 时清理 `<ns>-build` 中的 Job。
+- **命名空间回收**：`imgbuild-namespace-gc` 控制器监听命名空间元数据。业务命名空间被删除时，它删除由算子创建且标签匹配的 `<ns>-build`；删除前会先确认业务命名空间确实已不存在。
+- **规模**：
+  - 缓存只保存带构建标签的 Job、Pod 与 NetworkPolicy，命名空间只缓存元数据，终态 `ImageBuild` 的 Dockerfile 与脚本会从缓存中裁掉。
+  - finalizer 与 status 写入使用 merge patch。
+  - 终态构建的调谐不访问 API server。
+  - 默认 32 个调谐协程，客户端限速 200 QPS / 400 burst。
+
+## RBAC 角色
+
+- `<fullname>`：算子自身的权限，由 `config/rbac/role.yaml` 生成。
+  - `namespaces`：get、list、watch、create、patch、delete。
+  - `jobs`：get、list、watch、create、delete。
+  - `pods`：只读。
+  - `secrets`：get、list。
+  - `networkpolicies`：get、list、watch、create、patch。
+  - `imagebuilds` 及其 status：读写。
+  - `events`：写。
+- `imgbuild-edit` / `imgbuild-view`：`ImageBuild` 的读写和只读权限，默认聚合到内置 `admin`/`edit`/`view` 角色（`rbac.aggregateToDefaultRoles`）。
+- `imgbuild-build-view`：在 `<ns>-build` 中绑定给需要查看构建日志的用户，只读 `jobs`、`pods` 与 `pods/log`，不含 Secret。
 
 ## 相关文档
 

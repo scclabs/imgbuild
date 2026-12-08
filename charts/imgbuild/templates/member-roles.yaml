@@ -1,13 +1,16 @@
-# Roles that the workspace operator aggregates into project-edit and project-view, the
-# roles its members are bound to in a project namespace. Members create and read
-# the ImageBuilds of their project.
+# Users of ImageBuild. With rbac.aggregateToDefaultRoles the rules are added to
+# the built-in edit/admin and view ClusterRoles, so whoever may edit or view a
+# namespace may manage or read its ImageBuilds. Otherwise bind them yourself.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: imgbuild-member-edit
+  name: imgbuild-edit
   labels:
     {{- include "imgbuild.labels" . | nindent 4 }}
-    workspace.scclabs.dev/aggregate-to-member: edit
+    {{- if .Values.rbac.aggregateToDefaultRoles }}
+    rbac.authorization.k8s.io/aggregate-to-admin: "true"
+    rbac.authorization.k8s.io/aggregate-to-edit: "true"
+    {{- end }}
 rules:
 - apiGroups:
   - imgbuild.scclabs.dev
@@ -31,10 +34,12 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: imgbuild-member-view
+  name: imgbuild-view
   labels:
     {{- include "imgbuild.labels" . | nindent 4 }}
-    workspace.scclabs.dev/aggregate-to-member: view
+    {{- if .Values.rbac.aggregateToDefaultRoles }}
+    rbac.authorization.k8s.io/aggregate-to-view: "true"
+    {{- end }}
 rules:
 - apiGroups:
   - imgbuild.scclabs.dev
@@ -51,8 +56,8 @@ rules:
   verbs:
   - get
 ---
-# Bound to the members of a project in its build namespace. It reads the Jobs,
-# pods and logs of the builds; the registry credentials stay out of reach.
+# Bind it in a build namespace (<namespace>-build) to let users read the Jobs,
+# pods and logs of their builds without the registry Secrets there.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:

@@ -1,7 +1,15 @@
 imgbuild {{ .Chart.AppVersion }} is installed in namespace {{ .Release.Namespace }}.
 
-Each ImageBuild is created in a project namespace and runs in its build
-namespace, <project>-build. Members of the project read the builds there.
+An ImageBuild in namespace <ns> runs in the build namespace <ns>-build, which
+the operator creates with the restricted Pod Security level. Put the push
+credentials there before building:
+
+  kubectl create namespace <ns>-build   # or let the first ImageBuild create it
+  kubectl -n <ns>-build create secret docker-registry imgbuild-registry \
+    --docker-server=<registry> --docker-username=<user> --docker-password=<password>
+
+Label further dockerconfigjson Secrets in <ns>-build with
+imgbuild.scclabs.dev/pull-secret=true to pull private base images.
 
 {{- if not .Values.config.registry }}
 
