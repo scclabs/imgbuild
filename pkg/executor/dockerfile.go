@@ -62,24 +62,42 @@ type PlannedStage struct {
 
 // PlannedDockerfile holds parsed stages, global ARGs, and .dockerignore rules.
 type PlannedDockerfile struct {
-	EscapeToken         rune
-	GlobalArgs          map[string]string
+	EscapeToken rune
+	GlobalArgs  map[string]string
+	// BuildArgs are the --build-arg values that override ARG defaults.
+	BuildArgs           map[string]string
 	Stages              []PlannedStage
 	IgnoreMatcher       *patternmatcher.PatternMatcher
 	HasIgnoreExceptions bool
 	NeedCopyFrom        map[int]bool
 }
 
-// PlanDockerfile parses dockerfilePath, loads .dockerignore from contextDir, expands
-// global ARGs in FROM statements, and plans Fast Path vs PRoot/Unpack per stage.
-func PlanDockerfile(dockerfilePath, contextDir string, platform v1.Platform) (*PlannedDockerfile, error) {
+// maxDockerfileBytes bounds the Dockerfile read by PlanDockerfile.
+const maxDockerfileBytes = 4 << 20
+
+// PlanDockerfile parses dockerfilePath, loads .dockerignore from contextDir,
+// expands global ARGs (overridden by buildArgs) in FROM statements, and plans
+// Fast Path vs PRoot/Unpack per stage.
+func PlanDockerfile(
+	dockerfilePath, contextDir string,
+	platform v1.Platform,
+	buildArgs map[string]string,
+) (*PlannedDockerfile, error) {
 	dfFile, err := os.Open(dockerfilePath)
 	if err != nil {
 		return nil, fmt.Errorf("open dockerfile %q: %w", dockerfilePath, err)
 	}
 	defer func() { _ = dfFile.Close() }()
+	return planDockerfile(io.LimitReader(dfFile, maxDockerfileBytes), dockerfilePath, contextDir, platform, buildArgs)
+}
 
-	parsed, err := parser.Parse(dfFile)
+func planDockerfile(
+	r io.Reader,
+	dockerfilePath, contextDir string,
+	platform v1.Platform,
+	buildArgs map[string]string,
+) (*PlannedDockerfile, error) {
+	parsed, err := parser.Parse(r)
 	if err != nil {
 		return nil, fmt.Errorf("parse dockerfile %q: %w", dockerfilePath, err)
 	}
@@ -101,6 +119,10 @@ func PlanDockerfile(dockerfilePath, contextDir string, platform v1.Platform) (*P
 	globalArgs := seedBuiltinPlatformArgs(platform)
 	for _, argCmd := range metaArgs {
 		for _, kv := range argCmd.Args {
+			if v, ok := buildArgs[kv.Key]; ok {
+				globalArgs[kv.Key] = v
+				continue
+			}
 			if kv.Value != nil {
 				expanded, xerr := expandWord(shlex, *kv.Value, mapToEnvSlice(globalArgs))
 				if xerr != nil {
@@ -146,12 +168,13 @@ func PlanDockerfile(dockerfilePath, contextDir string, platform v1.Platform) (*P
 		if st.Name != "" {
 			stageByName[strings.ToLower(st.Name)] = idx
 		}
-		markCopyFromReferences(st.Commands, idx, stageByName, needCopyFrom)
+		markCopyFromReferences(shlex, st.Commands, idx, globalArgs, buildArgs, stageByName, needCopyFrom)
 	}
 
 	return &PlannedDockerfile{
 		EscapeToken:         parsed.EscapeToken,
 		GlobalArgs:          globalArgs,
+		BuildArgs:           buildArgs,
 		Stages:              planned,
 		IgnoreMatcher:       ignoreMatcher,
 		HasIgnoreExceptions: hasIgnoreExceptions,
@@ -245,40 +268,75 @@ func addNeedsUnpack(cmd *instructions.AddCommand, contextDir string) bool {
 	}
 	for _, src := range cmd.SourcePaths {
 		if isHTTPURL(src) {
+			// Remote archives are only extracted with an explicit --unpack=true.
+			if cmd.Unpack != nil && *cmd.Unpack {
+				return true
+			}
 			continue
 		}
 		if strings.Contains(src, "$") {
 			return true
 		}
-		cleaned := strings.TrimLeft(src, "/")
-		matches, err := filepath.Glob(filepath.Join(contextDir, filepath.FromSlash(cleaned)))
-		if err != nil || len(matches) == 0 {
-			candidate := filepath.Join(contextDir, filepath.FromSlash(cleaned))
-			if isTarArchiveFile(candidate) {
-				return true
-			}
+		matches, err := sandboxGlob(contextDir, src)
+		if err != nil {
 			continue
 		}
-		if slices.ContainsFunc(matches, isTarArchiveFile) {
-			return true
+		for _, m := range matches {
+			info, err := os.Lstat(hostPath(contextDir, m.rootRel))
+			if err != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			if isTarArchive(sourceFile{root: contextDir, rel: m.rootRel}) {
+				return true
+			}
 		}
 	}
 	return false
 }
 
+// markCopyFromReferences records the prior stages a stage copies from. The
+// --from value is expanded with the global ARGs and the stage ARGs declared
+// before it; when it cannot be resolved statically every prior stage is kept.
 func markCopyFromReferences(
+	shlex *shell.Lex,
 	cmds []instructions.Command,
 	curStage int,
+	globalArgs, buildArgs map[string]string,
 	stageByName map[string]int,
 	needCopyFrom map[int]bool,
 ) {
+	env := maps.Clone(globalArgs)
 	for _, cmd := range cmds {
-		cp, ok := cmd.(*instructions.CopyCommand)
-		if !ok || cp.From == "" {
-			continue
-		}
-		if idx, found := resolveStageRef(cp.From, curStage, stageByName); found {
-			needCopyFrom[idx] = true
+		switch c := cmd.(type) {
+		case *instructions.ArgCommand:
+			for _, kv := range c.Args {
+				switch v, ok := buildArgs[kv.Key]; {
+				case ok:
+					env[kv.Key] = v
+				case kv.Value != nil:
+					if x, err := expandWord(shlex, *kv.Value, mapToEnvSlice(env)); err == nil {
+						env[kv.Key] = x
+					}
+				}
+			}
+		case *instructions.CopyCommand:
+			if c.From == "" {
+				continue
+			}
+			from := c.From
+			if strings.Contains(from, "$") {
+				res, err := shlex.ProcessWordWithMatches(from, shell.EnvsFromSlice(mapToEnvSlice(env)))
+				if err != nil || len(res.Unmatched) > 0 || strings.Contains(res.Result, "$") {
+					for i := range curStage {
+						needCopyFrom[i] = true
+					}
+					continue
+				}
+				from = res.Result
+			}
+			if idx, found := resolveStageRef(from, curStage, stageByName); found {
+				needCopyFrom[idx] = true
+			}
 		}
 	}
 }
@@ -300,46 +358,8 @@ func isHTTPURL(s string) bool {
 	return strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://")
 }
 
-// isTarArchiveFile checks magic bytes for raw tar, gzip, or bzip2 archives.
-func isTarArchiveFile(hostPath string) bool {
-	info, err := os.Stat(hostPath)
-	if err != nil || info.IsDir() {
-		return false
-	}
-	f, err := os.Open(hostPath)
-	if err != nil {
-		return false
-	}
-	defer func() { _ = f.Close() }()
-
-	header := make([]byte, 512)
-	n, err := io.ReadFull(f, header)
-	if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
-		return false
-	}
-	header = header[:n]
-
-	// gzip magic
-	if len(header) >= 2 && header[0] == 0x1f && header[1] == 0x8b {
-		if _, err := f.Seek(0, io.SeekStart); err != nil {
-			return false
-		}
-		gz, err := gzip.NewReader(f)
-		if err != nil {
-			return false
-		}
-		defer func() { _ = gz.Close() }()
-		tarHead := make([]byte, 512)
-		tn, _ := io.ReadFull(gz, tarHead)
-		return looksLikeTarHeader(tarHead[:tn])
-	}
-
-	// bzip2 magic ("BZh")
-	if len(header) >= 3 && bytes.Equal(header[:3], []byte("BZh")) {
-		return true
-	}
-
-	return looksLikeTarHeader(header)
+func newGzipReader(r io.Reader) (io.ReadCloser, error) {
+	return gzip.NewReader(r)
 }
 
 func looksLikeTarHeader(buf []byte) bool {

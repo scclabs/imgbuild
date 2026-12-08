@@ -35,11 +35,18 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	v1 "github.com/google/go-containerregistry/pkg/v1"
 )
 
 type copySink interface {
+	// EnsureDir makes sure relPath is a directory; it only sets the owner and
+	// mode of an existing directory when explicitOwner is true.
 	EnsureDir(relPath string, uid, gid int, mode int64, explicitOwner bool) error
-	WriteFile(relPath, srcHost string, size int64, uid, gid int, mode int64, modTime time.Time, ownedTemp bool) error
+	// WriteDir writes a directory copied from a source.
+	WriteDir(relPath string, uid, gid int, mode int64, explicitOwner bool) error
+	// WriteFile writes size bytes of src; a temp src is owned and removed by the sink.
+	WriteFile(relPath string, src sourceFile, size int64, uid, gid int, mode int64, modTime time.Time) error
 	WriteSymlink(relPath, target string, uid, gid int, modTime time.Time) error
 	IsDir(relPath string) bool
 }
@@ -47,33 +54,64 @@ type copySink interface {
 type fastEntry struct {
 	relPath   string
 	isDir     bool
+	implicit  bool
 	isSymlink bool
-	srcHost   string
+	src       sourceFile
 	linkname  string
 	size      int64
 	uid       int
 	gid       int
 	mode      int64
 	modTime   time.Time
-	ownedTemp bool
 }
 
+// fastLayerBuilder collects the entries of a stage that never unpacks its base
+// image and writes them as one layer.
 type fastLayerBuilder struct {
 	entries map[string]fastEntry
 	now     time.Time
+	// scratch stages emit implicit parent directories; other stages rely on the
+	// base image or on the runtime creating missing parents.
+	scratch bool
+	usr     *mergedUsrResolver
 }
 
-func newFastLayerBuilder(now time.Time) *fastLayerBuilder {
-	return &fastLayerBuilder{
+func newFastLayerBuilder(now time.Time, base v1.Image, scratch bool) *fastLayerBuilder {
+	b := &fastLayerBuilder{
 		entries: make(map[string]fastEntry),
 		now:     now,
+		scratch: scratch,
 	}
+	if !scratch && base != nil {
+		b.usr = &mergedUsrResolver{img: base}
+	}
+	return b
+}
+
+// key normalizes relPath and rewrites it through the merged-/usr symlinks of
+// the base image, so COPY app /bin/app writes usr/bin/app when bin -> usr/bin.
+func (b *fastLayerBuilder) key(relPath string) (string, error) {
+	norm := normalizeMetaKey(relPath)
+	if b.usr == nil || norm == "" {
+		return norm, nil
+	}
+	return b.usr.rewrite(norm)
 }
 
 func (b *fastLayerBuilder) EnsureDir(relPath string, uid, gid int, mode int64, explicitOwner bool) error {
-	norm := normalizeMetaKey(relPath)
-	if norm == "" {
-		return nil
+	return b.ensureDir(relPath, uid, gid, mode, explicitOwner)
+}
+
+func (b *fastLayerBuilder) WriteDir(relPath string, uid, gid int, mode int64, _ bool) error {
+	return b.ensureDir(relPath, uid, gid, mode, true)
+}
+
+// ensureDir records relPath as a directory; missing ancestors are implicit and
+// the final directory is explicit when requested.
+func (b *fastLayerBuilder) ensureDir(relPath string, uid, gid int, mode int64, explicit bool) error {
+	norm, err := b.key(relPath)
+	if err != nil || norm == "" {
+		return err
 	}
 	if mode == 0 {
 		mode = defaultDirPerm
@@ -81,11 +119,7 @@ func (b *fastLayerBuilder) EnsureDir(relPath string, uid, gid int, mode int64, e
 	parts := strings.Split(norm, "/")
 	cur := ""
 	for idx, seg := range parts {
-		if cur == "" {
-			cur = seg
-		} else {
-			cur += "/" + seg
-		}
+		cur = joinRel(cur, seg)
 		isFinal := idx == len(parts)-1
 		existing, exists := b.entries[cur]
 		if !exists {
@@ -94,21 +128,21 @@ func (b *fastLayerBuilder) EnsureDir(relPath string, uid, gid int, mode int64, e
 				dirMode = mode
 			}
 			b.entries[cur] = fastEntry{
-				relPath: cur,
-				isDir:   true,
-				uid:     uid,
-				gid:     gid,
-				mode:    dirMode,
-				modTime: b.now,
+				relPath:  cur,
+				isDir:    true,
+				implicit: !isFinal || !explicit,
+				uid:      uid,
+				gid:      gid,
+				mode:     dirMode,
+				modTime:  b.now,
 			}
 			continue
 		}
-		if existing.isDir && explicitOwner {
+		if existing.isDir && isFinal && explicit {
 			existing.uid = uid
 			existing.gid = gid
-			if isFinal && mode != 0 {
-				existing.mode = mode
-			}
+			existing.mode = mode
+			existing.implicit = false
 			b.entries[cur] = existing
 		}
 	}
@@ -116,51 +150,62 @@ func (b *fastLayerBuilder) EnsureDir(relPath string, uid, gid int, mode int64, e
 }
 
 func (b *fastLayerBuilder) WriteFile(
-	relPath, srcHost string,
+	relPath string,
+	src sourceFile,
 	size int64,
 	uid, gid int,
 	mode int64,
 	modTime time.Time,
-	ownedTemp bool,
 ) error {
-	norm := normalizeMetaKey(relPath)
+	norm, err := b.key(relPath)
+	if err != nil {
+		return err
+	}
 	if norm == "" {
 		return fmt.Errorf("cannot overwrite root directory with file")
 	}
 	if parent := path.Dir(norm); parent != "." && parent != "" {
-		if err := b.EnsureDir(parent, uid, gid, defaultDirPerm, false); err != nil {
+		if err := b.ensureDir(parent, uid, gid, defaultDirPerm, false); err != nil {
 			return err
 		}
 	}
-	if old, ok := b.entries[norm]; ok && old.ownedTemp && old.srcHost != srcHost {
-		_ = os.Remove(old.srcHost)
-	}
+	b.dropTemp(norm, src)
 	if modTime.IsZero() {
 		modTime = b.now
 	}
 	b.entries[norm] = fastEntry{
-		relPath:   norm,
-		srcHost:   srcHost,
-		size:      size,
-		uid:       uid,
-		gid:       gid,
-		mode:      mode,
-		modTime:   modTime,
-		ownedTemp: ownedTemp,
+		relPath: norm,
+		src:     src,
+		size:    size,
+		uid:     uid,
+		gid:     gid,
+		mode:    mode,
+		modTime: modTime,
 	}
 	return nil
 }
 
+// dropTemp removes the temp file of an entry about to be replaced.
+func (b *fastLayerBuilder) dropTemp(norm string, next sourceFile) {
+	if old, ok := b.entries[norm]; ok && old.src.temp != "" && old.src.temp != next.temp {
+		_ = os.Remove(old.src.temp)
+	}
+}
+
 func (b *fastLayerBuilder) WriteSymlink(relPath, target string, uid, gid int, modTime time.Time) error {
-	norm := normalizeMetaKey(relPath)
+	norm, err := b.key(relPath)
+	if err != nil {
+		return err
+	}
 	if norm == "" {
 		return fmt.Errorf("cannot overwrite root directory with symlink")
 	}
 	if parent := path.Dir(norm); parent != "." && parent != "" {
-		if err := b.EnsureDir(parent, uid, gid, defaultDirPerm, false); err != nil {
+		if err := b.ensureDir(parent, uid, gid, defaultDirPerm, false); err != nil {
 			return err
 		}
 	}
+	b.dropTemp(norm, sourceFile{})
 	if modTime.IsZero() {
 		modTime = b.now
 	}
@@ -177,7 +222,10 @@ func (b *fastLayerBuilder) WriteSymlink(relPath, target string, uid, gid int, mo
 }
 
 func (b *fastLayerBuilder) IsDir(relPath string) bool {
-	norm := normalizeMetaKey(relPath)
+	norm, err := b.key(relPath)
+	if err != nil {
+		return false
+	}
 	if norm == "" {
 		return true
 	}
@@ -185,45 +233,46 @@ func (b *fastLayerBuilder) IsDir(relPath string) bool {
 	return ok && entry.isDir
 }
 
-func (b *fastLayerBuilder) WriteTar(tarOutPath string) (bool, error) {
-	if len(b.entries) == 0 {
+// WriteTar streams the collected entries as a tar to w. It writes nothing and
+// returns false when the stage produced no entry.
+func (b *fastLayerBuilder) WriteTar(w io.Writer) (bool, error) {
+	defer b.cleanupTempFiles()
+	keys := slices.Sorted(maps.Keys(b.entries))
+	hasChild := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		for p := path.Dir(k); p != "." && p != "/" && !hasChild[p]; p = path.Dir(p) {
+			hasChild[p] = true
+		}
+	}
+	emit := keys[:0:0]
+	for _, k := range keys {
+		e := b.entries[k]
+		// An implicit parent is left to the base image or the runtime unless
+		// this is a scratch stage or it would otherwise be missing entirely.
+		if e.isDir && e.implicit && !b.scratch && hasChild[k] {
+			continue
+		}
+		emit = append(emit, k)
+	}
+	if len(emit) == 0 {
 		return false, nil
 	}
-	defer b.cleanupTempFiles()
-
-	if err := os.MkdirAll(filepath.Dir(tarOutPath), defaultDirPerm); err != nil {
-		return false, fmt.Errorf("create layer dir: %w", err)
-	}
-	out, err := os.Create(tarOutPath)
-	if err != nil {
-		return false, fmt.Errorf("create fast layer tar %q: %w", tarOutPath, err)
-	}
-	tw := tar.NewWriter(out)
-
-	keys := slices.Sorted(maps.Keys(b.entries))
-	for _, k := range keys {
-		entry := b.entries[k]
-		if err := writeFastEntry(tw, entry); err != nil {
-			_ = tw.Close()
-			_ = out.Close()
-			_ = os.Remove(tarOutPath)
+	tw := tar.NewWriter(w)
+	for _, k := range emit {
+		if err := writeFastEntry(tw, b.entries[k]); err != nil {
 			return false, err
 		}
 	}
 	if err := tw.Close(); err != nil {
-		_ = out.Close()
 		return false, fmt.Errorf("close fast tar writer: %w", err)
-	}
-	if err := out.Close(); err != nil {
-		return false, fmt.Errorf("close fast tar file %q: %w", tarOutPath, err)
 	}
 	return true, nil
 }
 
 func (b *fastLayerBuilder) cleanupTempFiles() {
 	for _, entry := range b.entries {
-		if entry.ownedTemp && entry.srcHost != "" {
-			_ = os.Remove(entry.srcHost)
+		if entry.src.temp != "" {
+			_ = os.Remove(entry.src.temp)
 		}
 	}
 }
@@ -254,9 +303,9 @@ func writeFastEntry(tw *tar.Writer, entry fastEntry) error {
 		}
 		return tw.WriteHeader(hdr)
 	}
-	f, err := os.Open(entry.srcHost)
+	f, err := entry.src.open()
 	if err != nil {
-		return fmt.Errorf("open source file %q: %w", entry.srcHost, err)
+		return fmt.Errorf("open source file %q: %w", entry.src, err)
 	}
 	defer func() { _ = f.Close() }()
 
@@ -346,16 +395,20 @@ func (s *rootfsCopySink) EnsureDir(relPath string, uid, gid int, mode int64, exp
 	return nil
 }
 
+func (s *rootfsCopySink) WriteDir(relPath string, uid, gid int, mode int64, explicitOwner bool) error {
+	return s.EnsureDir(relPath, uid, gid, mode, explicitOwner)
+}
+
 func (s *rootfsCopySink) WriteFile(
-	relPath, srcHost string,
+	relPath string,
+	src sourceFile,
 	size int64,
 	uid, gid int,
 	mode int64,
 	modTime time.Time,
-	ownedTemp bool,
 ) error {
-	if ownedTemp {
-		defer func() { _ = os.Remove(srcHost) }()
+	if src.temp != "" {
+		defer func() { _ = os.Remove(src.temp) }()
 	}
 	norm := normalizeMetaKey(relPath)
 	if norm == "" {
@@ -371,17 +424,17 @@ func (s *rootfsCopySink) WriteFile(
 	if err != nil {
 		return err
 	}
-	if err := removeExisting(destHost); err != nil {
+	if err := replaceExisting(destHost, resolvedRel, s.ms); err != nil {
 		return err
 	}
 
-	srcFile, err := os.Open(srcHost)
+	srcFile, err := src.open()
 	if err != nil {
-		return err
+		return fmt.Errorf("open source %q: %w", src, err)
 	}
 	defer func() { _ = srcFile.Close() }()
 
-	dstFile, err := os.OpenFile(destHost, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, diskFileMode(mode))
+	dstFile, err := os.OpenFile(destHost, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|os.O_EXCL, diskFileMode(mode))
 	if err != nil {
 		return err
 	}
@@ -422,7 +475,7 @@ func (s *rootfsCopySink) WriteSymlink(relPath, target string, uid, gid int, modT
 	if err != nil {
 		return err
 	}
-	if err := removeExisting(destHost); err != nil {
+	if err := replaceExisting(destHost, resolvedRel, s.ms); err != nil {
 		return err
 	}
 	if err := os.Symlink(target, destHost); err != nil {
@@ -455,15 +508,20 @@ func (s *rootfsCopySink) IsDir(relPath string) bool {
 	return err == nil && info.IsDir()
 }
 
+// extractArchiveToRootfs extracts a tar, gzip-tar or bzip2-tar archive into
+// destDirRel, bounded by lim. Entries named .wh.* are extracted as ordinary
+// files: only image layers carry whiteouts.
 func extractArchiveToRootfs(
-	archivePath, destDirRel, rootfs string,
+	src sourceFile,
+	destDirRel, rootfs string,
 	ms *MetaStore,
 	chownUID, chownGID *int,
 	chmodMode *int64,
+	lim Limits,
 ) error {
-	f, err := os.Open(archivePath)
+	f, err := src.open()
 	if err != nil {
-		return fmt.Errorf("open archive %q: %w", archivePath, err)
+		return fmt.Errorf("open archive %q: %w", src, err)
 	}
 	defer func() { _ = f.Close() }()
 
@@ -477,7 +535,7 @@ func extractArchiveToRootfs(
 	if n >= 2 && header[0] == 0x1f && header[1] == 0x8b {
 		gz, gerr := gzip.NewReader(f)
 		if gerr != nil {
-			return fmt.Errorf("open gzip archive %q: %w", archivePath, gerr)
+			return fmt.Errorf("open gzip archive %q: %w", src, gerr)
 		}
 		defer func() { _ = gz.Close() }()
 		reader = gz
@@ -486,28 +544,24 @@ func extractArchiveToRootfs(
 	}
 
 	destNorm := normalizeMetaKey(destDirRel)
-	targetRoot := rootfs
+	resolvedDest, targetRoot := "", rootfs
 	if destNorm != "" {
-		if _, _, err := ensureParentDirs(rootfs, destNorm, ms); err != nil {
-			return err
-		}
-		_, resolvedDest, err := ResolveInRootfs(rootfs, destNorm, true)
+		resolvedDest, targetRoot, err = ensureParentDirs(rootfs, destNorm, ms)
 		if err != nil {
 			return err
 		}
-		targetRoot = resolvedDest
 	}
 
 	tempMS := NewMetaStore()
-	if err := UnpackLayerTar(reader, targetRoot, tempMS); err != nil {
-		return fmt.Errorf("extract tar %q: %w", archivePath, err)
+	tempMS.BeginTrack()
+	if err := unpackLayerTar(reader, targetRoot, tempMS, lim, false); err != nil {
+		return fmt.Errorf("extract archive %q: %w", src, err)
+	}
+	if _, removed := tempMS.EndTrack(); removed {
+		ms.markRemoved()
 	}
 
 	for rel, meta := range tempMS.entries {
-		fullRel := rel
-		if destNorm != "" {
-			fullRel = destNorm + "/" + rel
-		}
 		if chownUID != nil && chownGID != nil {
 			meta.UID = *chownUID
 			meta.GID = *chownGID
@@ -515,7 +569,7 @@ func extractArchiveToRootfs(
 		if chmodMode != nil && meta.Type != tar.TypeSymlink {
 			meta.Mode = *chmodMode
 		}
-		ms.Set(fullRel, meta)
+		ms.Set(joinRel(resolvedDest, rel), meta)
 	}
 	return nil
 }
@@ -561,9 +615,11 @@ func parseChmodMode(spec string) (*int64, error) {
 }
 
 type matchedSource struct {
-	relPath  string
-	hostPath string
-	info     fs.FileInfo
+	// relPath is the source as written, used for naming and .dockerignore.
+	relPath string
+	// rootRel is the source resolved inside the source root.
+	rootRel string
+	info    fs.FileInfo
 }
 
 func copySourcesToSink(
@@ -593,11 +649,16 @@ func copySourcesToSink(
 
 	destRel, trailingSlash := resolveDestPath(curWorkDir, rawDest)
 	destIsDir := trailingSlash || len(allMatches) > 1 || sink.IsDir(destRel)
+	if destIsDir && destRel != "" {
+		if err := sink.EnsureDir(destRel, uid, gid, defaultDirPerm, explicitOwner); err != nil {
+			return err
+		}
+	}
 
 	for _, match := range allMatches {
 		if match.info.IsDir() {
 			if err := copyDirContents(
-				match.hostPath, match.relPath, destRel,
+				srcRoot, match, destRel,
 				srcMeta, plan, respectIgnore, sink, uid, gid, explicitOwner, chmodMode,
 			); err != nil {
 				return err
@@ -606,15 +667,10 @@ func copySourcesToSink(
 		}
 		targetRel := destRel
 		if destIsDir {
-			baseName := path.Base(match.relPath)
-			if destRel == "" {
-				targetRel = baseName
-			} else {
-				targetRel = destRel + "/" + baseName
-			}
+			targetRel = joinRel(destRel, path.Base(match.relPath))
 		}
 		if err := copySingleEntry(
-			match.hostPath, match.relPath, targetRel, match.info,
+			srcRoot, match.rootRel, targetRel, match.info,
 			srcMeta, sink, uid, gid, chmodMode,
 		); err != nil {
 			return err
@@ -623,6 +679,8 @@ func copySourcesToSink(
 	return nil
 }
 
+// matchSourcePattern expands rawSrc inside srcRoot without ever leaving it.
+// Sockets, FIFOs and devices are not copyable and are skipped.
 func matchSourcePattern(
 	srcRoot, rawSrc string,
 	plan *PlannedDockerfile,
@@ -638,25 +696,18 @@ func matchSourcePattern(
 		if serr != nil {
 			return nil, fmt.Errorf("stat source root %q: %w", srcRoot, serr)
 		}
-		return []matchedSource{{relPath: "", hostPath: srcRoot, info: info}}, nil
+		return []matchedSource{{info: info}}, nil
 	}
 
 	if hasGlobMeta(cleaned) {
-		patternHost := filepath.Join(srcRoot, filepath.FromSlash(cleaned))
-		globMatches, gerr := filepath.Glob(patternHost)
+		globMatches, gerr := sandboxGlob(srcRoot, cleaned)
 		if gerr != nil {
 			return nil, fmt.Errorf("glob %q: %w", rawSrc, gerr)
 		}
-		slices.Sort(globMatches)
 		out := make([]matchedSource, 0, len(globMatches))
-		for _, hostMatch := range globMatches {
-			relOS, rerr := filepath.Rel(srcRoot, hostMatch)
-			if rerr != nil {
-				continue
-			}
-			rel := filepath.ToSlash(relOS)
+		for _, m := range globMatches {
 			if respectIgnore && plan != nil {
-				ignored, ierr := plan.IsIgnored(rel)
+				ignored, ierr := plan.IsIgnored(m.lexRel)
 				if ierr != nil {
 					return nil, ierr
 				}
@@ -664,22 +715,28 @@ func matchSourcePattern(
 					continue
 				}
 			}
-			info, lerr := os.Lstat(hostMatch)
+			info, lerr := os.Lstat(hostPath(srcRoot, m.rootRel))
 			if lerr != nil {
 				return nil, lerr
 			}
-			out = append(out, matchedSource{relPath: rel, hostPath: hostMatch, info: info})
+			if !isCopyableSource(info.Mode()) {
+				continue
+			}
+			out = append(out, matchedSource{relPath: m.lexRel, rootRel: m.rootRel, info: info})
 		}
 		return out, nil
 	}
 
-	resolvedRel, hostPath, err := ResolveInRootfs(srcRoot, cleaned, true)
+	resolvedRel, resolvedHost, err := ResolveInRootfs(srcRoot, cleaned, true)
 	if err != nil {
 		return nil, err
 	}
-	info, err := os.Lstat(hostPath)
+	info, err := os.Lstat(resolvedHost)
 	if err != nil {
 		return nil, fmt.Errorf("stat source %q: %w", rawSrc, err)
+	}
+	if !isCopyableSource(info.Mode()) {
+		return nil, nil
 	}
 	if respectIgnore && plan != nil && !info.IsDir() {
 		ignored, ierr := plan.IsIgnored(cleaned)
@@ -690,7 +747,7 @@ func matchSourcePattern(
 			return nil, nil
 		}
 	}
-	return []matchedSource{{relPath: resolvedRel, hostPath: hostPath, info: info}}, nil
+	return []matchedSource{{relPath: cleaned, rootRel: resolvedRel, info: info}}, nil
 }
 
 func hasGlobMeta(s string) bool {
@@ -698,7 +755,9 @@ func hasGlobMeta(s string) bool {
 }
 
 func copyDirContents(
-	dirHost, dirRel, destRel string,
+	srcRoot string,
+	dir matchedSource,
+	destRel string,
 	srcMeta *MetaStore,
 	plan *PlannedDockerfile,
 	respectIgnore bool,
@@ -715,6 +774,7 @@ func copyDirContents(
 		}
 	}
 
+	dirHost := hostPath(srcRoot, dir.rootRel)
 	return filepath.WalkDir(dirHost, func(fullPath string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -727,11 +787,7 @@ func copyDirContents(
 			return nil
 		}
 		subRel := filepath.ToSlash(subRelOS)
-
-		ctxRel := subRel
-		if dirRel != "" {
-			ctxRel = dirRel + "/" + subRel
-		}
+		ctxRel := joinRel(dir.relPath, subRel)
 		if respectIgnore && plan != nil {
 			ignored, ierr := plan.IsIgnored(ctxRel)
 			if ierr != nil {
@@ -741,47 +797,46 @@ func copyDirContents(
 				if d.IsDir() && !hasExceptions {
 					return filepath.SkipDir
 				}
-				if d.IsDir() && hasExceptions {
-					return nil
-				}
 				return nil
 			}
-		}
-
-		targetRel := subRel
-		if destRel != "" {
-			targetRel = destRel + "/" + subRel
 		}
 
 		info, err := d.Info()
 		if err != nil {
 			return err
 		}
+		rootRel := joinRel(dir.rootRel, subRel)
+		targetRel := joinRel(destRel, subRel)
 		if info.IsDir() {
-			dirMode := modeForSource(ctxRel, info, srcMeta, chmodMode)
-			return sink.EnsureDir(targetRel, uid, gid, dirMode, explicitOwner)
+			dirMode := modeForSource(rootRel, info, srcMeta, chmodMode)
+			return sink.WriteDir(targetRel, uid, gid, dirMode, explicitOwner)
 		}
-		return copySingleEntry(fullPath, ctxRel, targetRel, info, srcMeta, sink, uid, gid, chmodMode)
+		return copySingleEntry(srcRoot, rootRel, targetRel, info, srcMeta, sink, uid, gid, chmodMode)
 	})
 }
 
+// copySingleEntry copies one symlink or regular file; other types are skipped.
 func copySingleEntry(
-	srcHost, srcRel, destRel string,
+	srcRoot, rootRel, destRel string,
 	info fs.FileInfo,
 	srcMeta *MetaStore,
 	sink copySink,
 	uid, gid int,
 	chmodMode *int64,
 ) error {
-	if info.Mode()&os.ModeSymlink != 0 {
-		target, err := os.Readlink(srcHost)
+	switch {
+	case info.Mode()&os.ModeSymlink != 0:
+		target, err := os.Readlink(hostPath(srcRoot, rootRel))
 		if err != nil {
-			return fmt.Errorf("readlink %q: %w", srcRel, err)
+			return fmt.Errorf("readlink %q: %w", rootRel, err)
 		}
 		return sink.WriteSymlink(destRel, target, uid, gid, info.ModTime())
+	case info.Mode().IsRegular():
+		mode := modeForSource(rootRel, info, srcMeta, chmodMode)
+		return sink.WriteFile(destRel, sourceFile{root: srcRoot, rel: rootRel}, info.Size(), uid, gid, mode, info.ModTime())
+	default:
+		return nil
 	}
-	mode := modeForSource(srcRel, info, srcMeta, chmodMode)
-	return sink.WriteFile(destRel, srcHost, info.Size(), uid, gid, mode, info.ModTime(), false)
 }
 
 func modeForSource(srcRel string, info fs.FileInfo, srcMeta *MetaStore, chmodMode *int64) int64 {
@@ -796,14 +851,26 @@ func modeForSource(srcRel string, info fs.FileInfo, srcMeta *MetaStore, chmodMod
 	return fullModeFromFS(info.Mode())
 }
 
+// downloadURLToTemp downloads rawURL with client into tmpDir, bounded by
+// timeout and maxBytes.
 func downloadURLToTemp(
 	ctx context.Context,
 	client *http.Client,
 	rawURL, tmpDir string,
+	maxBytes int64,
+	timeout time.Duration,
 ) (tempPath, baseName string, size int64, err error) {
 	parsedURL, err := url.Parse(rawURL)
 	if err != nil {
 		return "", "", 0, fmt.Errorf("parse ADD URL %q: %w", rawURL, err)
+	}
+	if parsedURL.Scheme != "http" && parsedURL.Scheme != "https" {
+		return "", "", 0, fmt.Errorf("ADD URL %q must use http or https", rawURL)
+	}
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
@@ -818,6 +885,10 @@ func downloadURLToTemp(
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return "", "", 0, fmt.Errorf("fetch %q: unexpected HTTP status %s", rawURL, resp.Status)
 	}
+	if maxBytes > 0 && resp.ContentLength > maxBytes {
+		return "", "", 0, fmt.Errorf("fetch %q: %w: %d bytes, limit %d",
+			rawURL, ErrLimitExceeded, resp.ContentLength, maxBytes)
+	}
 
 	if err := os.MkdirAll(tmpDir, defaultDirPerm); err != nil {
 		return "", "", 0, err
@@ -826,8 +897,15 @@ func downloadURLToTemp(
 	if err != nil {
 		return "", "", 0, err
 	}
-	written, copyErr := io.Copy(tmpFile, resp.Body)
+	var body io.Reader = resp.Body
+	if maxBytes > 0 {
+		body = io.LimitReader(resp.Body, maxBytes+1)
+	}
+	written, copyErr := io.Copy(tmpFile, body)
 	closeErr := tmpFile.Close()
+	if copyErr == nil && maxBytes > 0 && written > maxBytes {
+		copyErr = fmt.Errorf("%w: more than %d bytes", ErrLimitExceeded, maxBytes)
+	}
 	if copyErr != nil {
 		_ = os.Remove(tmpFile.Name())
 		return "", "", 0, fmt.Errorf("download %q: %w", rawURL, copyErr)

@@ -27,8 +27,7 @@ import (
 type ImageBuildSpec struct {
 	// source is the build context and the Dockerfile.
 	Source ImageBuildSource `json:"source"`
-	// destination is the repository and the tags the image is pushed to in the
-	// project registry.
+	// destination is the repository and the tags the image is pushed to.
 	Destination ImageBuildDestination `json:"destination"`
 }
 
@@ -78,20 +77,19 @@ type GitSource struct {
 	DockerfilePath string `json:"dockerfilePath,omitempty"`
 }
 
-// ImageBuildDestination is the image repository and its tags in the project registry.
+// ImageBuildDestination is the image repository and its tags.
 type ImageBuildDestination struct {
 	// registry optionally overrides the operator --registry domain/prefix for this build.
 	// +optional
 	// +kubebuilder:validation:MaxLength=256
 	Registry string `json:"registry,omitempty"`
 	// credentialsSecretRef optionally names the kubernetes.io/dockerconfigjson Secret
-	// used to push this image (for example to an external registry). The controller
-	// looks for it in the build namespace first, falling back to the ImageBuild's
-	// namespace for backwards compatibility.
+	// in the build namespace (<namespace>-build) used to push this image. It
+	// defaults to imgbuild-registry. Only the push container mounts it.
 	// +optional
 	// +kubebuilder:validation:MaxLength=253
 	CredentialsSecretRef string `json:"credentialsSecretRef,omitempty"`
-	// repository is the image repository, without the registry or the project.
+	// repository is the image repository, below <registry>/<prefix><namespace>.
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]+([._-][a-z0-9]+)*(/[a-z0-9]+([._-][a-z0-9]+)*)*$`
 	// +kubebuilder:validation:MaxLength=200
 	Repository string `json:"repository"`
@@ -146,8 +144,9 @@ type ImageBuildStatus struct {
 // +kubebuilder:printcolumn:name="Repository",type=string,JSONPath=`.spec.destination.repository`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
-// ImageBuild builds an image from a Dockerfile with BuildKit in the build
-// namespace of its project and pushes it to the project registry.
+// ImageBuild builds an image from a Dockerfile with the zero-privilege
+// imgbuild-executor in the build namespace of its namespace and pushes it to
+// the registry.
 type ImageBuild struct {
 	metav1.TypeMeta `json:",inline"`
 

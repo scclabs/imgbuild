@@ -279,9 +279,13 @@ func PrepareBindTargets(rootfs string) (func(), map[string]bool, error) {
 			_ = f.Close()
 			p := hostPath
 			tgt := origTarget
+			mtime := info.ModTime()
 			restoreActions = append(restoreActions, func() {
 				_ = os.Remove(p)
-				_ = os.Symlink(tgt, p)
+				if os.Symlink(tgt, p) == nil {
+					// Keep the original timestamp so an unchanged link is not part of the diff.
+					restoreSymlinkTimes(p, mtime)
+				}
 			})
 		}
 	}

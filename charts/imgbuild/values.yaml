@@ -20,7 +20,12 @@ replicas: 1
 leaderElection: false
 
 # Maximum number of concurrent ImageBuild reconciles.
-maxConcurrentReconciles: 16
+maxConcurrentReconciles: 32
+
+# Client-side rate limits of the manager towards the Kubernetes API.
+kubeAPI:
+  qps: 200
+  burst: 400
 
 # Extra arguments for the manager binary.
 extraArgs: []
@@ -41,42 +46,58 @@ podLabels: {}
 
 # The build configuration, passed to the manager as flags.
 config:
-  # Builder execution mode: "userspace" (zero-privilege restricted PSS, default)
-  # or "buildkit" (legacy Rootless BuildKit requiring baseline PSS + seccomp).
-  builderMode: userspace
+  # Override the imgbuild-executor image with its tag. Empty uses
+  # executorImage.repository:(executorImage.tag|Chart.AppVersion).
+  executorImage: ""
   # Optional Pod RuntimeClassName for build pods (e.g. "gvisor" or "kata").
   runtimeClassName: ""
-  # Domain of the registry the images are pushed to, e.g. harbor.example.com.
-  # Empty makes every build fail with a message that says so.
+  # Registry the images are pushed to, as a domain with an optional path,
+  # e.g. harbor.example.com. Empty makes every build fail with a message that says so.
   registry: ""
-  # Optional prefix prepended to the namespace to form the default Harbor project
-  # name. Empty (default) pushes to the project named after the namespace, which
-  # is what the workspace operator provisions. Set it to the workspace operator's
-  # --harbor-project-prefix when that is non-empty (e.g. "ws-" for legacy clusters).
-  registryProjectPrefix: ""
-  # Push over plain HTTP. Only for a registry without TLS.
+  # Optional prefix prepended to the namespace in the default repository path
+  # <registry>/<prefix><namespace>/<repository>.
+  defaultRepositoryPrefix: ""
+  # Reach the registry host over plain HTTP or unverified TLS. Only for a
+  # registry without trusted TLS; every other registry always uses verified TLS.
   registryInsecure: false
-  # Override the builder image with its tag. Empty auto-selects
-  # executorImage.repository:(executorImage.tag|Chart.AppVersion) in userspace mode,
-  # or moby/buildkit:v0.34.1-rootless in buildkit mode.
-  builderImage: ""
-  # The image that clones the build context. It needs git and sh.
-  gitImage: alpine/git:v2.54.0
-  # Only used in buildkit mode: the Localhost seccomp profile of the build pods,
-  # relative to the seccomp directory of the kubelet. It must exist on every node
-  # a build can run on. Set to "" when running buildkit inside a sandboxed RuntimeClass.
-  seccompProfile: operator/imgbuild.json
   # Mirrors the builds pull from, by registry domain. Pushes are not affected.
   # registryMirrors:
   #   docker.io: mirror.example.com/docker.io
   registryMirrors: {}
-  # Nodes the build pods must not run on, by node name.
-  excludeNodes: []
+  # Hosts builds may reach at private addresses, besides the registry and the
+  # mirrors (e.g. an internal Git server). Loopback, link-local and metadata
+  # addresses stay blocked.
+  allowedHosts: []
+  # Address ranges builds may always reach.
+  allowedCIDRs: []
+  # Node labels the build pods must run on.
+  buildNodeSelector: {}
+  # Tolerations of the build pods.
+  buildTolerations: []
+  # Resources of the build container (clone and push are small and fixed).
+  buildResources:
+    cpuRequest: 100m
+    memoryRequest: 256Mi
+    cpuLimit: "4"
+    memoryLimit: 4Gi
+  # Size limit of each scratch volume of a build pod.
+  buildStorageLimit: 10Gi
+  # How long a failed build Job is kept for its logs. Successful Jobs are
+  # deleted as soon as their result is recorded.
+  jobTTL: 1h
+  # Optional PersistentVolumeClaim, in each build namespace, that caches base
+  # image layers across builds.
+  buildCacheClaimName: ""
+  # Create a NetworkPolicy in every build namespace that denies ingress and
+  # egress to deniedCIDRs, as a network-level backstop to the executor checks.
+  buildNetworkPolicy:
+    enabled: false
+    deniedCIDRs:
+      - 169.254.0.0/16
+      - fe80::/10
 
-seccompProfile:
-  # Create the SeccompProfile that the Security Profiles Operator installs on the
-  # nodes as config.seccompProfile. Needs that operator and its CRD in the cluster.
-  install: false
-  # The name of the SeccompProfile. The file on the nodes is named after it, so it
-  # has to match config.seccompProfile.
-  name: imgbuild
+# RBAC for the users of ImageBuild.
+rbac:
+  # Aggregate ImageBuild access into the built-in edit and view ClusterRoles,
+  # so whoever can edit or view a namespace can manage or read its ImageBuilds.
+  aggregateToDefaultRoles: true

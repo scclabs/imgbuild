@@ -2,7 +2,7 @@ apiVersion: imgbuild.scclabs.dev/v1alpha1
 kind: ImageBuild
 metadata:
   name: imgbuild-sample
-  namespace: default
+  namespace: demo
 spec:
   source:
     git:

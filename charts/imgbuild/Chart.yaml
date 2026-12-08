@@ -1,17 +1,17 @@
 apiVersion: v2
 name: imgbuild
-description: Kubernetes 零特权镜像构建算子（ImgBuild），默认基于无特权用户态执行器（支持 restricted PSS 及可选沙箱 RuntimeClassName 与 Rootless BuildKit 兼容模式）从 Git、Dockerfile 或脚本构建并推送 OCI 镜像
+description: Kubernetes 零特权镜像构建算子（ImgBuild），以 clone/build/push 三阶段无特权执行器在 restricted PSS 下（可选沙箱 RuntimeClassName）从 Git、Dockerfile 或脚本构建并推送 OCI 镜像
 home: https://github.com/scclabs/imgbuild
 sources:
   - https://github.com/scclabs/imgbuild
 type: application
-version: 0.5.0
-appVersion: "0.5.0"
+version: 1.0.0
+appVersion: "1.0.0"
 keywords:
   - kubernetes
   - operator
   - image-build
   - userspace
-  - buildkit
+  - oci
 annotations:
   org.opencontainers.image.source: https://github.com/scclabs/imgbuild

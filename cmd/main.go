@@ -18,15 +18,19 @@ package main
 
 import (
 	"crypto/tls"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -35,11 +39,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
-	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	imgbuildv1alpha1 "github.com/scclabs/imgbuild/api/v1alpha1"
 	"github.com/scclabs/imgbuild/internal/controller"
 	"github.com/scclabs/imgbuild/pkg/imagebuild"
+	"github.com/scclabs/imgbuild/pkg/netguard"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -65,22 +69,151 @@ func (l *stringList) Set(v string) error {
 	return nil
 }
 
+// managerFlags are the flags of the manager that configure the builds.
+type managerFlags struct {
+	executorImage, runtimeClassName, registry, repositoryPrefix string
+	registryInsecure                                            bool
+	registryMirrors, allowedHosts, allowedCIDRs, nodeSelector   stringList
+	tolerations                                                 string
+	cpuRequest, memoryRequest, cpuLimit, memoryLimit, storage   string
+	jobTTL                                                      time.Duration
+	cacheClaimName                                              string
+	networkPolicy                                               bool
+	deniedCIDRs                                                 stringList
+	maxConcurrentReconciles                                     int
+	qps                                                         float64
+	burst                                                       int
+}
+
+func bindManagerFlags(fs *flag.FlagSet, f *managerFlags) {
+	fs.StringVar(&f.executorImage, "executor-image", imagebuild.DefaultExecutorImage,
+		"The imgbuild-executor image, with its tag, that clones, builds and pushes.")
+	fs.StringVar(&f.runtimeClassName, "runtime-class-name", "",
+		"Optional Pod RuntimeClassName for build Pods (e.g. gvisor or kata).")
+	fs.StringVar(&f.registry, "registry", "",
+		"The registry, as a domain with an optional path, the builds push to. Builds fail without it.")
+	fs.StringVar(&f.repositoryPrefix, "default-repository-prefix", "",
+		"Optional prefix prepended to the namespace in the default repository path "+
+			"<registry>/<prefix><namespace>/<repository>.")
+	fs.BoolVar(&f.registryInsecure, "registry-insecure", false,
+		"Reach the --registry host over plain HTTP or unverified TLS. Other registries always use verified TLS.")
+	fs.Var(&f.registryMirrors, "registry-mirror",
+		"A registry mirror for the pulls of the builds, as <registry>=<mirror>, "+
+			"e.g. docker.io=mirror.example.com/docker.io. Can be repeated.")
+	fs.Var(&f.allowedHosts, "allowed-host",
+		"A host builds may reach at a private address, besides the registry and mirrors. Can be repeated.")
+	fs.Var(&f.allowedCIDRs, "allowed-cidr", "An address range builds may always reach. Can be repeated.")
+	fs.Var(&f.nodeSelector, "build-node-selector",
+		"A node label, as <key>=<value>, build pods must run on. Can be repeated.")
+	fs.StringVar(&f.tolerations, "build-tolerations", "", "The tolerations of the build pods, as a JSON list.")
+	fs.StringVar(&f.cpuRequest, "build-cpu-request", "100m", "The CPU request of the build container.")
+	fs.StringVar(&f.memoryRequest, "build-memory-request", "256Mi", "The memory request of the build container.")
+	fs.StringVar(&f.cpuLimit, "build-cpu-limit", "4", "The CPU limit of the build container. Empty for none.")
+	fs.StringVar(&f.memoryLimit, "build-memory-limit", "4Gi", "The memory limit of the build container. Empty for none.")
+	fs.StringVar(&f.storage, "build-storage-limit", "10Gi",
+		"The size limit of each scratch volume of a build pod (source, root file system, OCI layout). Empty for none.")
+	fs.DurationVar(&f.jobTTL, "job-ttl", imagebuild.DefaultJobTTL,
+		"How long a failed build Job is kept for its logs. Successful Jobs are deleted right away.")
+	fs.StringVar(&f.cacheClaimName, "build-cache-claim-name", "",
+		"Optional PersistentVolumeClaim, in each build namespace, that caches base image layers across builds.")
+	fs.BoolVar(&f.networkPolicy, "build-network-policy", false,
+		"Create a NetworkPolicy in every build namespace that denies ingress and egress to --build-denied-cidr.")
+	fs.Var(&f.deniedCIDRs, "build-denied-cidr",
+		"An egress range the build NetworkPolicy denies. Can be repeated. Defaults to "+
+			strings.Join(controller.DefaultDeniedCIDRs, ",")+".")
+	fs.IntVar(&f.maxConcurrentReconciles, "max-concurrent-reconciles", controller.DefaultMaxConcurrentReconciles,
+		"Maximum number of concurrent ImageBuild reconciles.")
+	fs.Float64Var(&f.qps, "kube-api-qps", 200, "The queries per second to the Kubernetes API.")
+	fs.IntVar(&f.burst, "kube-api-burst", 400, "The burst of queries to the Kubernetes API.")
+}
+
+func parseQuantity(flagName, v string) (resource.Quantity, error) {
+	if strings.TrimSpace(v) == "" {
+		return resource.Quantity{}, nil
+	}
+	q, err := resource.ParseQuantity(v)
+	if err != nil {
+		return q, fmt.Errorf("--%s: %w", flagName, err)
+	}
+	return q, nil
+}
+
+// buildConfig turns the flags into the build configuration.
+func (f *managerFlags) buildConfig() (imagebuild.Config, error) {
+	c := imagebuild.Config{
+		ExecutorImage:    f.executorImage,
+		RuntimeClassName: f.runtimeClassName,
+		Registry:         f.registry,
+		RepositoryPrefix: f.repositoryPrefix,
+		RegistryInsecure: f.registryInsecure,
+		RegistryMirrors:  map[string]string{},
+		AllowedHosts:     f.allowedHosts,
+		AllowedCIDRs:     f.allowedCIDRs,
+		JobTTL:           f.jobTTL,
+		CacheClaimName:   f.cacheClaimName,
+		Resources: corev1.ResourceRequirements{
+			Requests: corev1.ResourceList{},
+			Limits:   corev1.ResourceList{},
+		},
+	}
+	for _, m := range f.registryMirrors {
+		host, mirror, ok := strings.Cut(m, "=")
+		if !ok {
+			return c, fmt.Errorf("--registry-mirror %q is not <registry>=<mirror>", m)
+		}
+		c.RegistryMirrors[host] = mirror
+	}
+	for _, kv := range f.nodeSelector {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			return c, fmt.Errorf("--build-node-selector %q is not <key>=<value>", kv)
+		}
+		if c.NodeSelector == nil {
+			c.NodeSelector = map[string]string{}
+		}
+		c.NodeSelector[k] = v
+	}
+	if strings.TrimSpace(f.tolerations) != "" {
+		if err := json.Unmarshal([]byte(f.tolerations), &c.Tolerations); err != nil {
+			return c, fmt.Errorf("--build-tolerations: %w", err)
+		}
+	}
+	for _, q := range []struct {
+		flag, value string
+		list        corev1.ResourceList
+		name        corev1.ResourceName
+	}{
+		{"build-cpu-request", f.cpuRequest, c.Resources.Requests, corev1.ResourceCPU},
+		{"build-memory-request", f.memoryRequest, c.Resources.Requests, corev1.ResourceMemory},
+		{"build-cpu-limit", f.cpuLimit, c.Resources.Limits, corev1.ResourceCPU},
+		{"build-memory-limit", f.memoryLimit, c.Resources.Limits, corev1.ResourceMemory},
+	} {
+		v, err := parseQuantity(q.flag, q.value)
+		if err != nil {
+			return c, err
+		}
+		if !v.IsZero() {
+			q.list[q.name] = v
+		}
+	}
+	storage, err := parseQuantity("build-storage-limit", f.storage)
+	if err != nil {
+		return c, err
+	}
+	c.StorageLimit = storage
+	return c, c.Validate()
+}
+
 // nolint:gocyclo
 func main() {
 	var metricsAddr string
 	var metricsCertPath, metricsCertName, metricsCertKey string
-	var webhookCertPath, webhookCertName, webhookCertKey string
-	var webhookPort int
 	var enableLeaderElection bool
 	var probeAddr string
 	var secureMetrics bool
 	var enableHTTP2 bool
-	var registry, registryProjectPrefix, builderMode, builderImage, gitImage, runtimeClassName string
-	var registryInsecure bool
-	var seccompProfile string
-	var registryMirrors, excludeNodes stringList
-	var maxConcurrentReconciles int
 	var tlsOpts []func(*tls.Config)
+	var mf managerFlags
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
@@ -89,40 +222,12 @@ func main() {
 			"Enabling this will ensure there is only one active controller manager.")
 	flag.BoolVar(&secureMetrics, "metrics-secure", true,
 		"If set, the metrics endpoint is served securely via HTTPS. Use --metrics-secure=false to use HTTP instead.")
-	flag.StringVar(&webhookCertPath, "webhook-cert-path", "", "The directory that contains the webhook certificate.")
-	flag.StringVar(&webhookCertName, "webhook-cert-name", "tls.crt", "The name of the webhook certificate file.")
-	flag.StringVar(&webhookCertKey, "webhook-cert-key", "tls.key", "The name of the webhook key file.")
-	flag.IntVar(&webhookPort, "webhook-port", 9443, "Port the webhook server listens on. "+
-		"Defaults to 9443. Set -1 to disable the webhook server.")
 	flag.StringVar(&metricsCertPath, "metrics-cert-path", "",
 		"The directory that contains the metrics server certificate.")
 	flag.StringVar(&metricsCertName, "metrics-cert-name", "tls.crt", "The name of the metrics server certificate file.")
 	flag.StringVar(&metricsCertKey, "metrics-cert-key", "tls.key", "The name of the metrics server key file.")
-	flag.BoolVar(&enableHTTP2, "enable-http2", false,
-		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
-	flag.StringVar(&builderMode, "builder-mode", string(imagebuild.BuilderModeUserspace),
-		"The builder execution mode: userspace (zero-privilege, default) or buildkit (rootless BuildKit).")
-	flag.StringVar(&runtimeClassName, "runtime-class-name", "",
-		"Optional Pod RuntimeClassName for build Pods (e.g. gvisor or kata).")
-	flag.StringVar(&registry, "registry", "", "The domain of the registry the builds push to. Builds fail without it.")
-	flag.StringVar(&registryProjectPrefix, "registry-project-prefix", "",
-		"Optional prefix prepended to the namespace to form the default Harbor project name. "+
-			"Empty (default) pushes to the project named after the namespace, matching workspace's 1:1 projects.")
-	flag.BoolVar(&registryInsecure, "registry-insecure", false, "Push to the registry over plain HTTP.")
-	flag.StringVar(&seccompProfile, "seccomp-profile", "",
-		"Used in buildkit mode: the Localhost seccomp profile of the build pods, relative to the seccomp "+
-			"directory of the kubelet. Empty defaults to "+imagebuild.DefaultSeccompProfile+
-			" (or RuntimeDefault when --runtime-class-name is set).")
-	flag.Var(&registryMirrors, "registry-mirror",
-		"A registry mirror for the pulls of the builds, as <registry>=<mirror>, "+
-			"e.g. docker.io=mirror.example.com/docker.io. Can be repeated.")
-	flag.Var(&excludeNodes, "exclude-node", "The name of a node the build pods must not run on. Can be repeated.")
-	flag.StringVar(&builderImage, "builder-image", "",
-		"The image that runs the builds. Empty selects the default image for --builder-mode.")
-	flag.StringVar(&gitImage, "git-image", "alpine/git:v2.54.0",
-		"The image that clones the build context. It needs git and sh.")
-	flag.IntVar(&maxConcurrentReconciles, "max-concurrent-reconciles", controller.DefaultMaxConcurrentReconciles,
-		"Maximum number of concurrent ImageBuild reconciles.")
+	flag.BoolVar(&enableHTTP2, "enable-http2", false, "If set, HTTP/2 will be enabled for the metrics server")
+	bindManagerFlags(flag.CommandLine, &mf)
 	opts := zap.Options{
 		Development: true,
 	}
@@ -131,29 +236,22 @@ func main() {
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
 
-	buildConfig := imagebuild.Config{
-		BuilderMode:           imagebuild.BuilderMode(builderMode),
-		BuilderImage:          builderImage,
-		GitImage:              gitImage,
-		RuntimeClassName:      runtimeClassName,
-		Registry:              registry,
-		RegistryProjectPrefix: registryProjectPrefix,
-		RegistryInsecure:      registryInsecure,
-		SeccompProfile:        seccompProfile,
-		RegistryMirrors:       map[string]string{},
-		ExcludeNodes:          excludeNodes,
-	}
-	for _, m := range registryMirrors {
-		host, mirror, ok := strings.Cut(m, "=")
-		if !ok {
-			setupLog.Error(fmt.Errorf("%q is not <registry>=<mirror>", m), "Invalid flag", "flag", "registry-mirror")
-			os.Exit(1)
-		}
-		buildConfig.RegistryMirrors[host] = mirror
-	}
-	if err := buildConfig.Validate(); err != nil {
+	buildConfig, err := mf.buildConfig()
+	if err != nil {
 		setupLog.Error(err, "Invalid build configuration")
 		os.Exit(1)
+	}
+	var netpol *controller.NetworkPolicyConfig
+	if mf.networkPolicy {
+		denied := []string(mf.deniedCIDRs)
+		if len(denied) == 0 {
+			denied = controller.DefaultDeniedCIDRs
+		}
+		if _, err := netguard.ParseCIDRs(denied); err != nil {
+			setupLog.Error(err, "Invalid flag", "flag", "build-denied-cidr")
+			os.Exit(1)
+		}
+		netpol = &controller.NetworkPolicyConfig{DeniedCIDRs: denied}
 	}
 
 	// if the enable-http2 flag is false (the default), http/2 should be disabled
@@ -171,25 +269,7 @@ func main() {
 		tlsOpts = append(tlsOpts, disableHTTP2)
 	}
 
-	// Initial webhook TLS options
-	webhookTLSOpts := tlsOpts
-	webhookServerOptions := webhook.Options{
-		TLSOpts: webhookTLSOpts,
-		Port:    webhookPort,
-	}
-
-	if len(webhookCertPath) > 0 {
-		setupLog.Info("Initializing webhook certificate watcher using provided certificates",
-			"webhook-cert-path", webhookCertPath, "webhook-cert-name", webhookCertName, "webhook-cert-key", webhookCertKey)
-
-		webhookServerOptions.CertDir = webhookCertPath
-		webhookServerOptions.CertName = webhookCertName
-		webhookServerOptions.KeyName = webhookCertKey
-	}
-
-	webhookServer := webhook.NewServer(webhookServerOptions)
-
-	// Metrics endpoint is enabled in 'config/default/kustomization.yaml'. The Metrics options configure the server.
+	// The Metrics options configure the metrics server.
 	// More info:
 	// - https://pkg.go.dev/sigs.k8s.io/controller-runtime@v0.25.0/pkg/metrics/server
 	// - https://book.kubebuilder.io/reference/metrics.html
@@ -202,7 +282,7 @@ func main() {
 	if secureMetrics {
 		// FilterProvider is used to protect the metrics endpoint with authn/authz.
 		// These configurations ensure that only authorized users and service accounts
-		// can access the metrics endpoint. The RBAC are configured in 'config/rbac/kustomization.yaml'. More info:
+		// can access the metrics endpoint. More info:
 		// https://pkg.go.dev/sigs.k8s.io/controller-runtime@v0.25.0/pkg/metrics/filters#WithAuthenticationAndAuthorization
 		metricsServerOptions.FilterProvider = filters.WithAuthenticationAndAuthorization
 	}
@@ -211,10 +291,6 @@ func main() {
 	// generate self-signed certificates for the metrics server. While convenient for development and testing,
 	// this setup is not recommended for production.
 	//
-	// TODO(user): If you enable certManager, uncomment the following lines:
-	// - [METRICS-WITH-CERTS] at config/default/kustomization.yaml to generate and use certificates
-	// managed by cert-manager for the metrics server.
-	// - [PROMETHEUS-WITH-CERTS] at config/prometheus/kustomization.yaml for TLS certification.
 	if len(metricsCertPath) > 0 {
 		setupLog.Info("Initializing metrics certificate watcher using provided certificates",
 			"metrics-cert-path", metricsCertPath, "metrics-cert-name", metricsCertName, "metrics-cert-key", metricsCertKey)
@@ -225,18 +301,13 @@ func main() {
 	}
 
 	restCfg := ctrl.GetConfigOrDie()
-	if restCfg.QPS < 50 {
-		restCfg.QPS = 50
-	}
-	if restCfg.Burst < 100 {
-		restCfg.Burst = 100
-	}
+	restCfg.QPS = float32(mf.qps)
+	restCfg.Burst = mf.burst
 
 	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
 		Scheme:                 scheme,
 		Cache:                  controller.CacheOptions(),
 		Metrics:                metricsServerOptions,
-		WebhookServer:          webhookServer,
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,
 		LeaderElectionID:       "imgbuild.scclabs.dev",
@@ -257,14 +328,25 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Every write of the operator goes through the guard, so it can only
+	// change build namespaces and ImageBuilds.
+	guarded := controller.NewGuardedClient(mgr.GetClient(), os.Getenv("POD_NAMESPACE"))
 	if err := (&controller.ImageBuildReconciler{
-		Client:                  mgr.GetClient(),
+		Client:                  guarded,
 		APIReader:               mgr.GetAPIReader(),
 		Recorder:                mgr.GetEventRecorder("imgbuild"),
 		Config:                  buildConfig,
-		MaxConcurrentReconciles: maxConcurrentReconciles,
+		NetworkPolicy:           netpol,
+		MaxConcurrentReconciles: mf.maxConcurrentReconciles,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "imgbuild")
+		os.Exit(1)
+	}
+	if err := (&controller.BuildNamespaceGCReconciler{
+		Client:    guarded,
+		APIReader: mgr.GetAPIReader(),
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "imgbuild-namespace-gc")
 		os.Exit(1)
 	}
 	// +kubebuilder:scaffold:builder

@@ -11,13 +11,27 @@ RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -o /out/imgbuild-executor ./cmd/executor
 
+# PRoot 5.4 translates statx, which glibc 2.33+ uses for stat and ls. Debian
+# ships PRoot 5.1, whose untranslated statx resolves paths on the executor's own
+# file system instead of the image's, so PRoot 5.4 is built here.
+FROM debian:bookworm-slim AS proot
+ARG PROOT_VERSION=5.4.0
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends build-essential libtalloc-dev curl ca-certificates && \
+    curl -fsSL "https://github.com/proot-me/proot/archive/refs/tags/v${PROOT_VERSION}.tar.gz" | tar -xz -C /tmp && \
+    make -C "/tmp/proot-${PROOT_VERSION}/src" loader.elf build.h && \
+    make -C "/tmp/proot-${PROOT_VERSION}/src" proot && \
+    cp "/tmp/proot-${PROOT_VERSION}/src/proot" /proot
+
 FROM debian:bookworm-slim
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends proot ca-certificates && \
+    apt-get install -y --no-install-recommends git ca-certificates libtalloc2 && \
     rm -rf /var/lib/apt/lists/* && \
     groupadd --gid 1000 imgbuild && \
     useradd --uid 1000 --gid 1000 --home-dir /home/imgbuild --create-home --shell /bin/sh imgbuild
 
+COPY --from=proot /proot /usr/bin/proot
+RUN proot --version
 COPY --from=builder /out/imgbuild-executor /usr/local/bin/imgbuild-executor
 
 USER 1000:1000

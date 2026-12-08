@@ -3,29 +3,32 @@
 ## 常用校验命令
 
 ```bash
-make manifests generate  # 生成 CRD、RBAC、Webhook 与 DeepCopy 并同步至 charts/imgbuild/templates/crd.yaml
+make manifests generate  # 生成 CRD、RBAC 与 DeepCopy，并同步到 Chart 的 crd.yaml 与 clusterrole.yaml
+make verify-manifests    # 生成物与 Chart 副本不一致时失败
 make fmt vet             # 格式化与静态检查
 make test                # 运行单元测试与 envtest 集成测试（排除 e2e）
+go test -bench . -run ^$ ./internal/controller ./pkg/...  # 性能基准
 make lint                # 运行 golangci-lint
 make helm-lint           # 校验 Helm Chart
 make helm-template       # 使用默认值渲染 Helm Chart
 ```
 
-[`charts/imgbuild/templates/crd.yaml`](../charts/imgbuild/templates/crd.yaml)、[`config/crd/bases/`](../config/crd/bases/)、[`config/rbac/role.yaml`](../config/rbac/role.yaml) 与 `**/zz_generated.*.go` 均为生成物，禁止手工修改。
+[`charts/imgbuild/templates/crd.yaml`](../charts/imgbuild/templates/crd.yaml)、[`charts/imgbuild/templates/clusterrole.yaml`](../charts/imgbuild/templates/clusterrole.yaml)、[`config/crd/bases/`](../config/crd/bases/)、[`config/rbac/role.yaml`](../config/rbac/role.yaml) 与 `**/zz_generated.*.go` 均为生成物，禁止手工修改。
 
 ## 目录结构
 
 ```text
 api/v1alpha1/          ImageBuild CRD 类型定义与生成的 DeepCopy
-cmd/main.go            Manager 入口与命令行参数
-cmd/executor/          imgbuild-executor 用户态执行器 CLI 入口
-internal/controller/   ImageBuildReconciler 调谐逻辑与 envtest 测试
-pkg/executor/          用户态 OCI 构建器（Fast Path、PRoot、MetaStore、Registry）
-pkg/imagebuild/        构建 Job 渲染（userspace / buildkit）、DockerConfig 合并与构建源生成
-pkg/naming/            资源与命名空间命名工具
-config/                Kustomize 清单、CRD、RBAC 与 samples
-charts/imgbuild/       Helm Chart 与 seccomp 配置文件
-test/e2e/              Kind 端到端测试
+cmd/main.go            Manager 入口与命令行参数（与 Chart、文档的一致性由 main_test.go 校验）
+cmd/executor/          imgbuild-executor CLI：clone / build / push 子命令
+internal/controller/   ImageBuild 调谐、写操作守卫、命名空间回收、NetworkPolicy 与 envtest 测试
+pkg/executor/          用户态 OCI 构建器（Dockerfile 解析、PRoot、流式层、OCI 布局、推送）
+pkg/netguard/          SSRF 防护：IP 层拨号校验、重定向限制
+pkg/imagebuild/        三阶段构建 Job 渲染与构建源校验
+pkg/naming/            标签、注解与命名空间命名
+config/                生成的 CRD、RBAC 与 samples（部署统一使用 Helm Chart）
+charts/imgbuild/       Helm Chart
+test/e2e/              端到端测试（通过 Helm 部署）
 ```
 
 ## 发布
