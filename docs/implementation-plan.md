@@ -1,7 +1,7 @@
 # ImgBuild 极简解耦、万倍性能/规模演进与零漏洞实施方案
 
-> **基线版本**：`main`（Commit `f415fdf`，Chart `0.5.0` / App `v0.5.0`）  
-> **目标版本**：`v1.0.0`（纯零特权用户态架构、零外部项目耦合、万倍级性能/资源/规模效率、零安全漏洞、零已知 Bug）  
+> **改造基线**：`main`（Commit `f415fdf`）  
+> **目标架构**：纯零特权用户态架构、零外部项目耦合、万倍级性能/资源/规模效率、零安全漏洞、零已知 Bug  
 > **实施状态**：已完成全部 4 阶段改造与审查加固（含 PRoot 5.4 `statx` 适配、状态回退修复与 `push` 凭据隔离），本地全量单测 / 基准测试 / Lint / Helm 校验及 `bz1-dev1` 集群 10/10 端到端测试均已通过。
 
 ---
@@ -12,7 +12,7 @@
 
 ### 1.1 核心量化指标对比矩阵
 
-| 维度 | 细分指标 | 当前基线（`f415fdf` 实测/推导） | 目标指标（`v1.0.0`） | 提升/降低倍数 | 核心技术杠杆 |
+| 维度 | 细分指标 | 改造前基线（`f415fdf` 实测/推导） | 目标指标 | 提升/降低倍数 | 核心技术杠杆 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **外部解耦** | 耦合外部自定义系统数 | 3 个（`workspace`、SPO Seccomp、BuildKit Rootless） | **0 个**（纯标准 Kubernetes 原生 API + OCI 标准） | **100% 解耦** | 移除 `RoleBinding` 跨命名空间同步、`workspace.scclabs.dev/*` 标签、SPO CRD 与 BuildKit 双模式 |
 | **代码精简** | 核心编排与模板复杂度 | 双构建引擎 + 748 行 x86 专属 seccomp + Kustomize/Helm 双轨配置 + 空置 `:9443` Webhook | 单一零特权 `imgbuild-executor` + 单一权威配置源 | **删减 >35% 冗余代码/配置** | 清理 `BuilderModeBuildKit`、`files/seccomp/imgbuild.json`、空 Webhook Server 及陈旧兼容分支 |
@@ -61,7 +61,7 @@
 ### 2.2 彻底清理 `Rootless BuildKit` 与 `Security Profiles Operator` 旧架构
 
 #### 现状问题定位
-- `imgbuild-executor` 已在 `v0.5.0` 实现零特权 `restricted` PSS 构建及可选 `RuntimeClassName` 沙箱，但代码库仍保留完整的 `--builder-mode=buildkit` 双栈：
+- `imgbuild-executor` 已实现零特权 `restricted` PSS 构建及可选 `RuntimeClassName` 沙箱，但代码库仍保留完整的 `--builder-mode=buildkit` 双栈：
   - `pkg/imagebuild/job.go:32-39,55-58,78-90,103-106,128-131,286-303,682-741` 维护两套命令行、两套 `SecurityContext`、两套 `baseline`/`restricted` PSS 逻辑及 `--exclude-node` 亲和性规避逻辑。
   - `charts/imgbuild/files/seccomp/imgbuild.json`（748 行）仅声明 `SCMP_ARCH_X86_64`，在 ARM64 节点上直接不兼容；`charts/imgbuild/templates/seccompprofile.yaml` 强依赖外部 `security-profiles-operator.x-k8s.io/v1beta1` CRD。
 
