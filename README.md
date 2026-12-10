@@ -36,7 +36,6 @@
 
 ```bash
 helm install imgbuild oci://ghcr.io/scclabs/charts/imgbuild \
-  --version 1.0.0 \
   --namespace imgbuild-system --create-namespace \
   --set config.registry=harbor.example.com
 
