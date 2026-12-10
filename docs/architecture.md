@@ -43,7 +43,7 @@
 - `--build-network-policy` 在每个 `<ns>-build` 中创建 NetworkPolicy `imgbuild-build`，作为网络层兜底：
   - 拒绝所有入站。
   - 出站放行 DNS。
-  - 放行集群内 Pod（`namespaceSelector: {}`，兼容 Cilium 等 `ipBlock` 不匹配 Pod 地址的 CNI）。
+  - 默认拒绝集群内任意业务 Pod 横向流量，仅对 `--build-allowed-namespace` 中显式配置的命名空间放行（例如集群内私有仓库命名空间），防止不可信 `RUN` 命令绕过执行器 Go 层校验扫描集群内服务。
   - 放行除 `--build-denied-cidr` 以外的地址，默认排除 link-local。
 
 ## 凭据

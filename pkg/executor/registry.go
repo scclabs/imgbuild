@@ -32,6 +32,8 @@ import (
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/cache"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+
+	"github.com/scclabs/imgbuild/pkg/netguard"
 )
 
 // LayerSource is the repository a layer left out of an OCI layout is fetched from.
@@ -44,14 +46,16 @@ type LayerSource struct {
 // Every connection goes through the network policy, and TLS verification is
 // only skipped for the configured insecure registries.
 type RegistryClient struct {
-	mirrors   map[string]string
-	insecure  map[string]bool
-	platform  v1.Platform
-	keychain  authn.Keychain
-	secure    http.RoundTripper
-	insecureT http.RoundTripper
-	cache     cache.Cache
-	logger    func(format string, args ...any)
+	mirrors                map[string]string
+	insecure               map[string]bool
+	insecureMirrorPrefixes []string
+	policy                 *netguard.Policy
+	platform               v1.Platform
+	keychain               authn.Keychain
+	secure                 http.RoundTripper
+	insecureT              http.RoundTripper
+	cache                  cache.Cache
+	logger                 func(format string, args ...any)
 
 	mu      sync.Mutex
 	sources map[string]LayerSource
@@ -96,23 +100,30 @@ func NewRegistryClient(opts RegistryOptions) (*RegistryClient, error) {
 			insecure[h] = true
 		}
 	}
-	// A mirror given as http:// is plain HTTP for pulls and for push-time layer fetches.
+	// Record http:// mirror prefixes separately so plain HTTP is scoped only to
+	// pull-time mirror traffic and never downgrades unrelated repositories on
+	// the same host or push destinations.
+	var insecureMirrorPrefixes []string
 	for _, m := range mirrors {
-		if strings.HasPrefix(m, "http://") {
-			insecure[strings.ToLower(mirrorHost(m))] = true
+		if rest, ok := strings.CutPrefix(m, "http://"); ok {
+			if prefix := strings.ToLower(strings.TrimRight(rest, "/")); prefix != "" {
+				insecureMirrorPrefixes = append(insecureMirrorPrefixes, prefix)
+			}
 		}
 	}
 	policy := opts.Policy()
 	c := &RegistryClient{
-		mirrors:   mirrors,
-		insecure:  insecure,
-		platform:  opts.Platform,
-		keychain:  kc,
-		secure:    policy.Transport(false),
-		insecureT: policy.Transport(true),
-		logger:    opts.Logger,
-		sources:   map[string]LayerSource{},
-		pullers:   map[bool]*remote.Puller{},
+		mirrors:                mirrors,
+		insecure:               insecure,
+		insecureMirrorPrefixes: insecureMirrorPrefixes,
+		policy:                 policy,
+		platform:               opts.Platform,
+		keychain:               kc,
+		secure:                 policy.Transport(false),
+		insecureT:              policy.Transport(true),
+		logger:                 opts.Logger,
+		sources:                map[string]LayerSource{},
+		pullers:                map[bool]*remote.Puller{},
 	}
 	if opts.CacheDir != "" {
 		if err := os.MkdirAll(opts.CacheDir, defaultDirPerm); err != nil {
@@ -268,6 +279,18 @@ func (c *RegistryClient) Sources() map[string]LayerSource {
 	return maps.Clone(c.sources)
 }
 
+// isInsecureMirrorRepo reports whether repository falls under an explicitly
+// configured http:// mirror prefix.
+func (c *RegistryClient) isInsecureMirrorRepo(repo string) bool {
+	r := strings.ToLower(strings.TrimSpace(repo))
+	for _, p := range c.insecureMirrorPrefixes {
+		if r == p || strings.HasPrefix(r, p+"/") {
+			return true
+		}
+	}
+	return false
+}
+
 // RemoteLayer returns the layer with digest from repository, as a mountable
 // layer so registries can mount it across repositories instead of copying it.
 func (c *RegistryClient) RemoteLayer(ctx context.Context, repository string, digest v1.Hash) (v1.Layer, error) {
@@ -275,7 +298,10 @@ func (c *RegistryClient) RemoteLayer(ctx context.Context, repository string, dig
 	if err != nil {
 		return nil, fmt.Errorf("invalid layer source repository %q: %w", repository, err)
 	}
-	insecure := c.isInsecure(repo.RegistryStr())
+	if err := c.policy.CheckHost(repo.RegistryStr()); err != nil {
+		return nil, fmt.Errorf("blocked layer source repository %q: %w", repository, err)
+	}
+	insecure := c.isInsecure(repo.RegistryStr()) || c.isInsecureMirrorRepo(repo.Name())
 	opts := []name.Option{}
 	if insecure {
 		opts = append(opts, name.Insecure)

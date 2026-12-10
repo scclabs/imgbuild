@@ -101,9 +101,74 @@ func (g *guardedClient) Delete(ctx context.Context, obj client.Object, opts ...c
 	return g.Client.Delete(ctx, obj, opts...)
 }
 
-func (g *guardedClient) DeleteAllOf(ctx context.Context, obj client.Object, opts ...client.DeleteAllOfOption) error {
-	if err := g.check(obj); err != nil {
+func (g *guardedClient) DeleteAllOf(_ context.Context, obj client.Object, _ ...client.DeleteAllOfOption) error {
+	return fmt.Errorf("%w: DeleteAllOf is not permitted for %T", ErrWriteOutsideBuildNamespace, obj)
+}
+
+func (g *guardedClient) Status() client.SubResourceWriter {
+	return &guardedSubResourceWriter{SubResourceWriter: g.Client.Status(), guard: g}
+}
+
+func (g *guardedClient) SubResource(subResource string) client.SubResourceClient {
+	return &guardedSubResourceClient{SubResourceClient: g.Client.SubResource(subResource), guard: g}
+}
+
+type guardedSubResourceWriter struct {
+	client.SubResourceWriter
+	guard *guardedClient
+}
+
+func (w *guardedSubResourceWriter) Create(ctx context.Context, obj client.Object, subResource client.Object, opts ...client.SubResourceCreateOption) error {
+	if err := w.guard.check(obj); err != nil {
 		return err
 	}
-	return g.Client.DeleteAllOf(ctx, obj, opts...)
+	return w.SubResourceWriter.Create(ctx, obj, subResource, opts...)
+}
+
+func (w *guardedSubResourceWriter) Update(ctx context.Context, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+	if err := w.guard.check(obj); err != nil {
+		return err
+	}
+	return w.SubResourceWriter.Update(ctx, obj, opts...)
+}
+
+func (w *guardedSubResourceWriter) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+	if err := w.guard.check(obj); err != nil {
+		return err
+	}
+	return w.SubResourceWriter.Patch(ctx, obj, patch, opts...)
+}
+
+func (w *guardedSubResourceWriter) Apply(_ context.Context, _ runtime.ApplyConfiguration, _ ...client.SubResourceApplyOption) error {
+	return fmt.Errorf("%w: server-side apply is not used", ErrWriteOutsideBuildNamespace)
+}
+
+type guardedSubResourceClient struct {
+	client.SubResourceClient
+	guard *guardedClient
+}
+
+func (c *guardedSubResourceClient) Create(ctx context.Context, obj client.Object, subResource client.Object, opts ...client.SubResourceCreateOption) error {
+	if err := c.guard.check(obj); err != nil {
+		return err
+	}
+	return c.SubResourceClient.Create(ctx, obj, subResource, opts...)
+}
+
+func (c *guardedSubResourceClient) Update(ctx context.Context, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+	if err := c.guard.check(obj); err != nil {
+		return err
+	}
+	return c.SubResourceClient.Update(ctx, obj, opts...)
+}
+
+func (c *guardedSubResourceClient) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+	if err := c.guard.check(obj); err != nil {
+		return err
+	}
+	return c.SubResourceClient.Patch(ctx, obj, patch, opts...)
+}
+
+func (c *guardedSubResourceClient) Apply(_ context.Context, _ runtime.ApplyConfiguration, _ ...client.SubResourceApplyOption) error {
+	return fmt.Errorf("%w: server-side apply is not used", ErrWriteOutsideBuildNamespace)
 }

@@ -136,6 +136,15 @@ spec:
                     required:
                     - url
                     type: object
+                    x-kubernetes-validations:
+                    - message: git url must not contain embedded credentials
+                      rule: '!self.url.contains(''@'')'
+                    - message: contextPath must be a relative path without '..'
+                      rule: '!has(self.contextPath) || (!self.contextPath.startsWith(''/'')
+                        && !self.contextPath.split(''/'').exists(s, s == ''..''))'
+                    - message: dockerfilePath must be a relative path without '..'
+                      rule: '!has(self.dockerfilePath) || (!self.dockerfilePath.startsWith(''/'')
+                        && !self.dockerfilePath.split(''/'').exists(s, s == ''..''))'
                   script:
                     description: script is a POSIX shell script run as root on top
                       of baseImage when no Dockerfile is set.
@@ -147,6 +156,8 @@ spec:
                     is required
                   rule: has(self.git) || has(self.dockerfile) || (has(self.baseImage)
                     && has(self.script))
+                - message: baseImage and script must be set together
+                  rule: has(self.baseImage) == has(self.script)
             required:
             - destination
             - source

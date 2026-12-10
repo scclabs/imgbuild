@@ -54,6 +54,10 @@ spec:
             - --max-concurrent-reconciles={{ .Values.maxConcurrentReconciles }}
             - --kube-api-qps={{ .Values.kubeAPI.qps }}
             - --kube-api-burst={{ .Values.kubeAPI.burst }}
+            {{- if gt (int .Values.sharding.total) 1 }}
+            - --shard-index={{ .Values.sharding.index }}
+            - --shard-total={{ .Values.sharding.total }}
+            {{- end }}
             - --executor-image={{ $executorImage }}
             {{- with .Values.config.runtimeClassName }}
             - --runtime-class-name={{ . }}
@@ -87,6 +91,9 @@ spec:
             {{- end }}
             {{- if .Values.config.buildNetworkPolicy.enabled }}
             - --build-network-policy=true
+            {{- range .Values.config.buildNetworkPolicy.allowedNamespaces }}
+            - --build-allowed-namespace={{ . }}
+            {{- end }}
             {{- range .Values.config.buildNetworkPolicy.deniedCIDRs }}
             - --build-denied-cidr={{ . }}
             {{- end }}

@@ -139,3 +139,41 @@ func TestResolvePinsAllowedAddress(t *testing.T) {
 		t.Fatal("metadata IP resolved")
 	}
 }
+
+func TestAlwaysBlockedCannotBeBypassed(t *testing.T) {
+	cidrs, err := ParseCIDRs([]string{"0.0.0.0/0", "::/0", "169.254.0.0/16"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &Policy{
+		AllowedCIDRs: cidrs,
+		AllowedHosts: []string{
+			"169.254.169.254",
+			"127.0.0.1",
+			"kubernetes.default.svc.cluster.local",
+			"metadata.internal",
+		},
+	}
+	for _, rawIP := range []string{"169.254.169.254", "127.0.0.1", "::1", "fe80::1", "0.0.0.0"} {
+		ip := netip.MustParseAddr(rawIP)
+		if err := p.CheckIP(rawIP, ip); !errors.Is(err, ErrBlocked) {
+			t.Errorf("CheckIP(%q) = %v, want ErrBlocked", rawIP, err)
+		}
+		if _, err := p.Resolve(context.Background(), rawIP); !errors.Is(err, ErrBlocked) {
+			t.Errorf("Resolve(%q) = %v, want ErrBlocked", rawIP, err)
+		}
+	}
+	for _, host := range []string{
+		"kubernetes.default.svc.cluster.local",
+		"api.kubernetes.default.svc.cluster.local",
+		"metadata.internal",
+		"metadata.google.internal",
+	} {
+		if err := p.CheckHost(host); !errors.Is(err, ErrBlocked) {
+			t.Errorf("CheckHost(%q) = %v, want ErrBlocked", host, err)
+		}
+		if !IsBlockedHostname(host) {
+			t.Errorf("IsBlockedHostname(%q) = false, want true", host)
+		}
+	}
+}

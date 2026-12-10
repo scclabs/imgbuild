@@ -25,21 +25,23 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/types"
-	"github.com/klauspost/compress/gzip"
+	"github.com/klauspost/pgzip"
 )
 
 // layerWriter streams an uncompressed layer tar once: the bytes are hashed for
-// the DiffID, gzip-compressed, hashed again for the digest, counted and written
-// to a temp file in the OCI layout blob directory. Commit renames the file to
-// its digest, so no layer is ever buffered in memory or stored uncompressed.
+// the DiffID, parallel gzip-compressed, hashed again for the digest, counted
+// and written to a temp file in the OCI layout blob directory. Commit renames
+// the file to its digest, so no layer is ever buffered in memory or stored
+// uncompressed.
 type layerWriter struct {
 	blobDir string
 	f       *os.File
 	bw      *bufio.Writer
-	gz      *gzip.Writer
+	gz      *pgzip.Writer
 	diff    hash.Hash
 	digest  hash.Hash
 	size    countingWriter
@@ -69,8 +71,15 @@ func newLayerWriter(blobDir string) (*layerWriter, error) {
 		digest:  sha256.New(),
 	}
 	lw.bw = bufio.NewWriterSize(f, 1<<20)
-	gz, err := gzip.NewWriterLevel(io.MultiWriter(lw.bw, lw.digest, &lw.size), gzip.BestSpeed)
+	gz, err := pgzip.NewWriterLevel(io.MultiWriter(lw.bw, lw.digest, &lw.size), pgzip.BestSpeed)
 	if err != nil {
+		_ = f.Close()
+		_ = os.Remove(f.Name())
+		return nil, err
+	}
+	concurrency := min(max(runtime.GOMAXPROCS(0), 1), 4)
+	if err := gz.SetConcurrency(256<<10, concurrency); err != nil {
+		_ = gz.Close()
 		_ = f.Close()
 		_ = os.Remove(f.Name())
 		return nil, err
@@ -162,7 +171,7 @@ func (l *blobLayer) Uncompressed() (io.ReadCloser, error) {
 	if !l.mediaType.IsLayer() || isUncompressedLayer(l.mediaType) {
 		return rc, nil
 	}
-	gz, err := gzip.NewReader(rc)
+	gz, err := pgzip.NewReader(rc)
 	if err != nil {
 		_ = rc.Close()
 		return nil, err

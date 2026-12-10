@@ -58,7 +58,7 @@ kubectl -n team-a-build create secret docker-registry imgbuild-registry \
 
 - 拒绝所有入站。
 - 出站放行 DNS。
-- 放行集群内所有 Pod（显式写为 `namespaceSelector: {}`，因为 Cilium 等 CNI 的 `ipBlock` 不匹配 Pod 地址），允许访问哪些集群内主机仍由执行器校验。
+- 默认拒绝集群内其他业务命名空间的 Pod 横向流量（避免不可信 `RUN` 绕过执行器 Go 层校验扫描集群内服务）；如需访问集群内仓库或服务，通过 `config.buildNetworkPolicy.allowedNamespaces`（`--build-allowed-namespace`）精确放行目标命名空间。
 - 放行除 `deniedCIDRs` 以外的所有集群外地址，`deniedCIDRs` 默认为 link-local。
 
 ## 构建隔离与可选沙箱
@@ -105,6 +105,7 @@ EOF
 | `replicas` | `1` | 算子副本数 |
 | `leaderElection` | `false` | `--leader-elect`（开启时自动安装选主 `Role`/`RoleBinding`） |
 | `maxConcurrentReconciles` | `32` | `--max-concurrent-reconciles` |
+| `sharding.index` / `sharding.total` | `0` / `0` | `--shard-index` / `--shard-total`（`total > 1` 时按命名空间哈希水平分片） |
 | `kubeAPI.qps` / `kubeAPI.burst` | `200` / `400` | `--kube-api-qps` / `--kube-api-burst` |
 | `extraArgs` | `[]` | 追加的算子命令行参数 |
 | `config.executorImage` | `""` | 显式覆盖执行器镜像（含 tag），对应 `--executor-image` |
@@ -120,7 +121,7 @@ EOF
 | `config.buildStorageLimit` | `10Gi` | 每个临时卷（源码、根文件系统、OCI 布局）的大小上限 |
 | `config.jobTTL` | `1h` | 失败 Job 的保留时长；成功 Job 在写入结果后立即删除 |
 | `config.buildCacheClaimName` | `""` | 可选基础镜像层缓存 PVC |
-| `config.buildNetworkPolicy.enabled` / `.deniedCIDRs` | `false` / link-local | 构建命名空间 NetworkPolicy |
+| `config.buildNetworkPolicy.enabled` / `.allowedNamespaces` / `.deniedCIDRs` | `false` / `[]` / link-local | 构建命名空间 NetworkPolicy |
 | `rbac.aggregateToDefaultRoles` | `true` | 是否把 `imgbuild-edit`、`imgbuild-view` 聚合到内置角色 |
 | `resources` | requests `50m`/`128Mi`，limits `512Mi` | 算子资源 |
 | `imagePullSecrets`、`nodeSelector`、`tolerations`、`affinity`、`podAnnotations`、`podLabels` | 空 | 算子 Pod 调度与元数据 |
@@ -146,8 +147,10 @@ EOF
 | `--job-ttl` | `1h` | 失败 Job 保留时长 |
 | `--build-cache-claim-name` | `""` | 基础镜像层缓存 PVC 名称 |
 | `--build-network-policy` | `false` | 在构建命名空间创建 NetworkPolicy |
+| `--build-allowed-namespace` | — | 可重复，NetworkPolicy 允许出站访问的集群内命名空间（如集群内仓库命名空间） |
 | `--build-denied-cidr` | link-local | 可重复，NetworkPolicy 禁止的出站地址段 |
 | `--max-concurrent-reconciles` | `32` | 并发调谐工作协程数 |
+| `--shard-index` / `--shard-total` | `0` / `0` | 水平分片索引与总分片数（`<=1` 不分片） |
 | `--kube-api-qps` / `--kube-api-burst` | `200` / `400` | 访问 Kubernetes API 的客户端限速 |
 | `--leader-elect` | `false` | 选主开关 |
 | `--health-probe-bind-address` | `:8081` | `/healthz`、`/readyz` |

@@ -55,6 +55,15 @@ var blockedNames = []string{
 	"kubernetes",
 	"kubernetes.default",
 	"kubernetes.default.svc",
+	"kubernetes.default.svc.cluster.local",
+}
+
+func isBlockedName(h string) bool {
+	return slices.Contains(blockedNames, h) ||
+		strings.HasSuffix(h, ".localhost") ||
+		strings.HasPrefix(h, "metadata.") ||
+		strings.HasSuffix(h, ".kubernetes.default.svc") ||
+		strings.HasSuffix(h, ".kubernetes.default.svc.cluster.local")
 }
 
 // privatePrefixes are internal ranges blocked unless a host or CIDR is allowed.
@@ -127,7 +136,7 @@ func IsBlockedHostname(host string) bool {
 	if h == "" {
 		return true
 	}
-	if slices.Contains(blockedNames, h) || strings.HasSuffix(h, ".localhost") {
+	if isBlockedName(h) {
 		return true
 	}
 	if addr, err := netip.ParseAddr(h); err == nil {
@@ -163,18 +172,21 @@ func (p *Policy) hostAllowed(host string) bool {
 }
 
 // CheckIP reports whether host may be reached at ip.
+// Loopback, link-local (including cloud metadata), unspecified, multicast and
+// broadcast addresses are always blocked and cannot be bypassed by AllowedCIDRs
+// or AllowedHosts (except loopback in tests via AllowLoopback).
 func (p *Policy) CheckIP(host string, ip netip.Addr) error {
 	ip = ip.Unmap()
-	for _, c := range p.AllowedCIDRs {
-		if c.Contains(ip) {
-			return nil
-		}
-	}
 	if ip.IsLoopback() && p.AllowLoopback {
 		return nil
 	}
 	if alwaysBlocked(ip) {
 		return fmt.Errorf("%w: %s resolves to %s", ErrBlocked, host, ip)
+	}
+	for _, c := range p.AllowedCIDRs {
+		if c.Contains(ip) {
+			return nil
+		}
 	}
 	if isPrivate(ip) && !p.hostAllowed(host) {
 		return fmt.Errorf("%w: %s resolves to private address %s", ErrBlocked, host, ip)
@@ -185,13 +197,10 @@ func (p *Policy) CheckIP(host string, ip netip.Addr) error {
 // CheckHost rejects host names that are always blocked, unless allowed.
 func (p *Policy) CheckHost(host string) error {
 	h := NormalizeHost(host)
-	if p.hostAllowed(h) {
-		return nil
-	}
 	if addr, err := netip.ParseAddr(h); err == nil {
 		return p.CheckIP(h, addr)
 	}
-	if slices.Contains(blockedNames, h) || strings.HasSuffix(h, ".localhost") {
+	if isBlockedName(h) {
 		if h == "localhost" && p.AllowLoopback {
 			return nil
 		}
@@ -215,6 +224,9 @@ func (p *Policy) Resolve(ctx context.Context, host string) (netip.Addr, error) {
 		return netip.Addr{}, err
 	}
 	if addr, err := netip.ParseAddr(h); err == nil {
+		if err := p.CheckIP(h, addr); err != nil {
+			return netip.Addr{}, err
+		}
 		return addr.Unmap(), nil
 	}
 	addrs, err := p.resolver().LookupNetIP(ctx, "ip", h)
