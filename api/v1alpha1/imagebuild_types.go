@@ -33,6 +33,7 @@ type ImageBuildSpec struct {
 
 // ImageBuildSource is where the build context and the Dockerfile come from.
 // +kubebuilder:validation:XValidation:rule="has(self.git) || has(self.dockerfile) || (has(self.baseImage) && has(self.script))",message="a git repository, a Dockerfile, or baseImage with script is required"
+// +kubebuilder:validation:XValidation:rule="has(self.baseImage) == has(self.script)",message="baseImage and script must be set together"
 type ImageBuildSource struct {
 	// git is the repository the build context is cloned from. Without it the
 	// context is empty and the Dockerfile must not copy files from it.
@@ -54,6 +55,9 @@ type ImageBuildSource struct {
 }
 
 // GitSource is a repository cloned over HTTPS for the build.
+// +kubebuilder:validation:XValidation:rule="!self.url.contains('@')",message="git url must not contain embedded credentials"
+// +kubebuilder:validation:XValidation:rule="!has(self.contextPath) || (!self.contextPath.startsWith('/') && !self.contextPath.split('/').exists(s, s == '..'))",message="contextPath must be a relative path without '..'"
+// +kubebuilder:validation:XValidation:rule="!has(self.dockerfilePath) || (!self.dockerfilePath.startsWith('/') && !self.dockerfilePath.split('/').exists(s, s == '..'))",message="dockerfilePath must be a relative path without '..'"
 type GitSource struct {
 	// url is the HTTPS address of the repository.
 	// +kubebuilder:validation:Pattern=`^https://[^\s]+$`

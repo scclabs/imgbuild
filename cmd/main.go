@@ -80,7 +80,10 @@ type managerFlags struct {
 	cacheClaimName                                              string
 	networkPolicy                                               bool
 	deniedCIDRs                                                 stringList
+	allowedNamespaces                                           stringList
 	maxConcurrentReconciles                                     int
+	shardIndex                                                  int
+	shardTotal                                                  int
 	qps                                                         float64
 	burst                                                       int
 }
@@ -121,8 +124,15 @@ func bindManagerFlags(fs *flag.FlagSet, f *managerFlags) {
 	fs.Var(&f.deniedCIDRs, "build-denied-cidr",
 		"An egress range the build NetworkPolicy denies. Can be repeated. Defaults to "+
 			strings.Join(controller.DefaultDeniedCIDRs, ",")+".")
+	fs.Var(&f.allowedNamespaces, "build-allowed-namespace",
+		"A cluster namespace whose pods the build NetworkPolicy allows egress to "+
+			"(for example an in-cluster registry). Can be repeated.")
 	fs.IntVar(&f.maxConcurrentReconciles, "max-concurrent-reconciles", controller.DefaultMaxConcurrentReconciles,
 		"Maximum number of concurrent ImageBuild reconciles.")
+	fs.IntVar(&f.shardIndex, "shard-index", 0,
+		"Zero-based shard index when horizontally partitioning reconciliation across replicas.")
+	fs.IntVar(&f.shardTotal, "shard-total", 0,
+		"Total number of horizontal shards (<=1 disables sharding).")
 	fs.Float64Var(&f.qps, "kube-api-qps", 200, "The queries per second to the Kubernetes API.")
 	fs.IntVar(&f.burst, "kube-api-burst", 400, "The burst of queries to the Kubernetes API.")
 }
@@ -251,7 +261,17 @@ func main() {
 			setupLog.Error(err, "Invalid flag", "flag", "build-denied-cidr")
 			os.Exit(1)
 		}
-		netpol = &controller.NetworkPolicyConfig{DeniedCIDRs: denied}
+		netpol = &controller.NetworkPolicyConfig{
+			DeniedCIDRs:       denied,
+			AllowedNamespaces: []string(mf.allowedNamespaces),
+		}
+	}
+	if mf.shardTotal < 0 || (mf.shardTotal > 1 && (mf.shardIndex < 0 || mf.shardIndex >= mf.shardTotal)) {
+		setupLog.Error(
+			fmt.Errorf("invalid shard configuration index=%d total=%d", mf.shardIndex, mf.shardTotal),
+			"Invalid flag",
+		)
+		os.Exit(1)
 	}
 
 	// if the enable-http2 flag is false (the default), http/2 should be disabled
@@ -338,6 +358,8 @@ func main() {
 		Config:                  buildConfig,
 		NetworkPolicy:           netpol,
 		MaxConcurrentReconciles: mf.maxConcurrentReconciles,
+		ShardIndex:              mf.shardIndex,
+		ShardTotal:              mf.shardTotal,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "imgbuild")
 		os.Exit(1)

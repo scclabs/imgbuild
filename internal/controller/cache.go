@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"hash/fnv"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -195,7 +196,59 @@ func imageBuildPredicate() predicate.Predicate {
 			if e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() {
 				return true
 			}
-			return e.ObjectOld.GetDeletionTimestamp().IsZero() && !e.ObjectNew.GetDeletionTimestamp().IsZero()
+			if e.ObjectOld.GetDeletionTimestamp().IsZero() && !e.ObjectNew.GetDeletionTimestamp().IsZero() {
+				return true
+			}
+			return e.ObjectOld.GetAnnotations()[naming.AnnotationRetainJob] != e.ObjectNew.GetAnnotations()[naming.AnnotationRetainJob]
+		},
+	}
+}
+
+// inShard reports whether namespace belongs to the given shard.
+func inShard(namespace string, shardIndex, shardTotal int) bool {
+	if shardTotal <= 1 {
+		return true
+	}
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(namespace))
+	return int(h.Sum32()%uint32(shardTotal)) == shardIndex
+}
+
+func shardPredicate(shardIndex, shardTotal int) predicate.Predicate {
+	match := func(o client.Object) bool {
+		return o != nil && inShard(o.GetNamespace(), shardIndex, shardTotal)
+	}
+	return predicate.Funcs{
+		CreateFunc:  func(e event.CreateEvent) bool { return match(e.Object) },
+		UpdateFunc:  func(e event.UpdateEvent) bool { return match(e.ObjectNew) },
+		DeleteFunc:  func(e event.DeleteEvent) bool { return match(e.Object) },
+		GenericFunc: func(e event.GenericEvent) bool { return match(e.Object) },
+	}
+}
+
+// namespaceGCPredicate filters namespace metadata events so unrelated updates
+// to ordinary namespaces never enqueue useless GC reconciles.
+func namespaceGCPredicate() predicate.Predicate {
+	isManagedBuildNS := func(o client.Object) bool {
+		return o != nil && naming.IsBuildNamespace(o.GetName()) && o.GetLabels()[naming.LabelManagedBy] == naming.ManagedBy
+	}
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			return isManagedBuildNS(e.Object)
+		},
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			return e.Object != nil && !naming.IsBuildNamespace(e.Object.GetName())
+		},
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if e.ObjectOld == nil || e.ObjectNew == nil {
+				return false
+			}
+			if e.ObjectOld.GetDeletionTimestamp().IsZero() && !e.ObjectNew.GetDeletionTimestamp().IsZero() {
+				return !naming.IsBuildNamespace(e.ObjectNew.GetName())
+			}
+			return isManagedBuildNS(e.ObjectNew) &&
+				e.ObjectOld.GetLabels()[naming.LabelManagedBy] != e.ObjectNew.GetLabels()[naming.LabelManagedBy]
 		},
 	}
 }

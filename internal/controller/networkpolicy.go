@@ -20,6 +20,8 @@ import (
 	"context"
 	"maps"
 	"net/netip"
+	"slices"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -45,13 +47,16 @@ var DefaultDeniedCIDRs = []string{"169.254.0.0/16", "fe80::/10"}
 type NetworkPolicyConfig struct {
 	// DeniedCIDRs are the egress destinations denied to build pods.
 	DeniedCIDRs []string
+	// AllowedNamespaces are cluster namespaces whose pods build pods may reach
+	// directly (for example the namespace running an in-cluster registry).
+	// When empty, in-cluster pod-to-pod egress is denied by default so untrusted
+	// RUN steps cannot laterally scan arbitrary tenant pods.
+	AllowedNamespaces []string
 }
 
 // NetworkPolicy renders the NetworkPolicy of build namespace bns. Build pods
-// accept no ingress, may query DNS, may reach in-cluster pods and may reach any
-// other address except DeniedCIDRs. In-cluster pods are an explicit peer
-// because CNIs such as Cilium never match pod addresses with ipBlock; which
-// in-cluster hosts a build may reach is still decided by the executor.
+// accept no ingress, may query DNS, may reach pods only in AllowedNamespaces
+// and may reach external addresses except DeniedCIDRs.
 func (c NetworkPolicyConfig) NetworkPolicy(source, bns string) *networkingv1.NetworkPolicy {
 	var v4, v6 []string
 	for _, s := range c.DeniedCIDRs {
@@ -65,6 +70,26 @@ func (c NetworkPolicyConfig) NetworkPolicy(source, bns string) *networkingv1.Net
 			v6 = append(v6, p.Masked().String())
 		}
 	}
+	peers := make([]networkingv1.NetworkPolicyPeer, 0, len(c.AllowedNamespaces)+2)
+	allowedNS := make([]string, 0, len(c.AllowedNamespaces))
+	for _, ns := range c.AllowedNamespaces {
+		if trimmed := strings.TrimSpace(ns); trimmed != "" {
+			allowedNS = append(allowedNS, trimmed)
+		}
+	}
+	slices.Sort(allowedNS)
+	allowedNS = slices.Compact(allowedNS)
+	for _, ns := range allowedNS {
+		peers = append(peers, networkingv1.NetworkPolicyPeer{
+			NamespaceSelector: &metav1.LabelSelector{
+				MatchLabels: map[string]string{corev1.LabelMetadataName: ns},
+			},
+		})
+	}
+	peers = append(peers,
+		networkingv1.NetworkPolicyPeer{IPBlock: &networkingv1.IPBlock{CIDR: "0.0.0.0/0", Except: v4}},
+		networkingv1.NetworkPolicyPeer{IPBlock: &networkingv1.IPBlock{CIDR: "::/0", Except: v6}},
+	)
 	udp, tcp := corev1.ProtocolUDP, corev1.ProtocolTCP
 	dns := intstr.FromInt32(53)
 	return &networkingv1.NetworkPolicy{
@@ -81,11 +106,7 @@ func (c NetworkPolicyConfig) NetworkPolicy(source, bns string) *networkingv1.Net
 			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress, networkingv1.PolicyTypeEgress},
 			Egress: []networkingv1.NetworkPolicyEgressRule{
 				{Ports: []networkingv1.NetworkPolicyPort{{Protocol: &udp, Port: &dns}, {Protocol: &tcp, Port: &dns}}},
-				{To: []networkingv1.NetworkPolicyPeer{
-					{NamespaceSelector: &metav1.LabelSelector{}},
-					{IPBlock: &networkingv1.IPBlock{CIDR: "0.0.0.0/0", Except: v4}},
-					{IPBlock: &networkingv1.IPBlock{CIDR: "::/0", Except: v6}},
-				}},
+				{To: peers},
 			},
 		},
 	}

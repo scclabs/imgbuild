@@ -97,6 +97,6 @@ func (r *BuildNamespaceGCReconciler) SetupWithManager(mgr manager.Manager) error
 	})
 	return ctrl.ControllerManagedBy(mgr).
 		Named("imgbuild-namespace-gc").
-		WatchesMetadata(namespaceMeta(), toBuildNS).
+		WatchesMetadata(namespaceMeta(), toBuildNS, ctrl.WithPredicates(namespaceGCPredicate())).
 		Complete(r)
 }

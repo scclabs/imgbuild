@@ -22,6 +22,11 @@ leaderElection: false
 # Maximum number of concurrent ImageBuild reconciles.
 maxConcurrentReconciles: 32
 
+# Optional horizontal sharding by source namespace hash (total <= 1 disables sharding).
+sharding:
+  index: 0
+  total: 0
+
 # Client-side rate limits of the manager towards the Kubernetes API.
 kubeAPI:
   qps: 200
@@ -88,10 +93,12 @@ config:
   # Optional PersistentVolumeClaim, in each build namespace, that caches base
   # image layers across builds.
   buildCacheClaimName: ""
-  # Create a NetworkPolicy in every build namespace that denies ingress and
-  # egress to deniedCIDRs, as a network-level backstop to the executor checks.
+  # Create a NetworkPolicy in every build namespace that denies ingress,
+  # denies in-cluster pod egress except allowedNamespaces, and denies egress
+  # to deniedCIDRs as a network-level backstop to the executor checks.
   buildNetworkPolicy:
     enabled: false
+    allowedNamespaces: []
     deniedCIDRs:
       - 169.254.0.0/16
       - fe80::/10

@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -36,6 +37,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	v1 "github.com/scclabs/imgbuild/api/v1alpha1"
@@ -44,8 +46,10 @@ import (
 )
 
 const (
-	// waitInterval is how often a build waiting for its registry credentials is checked.
+	// waitInterval is the initial retry interval while a build waits for its registry credentials.
 	waitInterval = 10 * time.Second
+	// maxWaitInterval caps the exponential backoff for missing registry credentials.
+	maxWaitInterval = 5 * time.Minute
 	// digestWait is how long a completed build waits for the push container
 	// status to reach the cache before the build is finished without a digest.
 	digestWait = 2 * time.Second
@@ -74,6 +78,10 @@ type ImageBuildReconciler struct {
 	NetworkPolicy *NetworkPolicyConfig
 	// MaxConcurrentReconciles configures controller worker concurrency.
 	MaxConcurrentReconciles int
+	// ShardIndex and ShardTotal optionally partition reconciliation across
+	// multiple operator replicas by source namespace hash. ShardTotal <= 1 disables sharding.
+	ShardIndex int
+	ShardTotal int
 }
 
 // +kubebuilder:rbac:groups=imgbuild.scclabs.dev,resources=imagebuilds,verbs=get;list;watch;patch
@@ -152,20 +160,30 @@ func (r *ImageBuildReconciler) patchFinalizer(ctx context.Context, b *v1.ImageBu
 }
 
 // collectJob deletes the Job, and with it the pod, of a successful build once
-// its result is in the status. Failed Jobs stay until their TTL so their logs
-// can be read, and so does any Job of a build annotated to retain it.
+// its result is in the status, and then removes the finalizer so finished
+// builds can be deleted without operator intervention. Failed Jobs stay until
+// their TTL so their logs can be read, and so does any Job of a build annotated
+// to retain it.
 func (r *ImageBuildReconciler) collectJob(ctx context.Context, b *v1.ImageBuild, bns string) error {
 	if b.Status.Phase != v1.ImageBuildSucceeded || b.Annotations[naming.AnnotationRetainJob] == labelTrue {
 		return nil
 	}
 	job := &batchv1.Job{}
-	if err := r.Get(ctx, types.NamespacedName{Namespace: bns, Name: b.Name}, job); err != nil {
-		return client.IgnoreNotFound(err)
+	err := r.Get(ctx, types.NamespacedName{Namespace: bns, Name: b.Name}, job)
+	switch {
+	case err == nil:
+		if job.DeletionTimestamp.IsZero() {
+			if err := r.deleteJob(ctx, b.Name, bns); err != nil {
+				return err
+			}
+		}
+	case !apierrors.IsNotFound(err):
+		return err
 	}
-	if !job.DeletionTimestamp.IsZero() {
-		return nil
+	if controllerutil.ContainsFinalizer(b, naming.FinalizerImageBuild) {
+		return r.patchFinalizer(ctx, b, false)
 	}
-	return r.deleteJob(ctx, b.Name, bns)
+	return nil
 }
 
 // reconcileBuild starts the Job of the build once and then maps its state to the status.
@@ -282,9 +300,11 @@ func (r *ImageBuildReconciler) pullSecretNames(ctx context.Context, bns, pushNam
 
 // ensureBuildNamespace creates the build namespace of a namespace, or fixes its
 // labels. It reads the namespace from the metadata cache, so a build namespace
-// that is already set up costs no API request.
+// that is already set up costs no API request. Pre-existing namespaces that were
+// not created by imgbuild are never tagged as managed-by imgbuild so GC will
+// never delete them when the source namespace is removed.
 func (r *ImageBuildReconciler) ensureBuildNamespace(ctx context.Context, source, bns string) error {
-	want := map[string]string{
+	managedLabels := map[string]string{
 		naming.LabelManagedBy:       naming.ManagedBy,
 		naming.LabelSourceNamespace: source,
 		podSecurityEnforce:          imagebuild.PodSecurityLevel,
@@ -293,7 +313,7 @@ func (r *ImageBuildReconciler) ensureBuildNamespace(ctx context.Context, source,
 	err := r.Get(ctx, types.NamespacedName{Name: bns}, existing)
 	switch {
 	case apierrors.IsNotFound(err):
-		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: bns, Labels: want}}
+		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: bns, Labels: managedLabels}}
 		if err := r.Create(ctx, ns); err != nil && !apierrors.IsAlreadyExists(err) {
 			return err
 		}
@@ -302,6 +322,13 @@ func (r *ImageBuildReconciler) ensureBuildNamespace(ctx context.Context, source,
 	default:
 		if !existing.DeletionTimestamp.IsZero() {
 			return errBuildNamespaceTerminating
+		}
+		var want map[string]string
+		if existing.Labels[naming.LabelManagedBy] == naming.ManagedBy {
+			want = managedLabels
+		} else {
+			// User-created build namespace: enforce restricted PSS only; never adopt into GC.
+			want = map[string]string{podSecurityEnforce: imagebuild.PodSecurityLevel}
 		}
 		missing := false
 		for k, v := range want {
@@ -334,7 +361,7 @@ func (r *ImageBuildReconciler) observeBuild(ctx context.Context, b *v1.ImageBuil
 		digest := ""
 		if pod != nil {
 			t := containerTerminated(pod, imagebuild.ContainerPush)
-			if t == nil && time.Since(conditionTime(c)) < 10*digestWait {
+			if t == nil && time.Since(completionRefTime(c, job, b)) < 10*digestWait {
 				// The pod status lags the Job status; wait briefly for the digest.
 				return ctrl.Result{RequeueAfter: digestWait}
 			}
@@ -378,11 +405,23 @@ func (r *ImageBuildReconciler) observeBuild(ctx context.Context, b *v1.ImageBuil
 	return ctrl.Result{}
 }
 
-func conditionTime(c *batchv1.JobCondition) time.Time {
-	if c == nil || c.LastTransitionTime.IsZero() {
-		return time.Now()
+// completionRefTime picks the most accurate timestamp for when a Job finished
+// so the digest wait window always converges even when the JobComplete
+// condition has not been recorded yet.
+func completionRefTime(c *batchv1.JobCondition, job *batchv1.Job, b *v1.ImageBuild) time.Time {
+	if c != nil && !c.LastTransitionTime.IsZero() {
+		return c.LastTransitionTime.Time
 	}
-	return c.LastTransitionTime.Time
+	if job != nil && job.Status.CompletionTime != nil && !job.Status.CompletionTime.IsZero() {
+		return job.Status.CompletionTime.Time
+	}
+	if b != nil && b.Status.StartTime != nil && !b.Status.StartTime.IsZero() {
+		return b.Status.StartTime.Time
+	}
+	if b != nil && !b.CreationTimestamp.IsZero() {
+		return b.CreationTimestamp.Time
+	}
+	return time.Time{}
 }
 
 // failureDetail names the first container of the pod that failed and quotes
@@ -488,25 +527,54 @@ func failBuild(b *v1.ImageBuild, msg string) {
 	b.Status.Message = msg
 }
 
-// waitBuild keeps the build pending and checks again later.
+// waitBuild keeps the build pending and checks again with exponential backoff
+// based on the build's age so missing Secrets across thousands of namespaces
+// do not hammer the API server.
 func waitBuild(b *v1.ImageBuild, msg string) (ctrl.Result, error) {
 	b.Status.Phase = v1.ImageBuildPending
 	b.Status.Message = msg
-	return ctrl.Result{RequeueAfter: waitInterval}, nil
+	return ctrl.Result{RequeueAfter: waitBackoff(b.CreationTimestamp.Time)}, nil
 }
 
+func waitBackoff(created time.Time) time.Duration {
+	if created.IsZero() {
+		return waitInterval
+	}
+	age := time.Since(created)
+	switch {
+	case age < time.Minute:
+		return waitInterval
+	case age < 5*time.Minute:
+		return 30 * time.Second
+	case age < 15*time.Minute:
+		return time.Minute
+	default:
+		return maxWaitInterval
+	}
+}
+
+// truncate trims s to at most n bytes on a valid UTF-8 rune boundary.
 func truncate(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	return s[:n] + "..."
+	cut := n
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "..."
 }
 
+// tail keeps at most the last n bytes of s on a valid UTF-8 rune boundary.
 func tail(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	return "..." + s[len(s)-n:]
+	start := len(s) - n
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return "..." + s[start:]
 }
 
 // SetupWithManager sets up the controller with the Manager.
@@ -524,12 +592,20 @@ func (r *ImageBuildReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		if name == "" || !naming.IsBuildNamespace(o.GetNamespace()) {
 			return nil
 		}
+		srcNS := naming.SourceOfBuildNamespace(o.GetNamespace())
+		if !inShard(srcNS, r.ShardIndex, r.ShardTotal) {
+			return nil
+		}
 		return []reconcile.Request{{NamespacedName: types.NamespacedName{
-			Namespace: naming.SourceOfBuildNamespace(o.GetNamespace()), Name: name,
+			Namespace: srcNS, Name: name,
 		}}}
 	})
+	ibPreds := []predicate.Predicate{imageBuildPredicate()}
+	if r.ShardTotal > 1 {
+		ibPreds = append(ibPreds, shardPredicate(r.ShardIndex, r.ShardTotal))
+	}
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&v1.ImageBuild{}, builder.WithPredicates(imageBuildPredicate())).
+		For(&v1.ImageBuild{}, builder.WithPredicates(ibPreds...)).
 		Watches(&batchv1.Job{}, byBuild, builder.WithPredicates(jobPredicate())).
 		Watches(&corev1.Pod{}, byBuild, builder.WithPredicates(podPredicate())).
 		WithOptions(ctrlcontroller.Options{MaxConcurrentReconciles: concurrency}).

@@ -23,6 +23,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
+	"unicode/utf8"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -210,9 +212,22 @@ func TestNetworkPolicyRender(t *testing.T) {
 		t.Fatalf("policy = %+v", np)
 	}
 	peers := np.Spec.Egress[1].To
-	if peers[0].NamespaceSelector == nil || len(peers[0].NamespaceSelector.MatchLabels) != 0 ||
-		peers[1].IPBlock.Except[0] != "169.254.0.0/16" || peers[2].IPBlock.Except[0] != "fe80::/10" {
-		t.Fatalf("egress = %+v", peers)
+	// Default policy must NOT allow arbitrary in-cluster pods (no empty NamespaceSelector).
+	if len(peers) != 2 || peers[0].IPBlock == nil || peers[0].IPBlock.Except[0] != "169.254.0.0/16" ||
+		peers[1].IPBlock == nil || peers[1].IPBlock.Except[0] != "fe80::/10" {
+		t.Fatalf("default egress = %+v", peers)
+	}
+
+	npAllowed := NetworkPolicyConfig{
+		DeniedCIDRs:       DefaultDeniedCIDRs,
+		AllowedNamespaces: []string{"registry", "registry", "mirror-ns"},
+	}.NetworkPolicy("team-a", "team-a-build")
+	allowedPeers := npAllowed.Spec.Egress[1].To
+	if len(allowedPeers) != 4 ||
+		allowedPeers[0].NamespaceSelector == nil ||
+		allowedPeers[0].NamespaceSelector.MatchLabels[corev1.LabelMetadataName] != "mirror-ns" ||
+		allowedPeers[1].NamespaceSelector.MatchLabels[corev1.LabelMetadataName] != "registry" {
+		t.Fatalf("allowedNamespaces egress = %+v", allowedPeers)
 	}
 }
 
@@ -222,7 +237,6 @@ func terminalBuilds(n int) []client.Object {
 		objs = append(objs, &v1.ImageBuild{
 			ObjectMeta: metav1.ObjectMeta{
 				Name: fmt.Sprintf("b%d", i), Namespace: "team-a",
-				Finalizers: []string{naming.FinalizerImageBuild},
 			},
 			Spec:   v1.ImageBuildSpec{Destination: v1.ImageBuildDestination{Repository: "app", Tags: []v1.ImageBuildTag{"v1"}}},
 			Status: v1.ImageBuildStatus{Phase: v1.ImageBuildSucceeded, Digest: testDigest},
@@ -264,10 +278,11 @@ func TestTerminalReconcileIsFree(t *testing.T) {
 }
 
 // TestSucceededBuildDeletesItsJob checks the success path collects the Job
-// right away unless the build asks to retain it.
+// right away and removes the finalizer unless the build asks to retain it.
 func TestSucceededBuildDeletesItsJob(t *testing.T) {
 	for _, retain := range []bool{false, true} {
 		b := terminalBuilds(1)[0].(*v1.ImageBuild)
+		b.Finalizers = []string{naming.FinalizerImageBuild}
 		if retain {
 			b.Annotations = map[string]string{naming.AnnotationRetainJob: "true"}
 		}
@@ -280,6 +295,13 @@ func TestSucceededBuildDeletesItsJob(t *testing.T) {
 		err := c.Get(context.Background(), client.ObjectKeyFromObject(job), &batchv1.Job{})
 		if exists := err == nil; exists != retain {
 			t.Errorf("retain=%t: Job exists=%t", retain, exists)
+		}
+		updated := &v1.ImageBuild{}
+		if err := c.Get(context.Background(), client.ObjectKeyFromObject(b), updated); err != nil {
+			t.Fatal(err)
+		}
+		if hasFin := len(updated.Finalizers) > 0; hasFin != retain {
+			t.Errorf("retain=%t: hasFinalizer=%t, want %t", retain, hasFin, retain)
 		}
 	}
 }
@@ -331,5 +353,85 @@ func TestObserveBuildDoesNotRegressFromRunningToPending(t *testing.T) {
 	_ = r.observeBuild(context.Background(), b, job, opts)
 	if b.Status.Phase != v1.ImageBuildRunning {
 		t.Fatalf("Phase = %q, want %q", b.Status.Phase, v1.ImageBuildRunning)
+	}
+}
+
+func TestEnsureBuildNamespaceDoesNotAdoptUserNamespace(t *testing.T) {
+	userNS := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team-a-build"}}
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(userNS).Build()
+	r := &ImageBuildReconciler{Client: NewGuardedClient(c, "")}
+	if err := r.ensureBuildNamespace(context.Background(), "team-a", "team-a-build"); err != nil {
+		t.Fatal(err)
+	}
+	got := &corev1.Namespace{}
+	if err := c.Get(context.Background(), types.NamespacedName{Name: "team-a-build"}, got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Labels[podSecurityEnforce] != imagebuild.PodSecurityLevel {
+		t.Fatalf("PSS label = %q, want %q", got.Labels[podSecurityEnforce], imagebuild.PodSecurityLevel)
+	}
+	if got.Labels[naming.LabelManagedBy] != "" {
+		t.Fatalf("user-created namespace was adopted with managed-by=%q", got.Labels[naming.LabelManagedBy])
+	}
+}
+
+func TestGuardedClientBlocksDeleteAllOfAndForeignStatus(t *testing.T) {
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).Build()
+	g := NewGuardedClient(c, "imgbuild-system")
+	if err := g.DeleteAllOf(context.Background(), &batchv1.Job{}, client.InNamespace("team-a-build")); !errors.Is(err, ErrWriteOutsideBuildNamespace) {
+		t.Fatalf("DeleteAllOf err = %v, want ErrWriteOutsideBuildNamespace", err)
+	}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "default"}}
+	if err := g.Status().Update(context.Background(), pod); !errors.Is(err, ErrWriteOutsideBuildNamespace) {
+		t.Fatalf("Status().Update(default pod) err = %v, want ErrWriteOutsideBuildNamespace", err)
+	}
+}
+
+func TestTruncateAndTailPreserveValidUTF8(t *testing.T) {
+	s := strings.Repeat("中文日志错误", 10)
+	tr := truncate(s, 10)
+	if !utf8.ValidString(tr) {
+		t.Fatalf("truncate produced invalid UTF-8: %q", tr)
+	}
+	tl := tail(s, 10)
+	if !utf8.ValidString(tl) {
+		t.Fatalf("tail produced invalid UTF-8: %q", tl)
+	}
+}
+
+func TestCompletionRefTimeDoesNotLoopWhenConditionNil(t *testing.T) {
+	past := metav1.NewTime(time.Now().Add(-time.Minute))
+	b := &v1.ImageBuild{ObjectMeta: metav1.ObjectMeta{CreationTimestamp: past}}
+	job := &batchv1.Job{Status: batchv1.JobStatus{Succeeded: 1}}
+	ref := completionRefTime(nil, job, b)
+	if time.Since(ref) < 30*time.Second {
+		t.Fatalf("completionRefTime = %v, expected past time to prevent infinite requeue", ref)
+	}
+}
+
+func TestWaitBackoffGrowsAndCaps(t *testing.T) {
+	if d := waitBackoff(time.Now().Add(-10 * time.Second)); d != waitInterval {
+		t.Fatalf("age 10s backoff = %v, want %v", d, waitInterval)
+	}
+	if d := waitBackoff(time.Now().Add(-2 * time.Minute)); d != 30*time.Second {
+		t.Fatalf("age 2m backoff = %v, want 30s", d)
+	}
+	if d := waitBackoff(time.Now().Add(-time.Hour)); d != maxWaitInterval {
+		t.Fatalf("age 1h backoff = %v, want %v", d, maxWaitInterval)
+	}
+}
+
+func TestInShardPartitionsNamespaces(t *testing.T) {
+	if !inShard("any", 0, 0) || !inShard("any", 0, 1) {
+		t.Fatal("disabled sharding must accept all namespaces")
+	}
+	seen := 0
+	for i := range 3 {
+		if inShard("team-a", i, 3) {
+			seen++
+		}
+	}
+	if seen != 1 {
+		t.Fatalf("namespace matched %d shards out of 3, want 1", seen)
 	}
 }
