@@ -1,0 +1,15 @@
+{{- $pdb := .Values.podDisruptionBudget | default dict }}
+{{- if $pdb.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "imgbuild.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "imgbuild.labels" . | nindent 4 }}
+spec:
+  minAvailable: {{ $pdb.minAvailable | default 1 }}
+  selector:
+    matchLabels:
+      {{- include "imgbuild.selectorLabels" . | nindent 6 }}
+{{- end }}

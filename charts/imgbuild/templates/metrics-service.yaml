@@ -1,0 +1,18 @@
+{{- $metrics := .Values.metrics | default dict }}
+{{- if $metrics.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "imgbuild.fullname" . }}-metrics
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "imgbuild.labels" . | nindent 4 }}
+spec:
+  selector:
+    {{- include "imgbuild.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: metrics
+      port: {{ $metrics.port | default 8080 }}
+      targetPort: metrics
+      protocol: TCP
+{{- end }}

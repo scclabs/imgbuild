@@ -1,0 +1,331 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package executor
+
+import (
+	"archive/tar"
+	"bufio"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/scclabs/imgbuild/pkg/netguard"
+)
+
+// ArchiveOptions configures downloading and extracting an HTTPS tar/tar.gz build context.
+type ArchiveOptions struct {
+	URL              string
+	SHA256           string
+	Dest             string
+	AuthDir          string
+	StripComponents  int
+	CAFile           string
+	HTTPProxy        string
+	HTTPSProxy       string
+	NoProxy          string
+	MetaDir          string
+	AllowedHosts     []string
+	AllowedCIDRs     []netip.Prefix
+	AllowLoopback    bool
+	MaxDownloadBytes int64
+	DownloadTimeout  time.Duration
+	Limits           Limits
+}
+
+// FetchArchive downloads a SHA-256 verified tar or tar.gz archive over HTTPS and
+// extracts it safely into Dest under netguard and archive extraction Limits.
+func FetchArchive(ctx context.Context, o ArchiveOptions) error {
+	if strings.TrimSpace(o.Dest) == "" {
+		return fmt.Errorf("archive destination is required")
+	}
+	wantSum := strings.ToLower(strings.TrimSpace(o.SHA256))
+	if len(wantSum) != sha256.Size*2 {
+		return fmt.Errorf("archive sha256 must be 64 lowercase hex characters")
+	}
+	if _, err := hex.DecodeString(wantSum); err != nil {
+		return fmt.Errorf("invalid archive sha256 %q: %w", o.SHA256, err)
+	}
+	u, err := url.Parse(strings.TrimSpace(o.URL))
+	if err != nil {
+		return fmt.Errorf("parse archive url: %w", err)
+	}
+	if u.Scheme != schemeHTTPS {
+		return fmt.Errorf("archive url must use https, got scheme %q", u.Scheme)
+	}
+	if u.User != nil {
+		return fmt.Errorf("archive url must not embed credentials")
+	}
+	if u.Hostname() == "" {
+		return fmt.Errorf("archive url %q has no host", o.URL)
+	}
+
+	rootCAs, err := loadOptionalRootCAs(o.CAFile)
+	if err != nil {
+		return err
+	}
+	policy := &netguard.Policy{
+		AllowedHosts:  o.AllowedHosts,
+		AllowedCIDRs:  o.AllowedCIDRs,
+		AllowLoopback: o.AllowLoopback,
+		RootCAs:       rootCAs,
+		HTTPProxy:     o.HTTPProxy,
+		HTTPSProxy:    o.HTTPSProxy,
+		NoProxy:       o.NoProxy,
+	}
+	timeout := o.DownloadTimeout
+	if timeout <= 0 {
+		timeout = DefaultDownloadTimeout
+	}
+	maxBytes := o.MaxDownloadBytes
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxDownloadBytes
+	}
+	limits := o.Limits.withDefaults()
+
+	client := policy.HTTPClient(timeout)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return fmt.Errorf("build archive request: %w", err)
+	}
+	var secretVal string
+	if strings.TrimSpace(o.AuthDir) != "" {
+		user, secret, cerr := ReadGitCredentials(o.AuthDir)
+		if cerr != nil {
+			return cerr
+		}
+		secretVal = secret
+		if user == "oauth2" && strings.TrimSpace(readOptionalFile(filepath.Join(o.AuthDir, "username"))) == "" {
+			req.Header.Set("Authorization", "Bearer "+secret)
+		} else {
+			req.SetBasicAuth(user, secret)
+		}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return redactSecret(fmt.Errorf("download archive %q: %w", o.URL, err), secretVal)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("download archive %q: unexpected HTTP status %d", o.URL, resp.StatusCode)
+	}
+
+	tmpDir := os.Getenv("TMPDIR")
+	if tmpDir == "" {
+		tmpDir = os.TempDir()
+	}
+	tmpFile, err := os.CreateTemp(tmpDir, "imgbuild-archive-*")
+	if err != nil {
+		return fmt.Errorf("create temp archive file: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	defer func() { _ = os.Remove(tmpPath) }()
+
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(tmpFile, h), io.LimitReader(resp.Body, maxBytes+1))
+	if cerr := tmpFile.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return fmt.Errorf("read archive response: %w", err)
+	}
+	if n > maxBytes {
+		return fmt.Errorf("archive exceeds maximum allowed size of %d bytes", maxBytes)
+	}
+	gotSum := hex.EncodeToString(h.Sum(nil))
+	if gotSum != wantSum {
+		return fmt.Errorf("archive sha256 mismatch: got %s, want %s", gotSum, wantSum)
+	}
+
+	if err := extractArchiveFile(tmpPath, o.Dest, o.StripComponents, limits); err != nil {
+		return err
+	}
+	if strings.TrimSpace(o.MetaDir) != "" {
+		if err := os.MkdirAll(o.MetaDir, defaultDirPerm); err != nil {
+			return err
+		}
+		_ = os.WriteFile(filepath.Join(o.MetaDir, MetaSourceFile), []byte(u.String()+"\n"), defaultRegPerm)
+	}
+	return nil
+}
+
+func loadOptionalRootCAs(caFile string) (*x509.CertPool, error) {
+	ca := strings.TrimSpace(caFile)
+	if ca == "" {
+		return nil, nil
+	}
+	if _, err := os.Stat(ca); err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return netguard.LoadRootCAs(ca)
+}
+
+func readOptionalFile(p string) string {
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+func extractArchiveFile(archivePath, dest string, strip int, limits Limits) error {
+	if err := os.MkdirAll(dest, defaultDirPerm); err != nil {
+		return fmt.Errorf("create archive dest %q: %w", dest, err)
+	}
+	f, err := os.Open(archivePath)
+	if err != nil {
+		return fmt.Errorf("open downloaded archive: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+
+	br := bufio.NewReader(f)
+	magic, err := br.Peek(2)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("peek archive header: %w", err)
+	}
+	var r io.Reader = br
+	if len(magic) == 2 && magic[0] == 0x1f && magic[1] == 0x8b {
+		gz, gerr := gzip.NewReader(br)
+		if gerr != nil {
+			return fmt.Errorf("open gzip stream: %w", gerr)
+		}
+		defer func() { _ = gz.Close() }()
+		r = gz
+	}
+
+	tr := tar.NewReader(r)
+	var totalBytes int64
+	entries := 0
+	for {
+		hdr, terr := tr.Next()
+		if errors.Is(terr, io.EOF) {
+			break
+		}
+		if terr != nil {
+			return fmt.Errorf("read tar entry: %w", terr)
+		}
+		entries++
+		if entries > limits.MaxLayerEntries {
+			return fmt.Errorf("archive exceeds max entries limit (%d)", limits.MaxLayerEntries)
+		}
+		rel, ok := cleanArchiveRelPath(hdr.Name, strip)
+		if !ok {
+			continue
+		}
+		target := filepath.Join(dest, filepath.FromSlash(rel))
+		if !isWithinRoot(dest, target) {
+			return fmt.Errorf("archive entry %q escapes destination", hdr.Name)
+		}
+		switch hdr.Typeflag {
+		case tar.TypeDir:
+			if err := os.MkdirAll(target, defaultDirPerm); err != nil {
+				return err
+			}
+		case tar.TypeReg:
+			if hdr.Size > limits.MaxFileBytes {
+				return fmt.Errorf("archive file %q exceeds max file size %d", hdr.Name, limits.MaxFileBytes)
+			}
+			totalBytes += hdr.Size
+			if totalBytes > limits.MaxLayerBytes {
+				return fmt.Errorf("archive exceeds max extracted size %d", limits.MaxLayerBytes)
+			}
+			if err := os.MkdirAll(filepath.Dir(target), defaultDirPerm); err != nil {
+				return err
+			}
+			mode := os.FileMode(hdr.Mode)&0o777 | 0o600
+			out, oerr := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+			if oerr != nil {
+				return oerr
+			}
+			written, cerr := io.Copy(out, io.LimitReader(tr, limits.MaxFileBytes+1))
+			if clErr := out.Close(); cerr == nil {
+				cerr = clErr
+			}
+			if cerr != nil {
+				return cerr
+			}
+			if written > limits.MaxFileBytes {
+				return fmt.Errorf("archive file %q exceeds max file size %d", hdr.Name, limits.MaxFileBytes)
+			}
+		case tar.TypeSymlink:
+			linkDest := filepath.Clean(hdr.Linkname)
+			if filepath.IsAbs(linkDest) {
+				return fmt.Errorf("archive symlink %q points to absolute path %q", hdr.Name, hdr.Linkname)
+			}
+			resolved := filepath.Join(filepath.Dir(target), linkDest)
+			if !isWithinRoot(dest, resolved) {
+				return fmt.Errorf("archive symlink %q escapes destination", hdr.Name)
+			}
+			if err := os.MkdirAll(filepath.Dir(target), defaultDirPerm); err != nil {
+				return err
+			}
+			_ = os.Remove(target)
+			if err := os.Symlink(hdr.Linkname, target); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func cleanArchiveRelPath(raw string, strip int) (string, bool) {
+	cleaned := strings.TrimPrefix(path.Clean("/"+strings.ReplaceAll(raw, "\\", "/")), "/")
+	if cleaned == "" || cleaned == "." {
+		return "", false
+	}
+	parts := strings.Split(cleaned, "/")
+	if strip > 0 {
+		if len(parts) <= strip {
+			return "", false
+		}
+		parts = parts[strip:]
+	}
+	for _, p := range parts {
+		if p == "" || p == "." || p == ".." {
+			return "", false
+		}
+	}
+	return strings.Join(parts, "/"), true
+}
+
+func isWithinRoot(root, target string) bool {
+	absRoot, err1 := filepath.Abs(root)
+	absTarget, err2 := filepath.Abs(target)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	rel, err := filepath.Rel(absRoot, absTarget)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}

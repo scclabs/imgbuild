@@ -35,16 +35,18 @@ const maxCapturedStderrBytes = 64 * 1024
 
 // PRootExecSpec defines a single PRoot invocation for a Dockerfile RUN step.
 type PRootExecSpec struct {
-	PRootBin  string
-	Rootfs    string
-	UID       int
-	GID       int
-	WorkDir   string
-	Command   []string
-	Env       []string
-	NoSeccomp bool
-	Stdout    io.Writer
-	Stderr    io.Writer
+	PRootBin   string
+	Rootfs     string
+	UID        int
+	GID        int
+	WorkDir    string
+	Command    []string
+	Env        []string
+	ExtraBinds []string
+	ExtraEnv   []string
+	NoSeccomp  bool
+	Stdout     io.Writer
+	Stderr     io.Writer
 }
 
 // PRootRunner executes a PRoot command specification. Tests may supply a fake runner.
@@ -135,8 +137,17 @@ func BuildPRootArgs(spec PRootExecSpec) []string {
 		"-b", "/etc/resolv.conf",
 		"-b", "/etc/hosts",
 	)
+	for _, b := range spec.ExtraBinds {
+		if strings.TrimSpace(b) != "" {
+			args = append(args, "-b", b)
+		}
+	}
 	args = append(args, spec.Command...)
 	return args
+}
+
+func isBlockedChildEnvKey(k string) bool {
+	return k == "DOCKER_CONFIG" || k == "PROOT_NO_SECCOMP" || k == "PROOT_TMP_DIR"
 }
 
 // BuildChildEnv constructs an isolated child environment containing ONLY image ENV,
@@ -151,7 +162,7 @@ func BuildChildEnv(imageEnv []string, stageArgs map[string]string, homeDir strin
 		if !ok || k == "" {
 			continue
 		}
-		if k == "DOCKER_CONFIG" || k == "PROOT_NO_SECCOMP" || k == "PROOT_TMP_DIR" {
+		if isBlockedChildEnvKey(k) {
 			continue
 		}
 		seen[k] = true
@@ -159,7 +170,7 @@ func BuildChildEnv(imageEnv []string, stageArgs map[string]string, homeDir strin
 	}
 
 	for _, k := range slices.Sorted(maps.Keys(stageArgs)) {
-		if seen[k] || k == "DOCKER_CONFIG" || k == "PROOT_NO_SECCOMP" || k == "PROOT_TMP_DIR" {
+		if seen[k] || isBlockedChildEnvKey(k) {
 			continue
 		}
 		seen[k] = true
@@ -313,7 +324,7 @@ func executePRootWithFallback(
 	useNoSeccomp := resolveNoSeccomp(noSeccompMode, stickyNoSeccomp)
 	spec := baseSpec
 	spec.NoSeccomp = useNoSeccomp
-	spec.Env = BuildChildEnv(imageEnv, stageArgs, homeDir, useNoSeccomp)
+	spec.Env = mergeExtraEnv(BuildChildEnv(imageEnv, stageArgs, homeDir, useNoSeccomp), baseSpec.ExtraEnv)
 
 	err := runner.Run(ctx, spec)
 	if err == nil {
@@ -338,8 +349,32 @@ func executePRootWithFallback(
 	}
 	retrySpec := baseSpec
 	retrySpec.NoSeccomp = true
-	retrySpec.Env = BuildChildEnv(imageEnv, stageArgs, homeDir, true)
+	retrySpec.Env = mergeExtraEnv(BuildChildEnv(imageEnv, stageArgs, homeDir, true), baseSpec.ExtraEnv)
 	return runner.Run(ctx, retrySpec)
+}
+
+func mergeExtraEnv(base, extra []string) []string {
+	if len(extra) == 0 {
+		return base
+	}
+	seen := make(map[string]bool, len(base))
+	for _, kv := range base {
+		if k, _, ok := strings.Cut(kv, "="); ok {
+			seen[k] = true
+		}
+	}
+	out := slices.Clone(base)
+	for _, kv := range extra {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok || k == "" || isBlockedChildEnvKey(k) {
+			continue
+		}
+		if !seen[k] {
+			seen[k] = true
+			out = append(out, kv)
+		}
+	}
+	return out
 }
 
 func resolveNoSeccomp(mode string, sticky *bool) bool {

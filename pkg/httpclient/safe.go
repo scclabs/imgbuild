@@ -8,6 +8,7 @@ package httpclient
 
 import (
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"io"
 	"net"
@@ -67,6 +68,8 @@ type Options struct {
 	// InsecureSkipTLSVerify disables certificate verification. Only set it when
 	// an operator explicitly opted into an insecure registry.
 	InsecureSkipTLSVerify bool
+	// RootCAs optionally supplies custom trust roots for TLS verification.
+	RootCAs *x509.CertPool
 }
 
 // ResponseLimit returns the effective response body limit for ReadLimited.
@@ -112,8 +115,11 @@ func NewSafeClient(opts Options) *http.Client {
 		ResponseHeaderTimeout: responseHeaderTimeout,
 		ExpectContinueTimeout: time.Second,
 	}
-	if opts.InsecureSkipTLSVerify {
-		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	if opts.InsecureSkipTLSVerify || opts.RootCAs != nil {
+		transport.TLSClientConfig = &tls.Config{
+			InsecureSkipVerify: opts.InsecureSkipTLSVerify, //nolint:gosec // opt-in insecure registry
+			RootCAs:            opts.RootCAs,
+		}
 	}
 	return &http.Client{
 		Transport:     transport,

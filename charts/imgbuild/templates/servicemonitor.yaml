@@ -1,0 +1,24 @@
+{{- $metrics := .Values.metrics | default dict }}
+{{- $sm := $metrics.serviceMonitor | default dict }}
+{{- if and $metrics.enabled $sm.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "imgbuild.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "imgbuild.labels" . | nindent 4 }}
+    {{- with $sm.additionalLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "imgbuild.labels" . | nindent 6 }}
+  endpoints:
+    - port: metrics
+      path: /metrics
+      scheme: {{ ternary "https" "http" ($metrics.secure | default false) }}
+      interval: {{ $sm.interval | default "30s" }}
+      scrapeTimeout: {{ $sm.scrapeTimeout | default "10s" }}
+{{- end }}

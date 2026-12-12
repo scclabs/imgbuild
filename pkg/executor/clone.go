@@ -17,14 +17,19 @@ limitations under the License.
 package executor
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -40,9 +45,17 @@ const (
 	// DefaultFetchRetryDelay is the wait before the second fetch, doubled for
 	// every further attempt.
 	DefaultFetchRetryDelay = 2 * time.Second
+
+	// GitAuthDirEnv passes the read-only git credential directory to the git-askpass helper.
+	GitAuthDirEnv = "IMGBUILD_GIT_AUTH_DIR"
+
+	// MetaCommitFile stores the resolved Git commit SHA in MetaDir.
+	MetaCommitFile = "commit.txt"
+	// MetaSourceFile stores the sanitized source URL in MetaDir.
+	MetaSourceFile = "source.txt"
 )
 
-// CloneOptions configures a shallow clone of one revision of a git repository.
+// CloneOptions configures a clone of one revision of a git repository.
 type CloneOptions struct {
 	// URL is the https repository URL; credentials in the URL are rejected.
 	URL string
@@ -50,6 +63,27 @@ type CloneOptions struct {
 	Revision string
 	// Dest is the directory to clone into.
 	Dest string
+	// AuthDir optionally points to a read-only directory containing git credentials
+	// (username + password or token). Never mounted into build or push containers.
+	AuthDir string
+	// Depth controls shallow fetch depth; 0 uses default depth 1 unless FullHistory is true.
+	Depth int
+	// FullHistory fetches complete git history without --depth.
+	FullHistory bool
+	// Submodules enables recursive HTTPS-only submodule checkout validated by netguard.
+	Submodules bool
+	// CAFile optionally points to a PEM CA bundle trusted by git.
+	CAFile string
+	// HTTPProxy, HTTPSProxy, and NoProxy optionally configure git's HTTPS proxy.
+	HTTPProxy  string
+	HTTPSProxy string
+	NoProxy    string
+	// MetaDir optionally receives commit.txt and source.txt metadata after checkout.
+	MetaDir string
+	// TerminationLog optionally receives the resolved 40-char commit SHA on success.
+	TerminationLog string
+	// SelfBin overrides the executor binary used for GIT_ASKPASS (defaults to os.Executable).
+	SelfBin string
 	// AllowedHosts may resolve to private addresses.
 	AllowedHosts []string
 	// AllowedCIDRs are always reachable.
@@ -70,21 +104,38 @@ type CloneOptions struct {
 
 // cloneTarget is a validated clone URL with the address git must connect to.
 type cloneTarget struct {
-	url  *url.URL
-	host string
-	port string
-	ip   netip.Addr
+	url      *url.URL
+	host     string
+	port     string
+	ip       netip.Addr
+	proxyURL string
+}
+
+func (o CloneOptions) policy() *netguard.Policy {
+	return &netguard.Policy{
+		AllowedHosts:  o.AllowedHosts,
+		AllowedCIDRs:  o.AllowedCIDRs,
+		AllowLoopback: o.AllowLoopback,
+		Resolver:      o.Resolver,
+		HTTPProxy:     o.HTTPProxy,
+		HTTPSProxy:    o.HTTPSProxy,
+		NoProxy:       o.NoProxy,
+	}
 }
 
 // resolveCloneTarget validates the URL and pins its host to one address the
 // network policy allows, so a DNS answer cannot change between the check and
 // the connection made by git.
 func resolveCloneTarget(ctx context.Context, o CloneOptions) (*cloneTarget, error) {
-	u, err := url.Parse(strings.TrimSpace(o.URL))
+	return resolveHTTPSURL(ctx, o.URL, o.policy())
+}
+
+func resolveHTTPSURL(ctx context.Context, rawURL string, policy *netguard.Policy) (*cloneTarget, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
 		return nil, fmt.Errorf("parse git url: %w", err)
 	}
-	if u.Scheme != "https" {
+	if u.Scheme != schemeHTTPS {
 		return nil, fmt.Errorf("git url must use https, got scheme %q", u.Scheme)
 	}
 	if u.User != nil {
@@ -92,23 +143,44 @@ func resolveCloneTarget(ctx context.Context, o CloneOptions) (*cloneTarget, erro
 	}
 	host := u.Hostname()
 	if host == "" {
-		return nil, fmt.Errorf("git url %q has no host", o.URL)
+		return nil, fmt.Errorf("git url %q has no host", rawURL)
 	}
 	port := u.Port()
 	if port == "" {
 		port = "443"
 	}
-	policy := &netguard.Policy{
-		AllowedHosts:  o.AllowedHosts,
-		AllowedCIDRs:  o.AllowedCIDRs,
-		AllowLoopback: o.AllowLoopback,
-		Resolver:      o.Resolver,
+	if err := policy.CheckHost(host); err != nil {
+		return nil, fmt.Errorf("git url %q is not reachable under the network policy: %w", rawURL, err)
+	}
+	if proxyURL, useProxy, perr := resolveProxyForURL(policy, u); perr != nil {
+		return nil, perr
+	} else if useProxy {
+		return &cloneTarget{url: u, host: host, port: port, proxyURL: proxyURL}, nil
 	}
 	ip, err := policy.Resolve(ctx, host)
 	if err != nil {
-		return nil, fmt.Errorf("git url %q is not reachable under the network policy: %w", o.URL, err)
+		return nil, fmt.Errorf("git url %q is not reachable under the network policy: %w", rawURL, err)
 	}
 	return &cloneTarget{url: u, host: host, port: port, ip: ip}, nil
+}
+
+func resolveProxyForURL(policy *netguard.Policy, u *url.URL) (string, bool, error) {
+	if strings.TrimSpace(policy.HTTPProxy) == "" && strings.TrimSpace(policy.HTTPSProxy) == "" {
+		return "", false, nil
+	}
+	tr := policy.Transport(false)
+	if tr.Proxy == nil {
+		return "", false, nil
+	}
+	req := &http.Request{URL: u}
+	pu, err := tr.Proxy(req)
+	if err != nil {
+		return "", false, err
+	}
+	if pu == nil {
+		return "", false, nil
+	}
+	return pu.String(), true, nil
 }
 
 // curlResolve is the http.curloptResolve value pinning host:port to the address.
@@ -121,19 +193,149 @@ func (t *cloneTarget) curlResolve() string {
 }
 
 // gitConfigArgs are the -c options of every git invocation of a clone.
-func (t *cloneTarget) gitConfigArgs() []string {
-	return []string{
-		"-c", "http.curloptResolve=" + t.curlResolve(),
+func (t *cloneTarget) gitConfigArgs(caFile string) []string {
+	var args []string
+	if t.proxyURL != "" {
+		args = append(args, "-c", "http.proxy="+t.proxyURL)
+	} else if t.ip.IsValid() {
+		args = append(args, "-c", "http.curloptResolve="+t.curlResolve())
+	}
+	args = append(args,
 		"-c", "http.followRedirects=false",
 		"-c", "protocol.allow=never",
 		"-c", "protocol.https.allow=always",
 		"-c", "safe.directory=*",
+	)
+	if ca := strings.TrimSpace(caFile); ca != "" {
+		if _, err := os.Stat(ca); err == nil {
+			args = append(args, "-c", "http.sslCAInfo="+ca)
+		}
 	}
+	return args
 }
 
-// Clone fetches one revision of a git repository with depth 1 into Dest. Git
-// runs without a shell, only over https, without redirects or submodules, and
-// connects only to the address the network policy approved.
+// ReadGitCredentials loads username and password/token from a read-only secret directory.
+func ReadGitCredentials(authDir string) (username, secret string, err error) {
+	dir := strings.TrimSpace(authDir)
+	if dir == "" {
+		return "", "", nil
+	}
+	readOpt := func(name string) (string, bool, error) {
+		data, rerr := os.ReadFile(filepath.Join(dir, name))
+		if os.IsNotExist(rerr) {
+			return "", false, nil
+		}
+		if rerr != nil {
+			return "", false, rerr
+		}
+		return strings.TrimRight(string(data), "\r\n"), true, nil
+	}
+	user, _, err := readOpt("username")
+	if err != nil {
+		return "", "", fmt.Errorf("read git username: %w", err)
+	}
+	pass, hasPass, err := readOpt("password")
+	if err != nil {
+		return "", "", fmt.Errorf("read git password: %w", err)
+	}
+	if !hasPass || pass == "" {
+		tok, hasTok, terr := readOpt("token")
+		if terr != nil {
+			return "", "", fmt.Errorf("read git token: %w", terr)
+		}
+		if hasTok && tok != "" {
+			pass = tok
+		}
+	}
+	if pass == "" {
+		return "", "", fmt.Errorf("git auth directory %q contains neither password nor token", dir)
+	}
+	if user == "" {
+		user = "oauth2"
+	}
+	return user, pass, nil
+}
+
+// RunGitAskPass answers git's GIT_ASKPASS prompt by reading credentials from IMGBUILD_GIT_AUTH_DIR.
+func RunGitAskPass(prompt string, out io.Writer) error {
+	authDir := os.Getenv(GitAuthDirEnv)
+	user, secret, err := ReadGitCredentials(authDir)
+	if err != nil {
+		return err
+	}
+	if strings.Contains(strings.ToLower(prompt), "username") {
+		_, err = fmt.Fprintln(out, user)
+		return err
+	}
+	_, err = fmt.Fprintln(out, secret)
+	return err
+}
+
+func prepareGitAskPass(home, selfBin string) (scriptPath string, cleanup func(), err error) {
+	bin := strings.TrimSpace(selfBin)
+	if bin == "" {
+		bin, err = os.Executable()
+		if err != nil {
+			return "", nil, fmt.Errorf("locate executor binary for git-askpass: %w", err)
+		}
+	}
+	if err := os.MkdirAll(home, defaultDirPerm); err != nil {
+		return "", nil, fmt.Errorf("prepare tmp dir for git-askpass: %w", err)
+	}
+	f, err := os.CreateTemp(home, "imgbuild-askpass-*")
+	if err != nil {
+		return "", nil, fmt.Errorf("create git-askpass helper: %w", err)
+	}
+	scriptPath = f.Name()
+	// Wrapper passes no credentials on disk or argv; executor reads IMGBUILD_GIT_AUTH_DIR directly.
+	body := fmt.Sprintf("#!/bin/sh\nexec %q git-askpass \"$1\"\n", bin)
+	if _, err := f.WriteString(body); err != nil {
+		_ = f.Close()
+		_ = os.Remove(scriptPath)
+		return "", nil, err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(scriptPath)
+		return "", nil, err
+	}
+	if err := os.Chmod(scriptPath, 0o700); err != nil {
+		_ = os.Remove(scriptPath)
+		return "", nil, err
+	}
+	return scriptPath, func() { _ = os.Remove(scriptPath) }, nil
+}
+
+type redactingWriter struct {
+	w      io.Writer
+	secret string
+}
+
+func (r *redactingWriter) Write(p []byte) (int, error) {
+	if r.secret == "" || !bytes.Contains(p, []byte(r.secret)) {
+		return r.w.Write(p)
+	}
+	redacted := bytes.ReplaceAll(p, []byte(r.secret), []byte("[REDACTED]"))
+	_, err := r.w.Write(redacted)
+	if err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func redactSecret(err error, secret string) error {
+	if err == nil || secret == "" {
+		return err
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, secret) {
+		return err
+	}
+	return fmt.Errorf("%s", strings.ReplaceAll(msg, secret, "[REDACTED]"))
+}
+
+// Clone fetches one revision of a git repository into Dest. Git runs without a
+// shell, only over https, without redirects, and connects only to addresses the
+// network policy approved.
 func Clone(ctx context.Context, o CloneOptions) error {
 	if strings.TrimSpace(o.Dest) == "" {
 		return fmt.Errorf("clone destination is required")
@@ -171,18 +373,39 @@ func Clone(ctx context.Context, o CloneOptions) error {
 		"HOME=" + home,
 		"PATH=" + os.Getenv("PATH"),
 	}
-	cfg := target.gitConfigArgs()
-	run := func(name string, args ...string) error {
-		cmd := exec.CommandContext(ctx, gitBin, append(append([]string{}, cfg...), args...)...)
+	var secretVal string
+	stdout, stderr := o.Stdout, o.Stderr
+	if strings.TrimSpace(o.AuthDir) != "" {
+		_, secretVal, err = ReadGitCredentials(o.AuthDir)
+		if err != nil {
+			return err
+		}
+		askPassPath, cleanup, perr := prepareGitAskPass(home, o.SelfBin)
+		if perr != nil {
+			return perr
+		}
+		defer cleanup()
+		env = append(env, "GIT_ASKPASS="+askPassPath, GitAuthDirEnv+"="+o.AuthDir)
+		stdout = &redactingWriter{w: o.Stdout, secret: secretVal}
+		stderr = &redactingWriter{w: o.Stderr, secret: secretVal}
+	}
+
+	cfg := target.gitConfigArgs(o.CAFile)
+	run := func(name string, extraCfg []string, args ...string) error {
+		allArgs := make([]string, 0, len(cfg)+len(extraCfg)+len(args))
+		allArgs = append(allArgs, cfg...)
+		allArgs = append(allArgs, extraCfg...)
+		allArgs = append(allArgs, args...)
+		cmd := exec.CommandContext(ctx, gitBin, allArgs...)
 		cmd.Env = env
-		cmd.Stdout = o.Stdout
-		cmd.Stderr = o.Stderr
-		if err := cmd.Run(); err != nil {
-			return fmt.Errorf("git %s: %w", name, err)
+		cmd.Stdout = stdout
+		cmd.Stderr = stderr
+		if rerr := cmd.Run(); rerr != nil {
+			return redactSecret(fmt.Errorf("git %s: %w", name, rerr), secretVal)
 		}
 		return nil
 	}
-	if err := run("init", "init", "-q", o.Dest); err != nil {
+	if err := run("init", nil, "init", "-q", o.Dest); err != nil {
 		return err
 	}
 	attempts, delay := o.FetchAttempts, o.FetchRetryDelay
@@ -192,16 +415,25 @@ func Clone(ctx context.Context, o CloneOptions) error {
 	if delay <= 0 {
 		delay = DefaultFetchRetryDelay
 	}
+	fetchArgs := []string{"-C", o.Dest, "fetch", "-q"}
+	if !o.FullHistory {
+		depth := o.Depth
+		if depth <= 0 {
+			depth = 1
+		}
+		fetchArgs = append(fetchArgs, "--depth", strconv.Itoa(depth))
+	}
+	fetchArgs = append(fetchArgs, "--no-recurse-submodules", "--", target.url.String(), rev)
+
 	for attempt := 1; ; attempt++ {
-		err = run("fetch", "-C", o.Dest, "fetch", "-q", "--depth", "1", "--no-recurse-submodules", "--",
-			target.url.String(), rev)
+		err = run("fetch", nil, fetchArgs...)
 		if err == nil {
 			break
 		}
 		if attempt >= attempts {
-			return fmt.Errorf("%w (after %d attempts)", err, attempts)
+			return redactSecret(fmt.Errorf("%w (after %d attempts)", err, attempts), secretVal)
 		}
-		_, _ = fmt.Fprintf(o.Stderr, "Retrying the git fetch in %s, attempt %d of %d failed: %v\n",
+		_, _ = fmt.Fprintf(stderr, "Retrying the git fetch in %s, attempt %d of %d failed: %v\n",
 			delay, attempt, attempts, err)
 		select {
 		case <-ctx.Done():
@@ -210,8 +442,100 @@ func Clone(ctx context.Context, o CloneOptions) error {
 		}
 		delay *= 2
 	}
-	if err := run("checkout", "-C", o.Dest, "checkout", "-q", "FETCH_HEAD"); err != nil {
+	if err := run("checkout", nil, "-C", o.Dest, "checkout", "-q", "FETCH_HEAD"); err != nil {
 		return err
+	}
+
+	if o.Submodules {
+		if err := checkoutSubmodules(ctx, o, run); err != nil {
+			return redactSecret(err, secretVal)
+		}
+	}
+
+	if strings.TrimSpace(o.MetaDir) != "" || strings.TrimSpace(o.TerminationLog) != "" {
+		if err := writeCloneMetadata(ctx, gitBin, o.Dest, target.url.String(), o.MetaDir, o.TerminationLog, env); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkoutSubmodules(
+	ctx context.Context,
+	o CloneOptions,
+	run func(name string, extraCfg []string, args ...string) error,
+) error {
+	gitmodulesPath := filepath.Join(o.Dest, ".gitmodules")
+	f, err := os.Open(gitmodulesPath)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read .gitmodules: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+
+	policy := o.policy()
+	var extraCfg []string
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if !strings.HasPrefix(strings.ToLower(line), "url") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok || strings.ToLower(strings.TrimSpace(k)) != "url" {
+			continue
+		}
+		subURL := strings.TrimSpace(v)
+		if subURL == "" {
+			continue
+		}
+		subTarget, rerr := resolveHTTPSURL(ctx, subURL, policy)
+		if rerr != nil {
+			return fmt.Errorf("submodule url %q rejected: %w", subURL, rerr)
+		}
+		if subTarget.proxyURL == "" && subTarget.ip.IsValid() {
+			extraCfg = append(extraCfg, "-c", "http.curloptResolve="+subTarget.curlResolve())
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return fmt.Errorf("scan .gitmodules: %w", err)
+	}
+	args := []string{"-C", o.Dest, "submodule", "update", "--init", "--recursive"}
+	if !o.FullHistory {
+		depth := o.Depth
+		if depth <= 0 {
+			depth = 1
+		}
+		args = append(args, "--depth", strconv.Itoa(depth))
+	}
+	return run("submodule", extraCfg, args...)
+}
+
+func writeCloneMetadata(ctx context.Context, gitBin, dest, repoURL, metaDir, termLog string, env []string) error {
+	cmd := exec.CommandContext(ctx, gitBin, "-c", "safe.directory=*", "-C", dest, "rev-parse", "HEAD")
+	cmd.Env = env
+	out, err := cmd.Output()
+	if err != nil {
+		return fmt.Errorf("resolve git commit SHA: %w", err)
+	}
+	sha := strings.TrimSpace(string(out))
+	if strings.TrimSpace(metaDir) != "" {
+		if err := os.MkdirAll(metaDir, defaultDirPerm); err != nil {
+			return fmt.Errorf("create meta dir %q: %w", metaDir, err)
+		}
+		if err := os.WriteFile(filepath.Join(metaDir, MetaCommitFile), []byte(sha+"\n"), defaultRegPerm); err != nil {
+			return fmt.Errorf("write commit metadata: %w", err)
+		}
+		if err := os.WriteFile(filepath.Join(metaDir, MetaSourceFile), []byte(repoURL+"\n"), defaultRegPerm); err != nil {
+			return fmt.Errorf("write source metadata: %w", err)
+		}
+	}
+	if strings.TrimSpace(termLog) != "" {
+		if err := WriteTerminationLog(termLog, sha); err != nil {
+			return err
+		}
 	}
 	return nil
 }

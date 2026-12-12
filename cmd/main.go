@@ -78,8 +78,18 @@ type managerFlags struct {
 	registryMirrors, allowedHosts, allowedCIDRs, nodeSelector   stringList
 	tolerations                                                 string
 	cpuRequest, memoryRequest, cpuLimit, memoryLimit, storage   string
+	customCAConfigMap                                           string
+	httpProxy, httpsProxy, noProxy                              string
+	allowedBaseImagePrefixes                                    stringList
 	jobTTL                                                      time.Duration
+	succeededJobTTL                                             time.Duration
+	completedBuildTTL                                           time.Duration
+	maxConcurrentBuilds                                         int
+	maxConcurrentBuildsPerNamespace                             int
+	maxBuildTimeout                                             time.Duration
+	maxBuildCPULimit, maxBuildMemoryLimit, maxBuildStorageLimit string
 	cacheClaimName                                              string
+	cacheMaxBytes                                               int64
 	networkPolicy                                               bool
 	deniedCIDRs                                                 stringList
 	allowedNamespaces                                           stringList
@@ -90,6 +100,7 @@ type managerFlags struct {
 	burst                                                       int
 	enableRegistryController                                    bool
 	harborURL                                                   string
+	harborCAFile                                                string
 	harborInsecure                                              bool
 	harborAllowInsecureHTTP                                     bool
 	harborClusterName                                           string
@@ -133,10 +144,35 @@ func bindManagerFlags(fs *flag.FlagSet, f *managerFlags) {
 	fs.StringVar(&f.memoryLimit, "build-memory-limit", "4Gi", "The memory limit of the build container. Empty for none.")
 	fs.StringVar(&f.storage, "build-storage-limit", "10Gi",
 		"The size limit of each scratch volume of a build pod (source, root file system, OCI layout). Empty for none.")
+	fs.StringVar(&f.customCAConfigMap, "custom-ca-configmap", "",
+		"Optional ConfigMap in each <ns>-build holding ca-certificates.crt mounted read-only into build pods.")
+	fs.StringVar(&f.httpProxy, "http-proxy", "", "Optional HTTP proxy URL for builds.")
+	fs.StringVar(&f.httpsProxy, "https-proxy", "", "Optional HTTPS proxy URL for builds.")
+	fs.StringVar(&f.noProxy, "no-proxy", "", "Optional comma-separated NO_PROXY list for builds.")
+	fs.Var(&f.allowedBaseImagePrefixes, "allowed-base-image-prefix",
+		"Allowed FROM base image prefix (e.g. harbor.example.com/base/). Can be repeated.")
 	fs.DurationVar(&f.jobTTL, "job-ttl", imagebuild.DefaultJobTTL,
-		"How long a failed build Job is kept for its logs. Successful Jobs are deleted right away.")
+		"How long a failed build Job is kept for logs. Successful Jobs are deleted right away unless --succeeded-job-ttl>0.")
+	fs.DurationVar(&f.succeededJobTTL, "succeeded-job-ttl", 0,
+		"How long a successful build Job is retained for logs before deletion (0 deletes immediately).")
+	fs.DurationVar(&f.completedBuildTTL, "completed-build-ttl", 0,
+		"Default TTL after which terminal ImageBuild CRs are deleted (0 disables automatic CR deletion).")
+	fs.IntVar(&f.maxConcurrentBuilds, "max-concurrent-builds", 0,
+		"Maximum cluster-wide concurrent active builds (0 disables limiting).")
+	fs.IntVar(&f.maxConcurrentBuildsPerNamespace, "max-concurrent-builds-per-namespace", 0,
+		"Maximum concurrent active builds per source namespace (0 disables limiting).")
+	fs.DurationVar(&f.maxBuildTimeout, "max-build-timeout", imagebuild.DefaultMaxBuildTimeout,
+		"Upper bound for per-build spec.timeout overrides.")
+	fs.StringVar(&f.maxBuildCPULimit, "max-build-cpu-limit", "",
+		"Optional upper bound for per-build spec.resources CPU requests/limits.")
+	fs.StringVar(&f.maxBuildMemoryLimit, "max-build-memory-limit", "",
+		"Optional upper bound for per-build spec.resources memory requests/limits.")
+	fs.StringVar(&f.maxBuildStorageLimit, "max-build-storage-limit", "",
+		"Optional upper bound for per-build spec.storageLimit overrides.")
 	fs.StringVar(&f.cacheClaimName, "build-cache-claim-name", "",
 		"Optional PersistentVolumeClaim, in each build namespace, that caches base image layers across builds.")
+	fs.Int64Var(&f.cacheMaxBytes, "build-cache-max-bytes", 0,
+		"Optional byte cap for LRU eviction in --build-cache-claim-name (0 disables eviction).")
 	fs.BoolVar(&f.networkPolicy, "build-network-policy", false,
 		"Create a NetworkPolicy in every build namespace that denies ingress and egress to --build-denied-cidr.")
 	fs.Var(&f.deniedCIDRs, "build-denied-cidr",
@@ -158,6 +194,8 @@ func bindManagerFlags(fs *flag.FlagSet, f *managerFlags) {
 		"Enable the ImageRegistry controller and optional namespace auto-provisioning.")
 	fs.StringVar(&f.harborURL, "harbor-url", "",
 		"Harbor base URL (e.g. https://harbor.example.com). Required when --enable-registry-controller=true.")
+	fs.StringVar(&f.harborCAFile, "harbor-ca-file", "",
+		"Optional PEM CA certificate bundle path for verifying Harbor API TLS certificates.")
 	fs.BoolVar(&f.harborInsecure, "harbor-insecure", false,
 		"Skip TLS certificate verification for Harbor API calls.")
 	fs.BoolVar(&f.harborAllowInsecureHTTP, "harbor-allow-insecure-http", false,
@@ -224,16 +262,27 @@ func parseQuantity(flagName, v string) (resource.Quantity, error) {
 // buildConfig turns the flags into the build configuration.
 func (f *managerFlags) buildConfig() (imagebuild.Config, error) {
 	c := imagebuild.Config{
-		ExecutorImage:    f.executorImage,
-		RuntimeClassName: f.runtimeClassName,
-		Registry:         f.registry,
-		RepositoryPrefix: f.repositoryPrefix,
-		RegistryInsecure: f.registryInsecure,
-		RegistryMirrors:  map[string]string{},
-		AllowedHosts:     f.allowedHosts,
-		AllowedCIDRs:     f.allowedCIDRs,
-		JobTTL:           f.jobTTL,
-		CacheClaimName:   f.cacheClaimName,
+		ExecutorImage:                   f.executorImage,
+		RuntimeClassName:                f.runtimeClassName,
+		Registry:                        f.registry,
+		RepositoryPrefix:                f.repositoryPrefix,
+		RegistryInsecure:                f.registryInsecure,
+		RegistryMirrors:                 map[string]string{},
+		AllowedHosts:                    f.allowedHosts,
+		AllowedCIDRs:                    f.allowedCIDRs,
+		CustomCAConfigMapName:           f.customCAConfigMap,
+		HTTPProxy:                       f.httpProxy,
+		HTTPSProxy:                      f.httpsProxy,
+		NoProxy:                         f.noProxy,
+		AllowedBaseImagePrefixes:        f.allowedBaseImagePrefixes,
+		JobTTL:                          f.jobTTL,
+		SucceededJobTTL:                 f.succeededJobTTL,
+		CompletedBuildTTL:               f.completedBuildTTL,
+		MaxConcurrentBuilds:             f.maxConcurrentBuilds,
+		MaxConcurrentBuildsPerNamespace: f.maxConcurrentBuildsPerNamespace,
+		MaxBuildTimeout:                 f.maxBuildTimeout,
+		CacheClaimName:                  f.cacheClaimName,
+		CacheMaxBytes:                   f.cacheMaxBytes,
 		Resources: corev1.ResourceRequirements{
 			Requests: corev1.ResourceList{},
 			Limits:   corev1.ResourceList{},
@@ -284,6 +333,15 @@ func (f *managerFlags) buildConfig() (imagebuild.Config, error) {
 		return c, err
 	}
 	c.StorageLimit = storage
+	if c.MaxBuildCPULimit, err = parseQuantity("max-build-cpu-limit", f.maxBuildCPULimit); err != nil {
+		return c, err
+	}
+	if c.MaxBuildMemoryLimit, err = parseQuantity("max-build-memory-limit", f.maxBuildMemoryLimit); err != nil {
+		return c, err
+	}
+	if c.MaxBuildStorageLimit, err = parseQuantity("max-build-storage-limit", f.maxBuildStorageLimit); err != nil {
+		return c, err
+	}
 	return c, c.Validate()
 }
 
@@ -445,6 +503,16 @@ func main() {
 		setupLog.Error(err, "Failed to create controller", "controller", "imgbuild-namespace-gc")
 		os.Exit(1)
 	}
+	if err := (&controller.ImageBuildTemplateReconciler{
+		Client:     guarded,
+		Scheme:     mgr.GetScheme(),
+		Recorder:   mgr.GetEventRecorder("imgbuild-template"),
+		ShardIndex: mf.shardIndex,
+		ShardTotal: mf.shardTotal,
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "imgbuild-template")
+		os.Exit(1)
+	}
 	if mf.enableRegistryController {
 		harborClient, err := harbor.NewClient(harbor.Config{
 			URL:                 mf.harborURL,
@@ -452,6 +520,7 @@ func main() {
 			Password:            os.Getenv("HARBOR_PASSWORD"),
 			Insecure:            mf.harborInsecure,
 			AllowInsecureHTTP:   mf.harborAllowInsecureHTTP,
+			CAFile:              mf.harborCAFile,
 			ClusterName:         mf.harborClusterName,
 			ProjectPrefix:       mf.harborProjectPrefix,
 			PublicProject:       mf.harborPublicProject,

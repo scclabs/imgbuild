@@ -119,8 +119,17 @@ EOF
 | `config.buildNodeSelector` / `config.buildTolerations` | `{}` / `[]` | 构建 Pod 调度约束 |
 | `config.buildResources.*` | `100m` / `256Mi` / `4` / `4Gi` | build 容器的 CPU、内存 requests 与 limits |
 | `config.buildStorageLimit` | `10Gi` | 每个临时卷（源码、根文件系统、OCI 布局）的大小上限 |
-| `config.jobTTL` | `1h` | 失败 Job 的保留时长；成功 Job 在写入结果后立即删除 |
-| `config.buildCacheClaimName` | `""` | 可选基础镜像层缓存 PVC |
+| `config.customCAConfigMapName` | `""` | 每个 `<ns>-build` 中可选的自定义 CA ConfigMap 名（键 `ca-certificates.crt`） |
+| `config.proxy.httpProxy` / `.httpsProxy` / `.noProxy` | `""` | 构建容器可选 HTTP/HTTPS 出网代理与排除列表（受 `netguard` SSRF 前置校验） |
+| `config.allowedBaseImagePrefixes` | `[]` | 可选基础镜像仓库白名单前缀 |
+| `config.jobTTL` | `1h` | 失败 Job 的保留时长；成功 Job 默认立即删除（或受 `succeededJobTTL` 控制） |
+| `config.succeededJobTTL` | `0s` | 成功 Job 保留时长（`0s` 立即删除，正值可用于构建后查看日志） |
+| `config.completedBuildTTL` | `0s` | 终态 `ImageBuild` CR 默认自动清理时长（`0s` 不自动删除） |
+| `config.concurrency.maxBuilds` / `.maxBuildsPerNamespace` | `0` / `0` | 全局与单命名空间最大并发活跃构建数（`0` 不限制） |
+| `config.limits.maxBuildTimeout` / `.maxBuildCPULimit` / `.maxBuildMemoryLimit` / `.maxBuildStorageLimit` | `4h` / `""` | 单构建 `spec.timeout`/`spec.resources`/`spec.storageLimit` 的平台上界 |
+| `config.buildCacheClaimName` / `.buildCacheMaxBytes` | `""` / `0` | 可选基础镜像层缓存 PVC 及其 LRU 容量上限（字节） |
+| `metrics.enabled` / `.secure` / `.port` / `.serviceMonitor.*` | `false` / `false` / `8080` | 暴露 Prometheus `/metrics` Service 与可选 `ServiceMonitor` |
+| `podDisruptionBudget.*` / `topologySpreadConstraints` / `operatorNetworkPolicy.enabled` | `false` / `[]` / `false` | 算子高可用 PDB、拓扑分布与自身 NetworkPolicy |
 | `config.buildNetworkPolicy.enabled` / `.allowedNamespaces` / `.deniedCIDRs` | `false` / `[]` / link-local | 构建命名空间 NetworkPolicy |
 | `registry.enabled` | `false` | 启用可选 Harbor `ImageRegistry` 控制器与按需 `registry-rbac.yaml` |
 | `registry.harbor.*` | — | Harbor 地址、凭据 Secret（注入 `HARBOR_USERNAME`/`HARBOR_PASSWORD`）、配额与机器人轮转参数 |
@@ -152,8 +161,16 @@ EOF
 | `--build-cpu-request` / `--build-memory-request` | `100m` / `256Mi` | build 容器 requests |
 | `--build-cpu-limit` / `--build-memory-limit` | `4` / `4Gi` | build 容器 limits，空字符串表示不限制 |
 | `--build-storage-limit` | `10Gi` | 每个临时卷的大小上限 |
+| `--custom-ca-configmap` | `""` | 每个 `<ns>-build` 中可选的自定义 CA 证书包 ConfigMap 名称 |
+| `--http-proxy` / `--https-proxy` / `--no-proxy` | `""` | 构建容器可选 HTTP/HTTPS 代理及 `NO_PROXY` 列表 |
+| `--allowed-base-image-prefix` | — | 可重复，允许 `FROM` 引用的基础镜像前缀白名单 |
 | `--job-ttl` | `1h` | 失败 Job 保留时长 |
-| `--build-cache-claim-name` | `""` | 基础镜像层缓存 PVC 名称 |
+| `--succeeded-job-ttl` | `0s` | 成功 Job 保留时长（`0s` 立即删除） |
+| `--completed-build-ttl` | `0s` | 终态 `ImageBuild` CR 默认自动清理时长（`0s` 不删除） |
+| `--max-concurrent-builds` / `--max-concurrent-builds-per-namespace` | `0` / `0` | 全局与单命名空间最大并发构建数 |
+| `--max-build-timeout` | `4h` | 单构建 `spec.timeout` 覆盖上限 |
+| `--max-build-cpu-limit` / `--max-build-memory-limit` / `--max-build-storage-limit` | `""` | 单构建 `spec.resources` / `spec.storageLimit` 覆盖上限 |
+| `--build-cache-claim-name` / `--build-cache-max-bytes` | `""` / `0` | 基础镜像层缓存 PVC 名称与 LRU 容量上限（字节） |
 | `--build-network-policy` | `false` | 在构建命名空间创建 NetworkPolicy |
 | `--build-allowed-namespace` | — | 可重复，NetworkPolicy 允许出站访问的集群内命名空间（如集群内仓库命名空间） |
 | `--build-denied-cidr` | link-local | 可重复，NetworkPolicy 禁止的出站地址段 |
@@ -167,6 +184,7 @@ EOF
 | `--enable-http2` | `false` | 是否为指标服务启用 HTTP/2 |
 | `--enable-registry-controller` | `false` | 启用可选的 `ImageRegistry` 控制器与自动创建控制器 |
 | `--harbor-url` | `""` | Harbor 基础地址（启用仓库控制器时必填；凭据通过 `HARBOR_USERNAME`/`HARBOR_PASSWORD` 环境变量传入） |
+| `--harbor-ca-file` | `""` | 可选 Harbor API 自定义 PEM Root CA 证书文件路径 |
 | `--harbor-insecure` | `false` | 跳过 Harbor API TLS 证书校验 |
 | `--harbor-allow-insecure-http` | `false` | 允许纯 `http://` Harbor 地址（仅本地测试） |
 | `--harbor-cluster-name` | `""` | 写入 Harbor 项目归属标签与机器人名的集群标识 |

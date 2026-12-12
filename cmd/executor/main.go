@@ -16,11 +16,13 @@ limitations under the License.
 
 // Command imgbuild-executor executes OCI Dockerfile builds in zero-privilege userspace.
 //
-// It has three subcommands that run as separate containers of one build pod:
+// It has isolated subcommands that run as separate containers of one build pod:
 //
-//	clone  fetches the git build context without credentials
-//	build  executes the Dockerfile and writes an OCI image layout, never pushing
-//	push   validates the OCI image layout and pushes it to every destination
+//	clone          fetches the git build context (optionally with git-only credentials)
+//	fetch-archive  downloads and extracts a SHA-256 verified HTTPS tar/tar.gz context
+//	build          executes the Dockerfile and writes an OCI image layout, never pushing
+//	push           validates the OCI image layout and pushes it to every destination
+//	index          assembles and pushes a multi-arch OCI Image Index from pushed manifests
 package main
 
 import (
@@ -38,11 +40,13 @@ import (
 	"github.com/scclabs/imgbuild/pkg/netguard"
 )
 
-const usage = `Usage: imgbuild-executor <clone|build|push> [flags]
+const usage = `Usage: imgbuild-executor <clone|fetch-archive|build|push|index> [flags]
 
-  clone  Shallow-clone one revision of an https git repository
-  build  Build a Dockerfile into an OCI image layout
-  push   Push an OCI image layout to registries
+  clone          Clone one revision of an https git repository
+  fetch-archive  Download and extract a SHA-256 verified https archive
+  build          Build a Dockerfile into an OCI image layout
+  push           Push an OCI image layout to registries
+  index          Assemble and push a multi-platform OCI Image Index
 
 Run "imgbuild-executor <command> -h" for the flags of a command.
 `
@@ -77,14 +81,22 @@ func (f *prootNoSeccompFlag) IsBoolFlag() bool {
 type networkFlags struct {
 	allowHosts stringList
 	allowCIDRs stringList
+	caFile     string
+	httpProxy  string
+	httpsProxy string
+	noProxy    string
 }
 
 func (n *networkFlags) register(fs *flag.FlagSet) {
 	fs.Var(&n.allowHosts, "allow-host", "Host that may resolve to a private address (repeatable)")
 	fs.Var(&n.allowCIDRs, "allow-cidr", "CIDR that is always reachable (repeatable)")
+	fs.StringVar(&n.caFile, "ca-file", "", "Optional PEM CA certificate bundle path")
+	fs.StringVar(&n.httpProxy, "http-proxy", "", "Optional HTTP proxy URL")
+	fs.StringVar(&n.httpsProxy, "https-proxy", "", "Optional HTTPS proxy URL")
+	fs.StringVar(&n.noProxy, "no-proxy", "", "Optional comma-separated NO_PROXY list")
 }
 
-// registryFlags are the registry flags shared by build and push.
+// registryFlags are the registry flags shared by build, push, and index.
 type registryFlags struct {
 	networkFlags
 	insecure stringList
@@ -123,6 +135,10 @@ func (r *registryFlags) options() (executor.RegistryOptions, error) {
 		AuthDirs:           r.authDirs,
 		AllowedHosts:       r.allowHosts,
 		AllowedCIDRs:       cidrs,
+		CAFile:             r.caFile,
+		HTTPProxy:          r.httpProxy,
+		HTTPSProxy:         r.httpsProxy,
+		NoProxy:            r.noProxy,
 	}, nil
 }
 
@@ -130,15 +146,37 @@ func newFlagSet(name string) *flag.FlagSet {
 	return flag.NewFlagSet("imgbuild-executor "+name, flag.ContinueOnError)
 }
 
+func parseKVList(flagName string, raw []string) (map[string]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]string, len(raw))
+	for _, kv := range raw {
+		k, v, ok := strings.Cut(kv, "=")
+		k = strings.TrimSpace(k)
+		if !ok || k == "" {
+			return nil, fmt.Errorf("invalid --%s %q: expected K=V", flagName, kv)
+		}
+		out[k] = v
+	}
+	return out, nil
+}
+
 func parseClone(args []string) (executor.CloneOptions, error) {
 	fs := newFlagSet("clone")
 	var (
-		o   executor.CloneOptions
-		net networkFlags
+		o     executor.CloneOptions
+		net   networkFlags
+		depth = 1
 	)
 	fs.StringVar(&o.URL, "url", "", "https git repository URL (required)")
 	fs.StringVar(&o.Revision, "revision", "HEAD", "Branch, tag or commit to fetch")
 	fs.StringVar(&o.Dest, "dest", "", "Directory to clone into (required)")
+	fs.StringVar(&o.AuthDir, "auth-dir", "", "Optional read-only directory containing git credentials")
+	fs.IntVar(&depth, "depth", 1, "Shallow clone depth (0 fetches full history)")
+	fs.BoolVar(&o.Submodules, "submodules", false, "Checkout HTTPS git submodules validated by netguard")
+	fs.StringVar(&o.MetaDir, "meta-dir", "", "Optional directory to write commit.txt and source.txt")
+	fs.StringVar(&o.TerminationLog, "termination-log", "", "Optional file to write resolved commit SHA")
 	net.register(fs)
 	if err := fs.Parse(args); err != nil {
 		return o, err
@@ -149,22 +187,80 @@ func parseClone(args []string) (executor.CloneOptions, error) {
 	if strings.TrimSpace(o.URL) == "" || strings.TrimSpace(o.Dest) == "" {
 		return o, errors.New("--url and --dest are required")
 	}
+	if depth < 0 {
+		return o, fmt.Errorf("invalid --depth %d: must be >= 0", depth)
+	}
+	if depth == 0 {
+		o.FullHistory = true
+	} else {
+		o.Depth = depth
+	}
 	cidrs, err := netguard.ParseCIDRs(net.allowCIDRs)
 	if err != nil {
 		return o, err
 	}
 	o.AllowedHosts = net.allowHosts
 	o.AllowedCIDRs = cidrs
+	o.CAFile = net.caFile
+	o.HTTPProxy = net.httpProxy
+	o.HTTPSProxy = net.httpsProxy
+	o.NoProxy = net.noProxy
+	return o, nil
+}
+
+func parseFetchArchive(args []string) (executor.ArchiveOptions, error) {
+	fs := newFlagSet("fetch-archive")
+	var (
+		o   executor.ArchiveOptions
+		net networkFlags
+	)
+	fs.StringVar(&o.URL, "url", "", "https tar/tar.gz archive URL (required)")
+	fs.StringVar(&o.SHA256, "sha256", "", "Expected lowercase hex SHA-256 digest (required)")
+	fs.StringVar(&o.Dest, "dest", "", "Directory to extract into (required)")
+	fs.StringVar(&o.AuthDir, "auth-dir", "", "Optional read-only directory containing archive auth credentials")
+	fs.IntVar(&o.StripComponents, "strip-components", 0, "Leading path components to strip on extraction")
+	fs.StringVar(&o.MetaDir, "meta-dir", "", "Optional directory to write source.txt")
+	fs.Int64Var(&o.MaxDownloadBytes, "max-download-bytes", executor.DefaultMaxDownloadBytes,
+		"Maximum size of archive download")
+	fs.DurationVar(&o.DownloadTimeout, "download-timeout", executor.DefaultDownloadTimeout,
+		"Timeout of archive download")
+	net.register(fs)
+	if err := fs.Parse(args); err != nil {
+		return o, err
+	}
+	if fs.NArg() > 0 {
+		return o, fmt.Errorf("unexpected arguments: %v", fs.Args())
+	}
+	if strings.TrimSpace(o.URL) == "" || strings.TrimSpace(o.SHA256) == "" || strings.TrimSpace(o.Dest) == "" {
+		return o, errors.New("--url, --sha256 and --dest are required")
+	}
+	cidrs, err := netguard.ParseCIDRs(net.allowCIDRs)
+	if err != nil {
+		return o, err
+	}
+	o.AllowedHosts = net.allowHosts
+	o.AllowedCIDRs = cidrs
+	o.CAFile = net.caFile
+	o.HTTPProxy = net.httpProxy
+	o.HTTPSProxy = net.httpsProxy
+	o.NoProxy = net.noProxy
 	return o, nil
 }
 
 func parseBuild(args []string) (executor.Options, error) {
 	fs := newFlagSet("build")
 	var (
-		o              executor.Options
-		reg            registryFlags
-		buildArgs      stringList
-		prootNoSeccomp = prootNoSeccompFlag(executor.PRootNoSeccompAuto)
+		o                 executor.Options
+		reg               registryFlags
+		buildArgs         stringList
+		labels            stringList
+		annotations       stringList
+		allowedBasePrefix stringList
+		secrets           stringList
+		cacheFrom         stringList
+		platformStr       string
+		cacheMaxBytes     int64
+		prootNoSeccomp    = prootNoSeccompFlag(executor.PRootNoSeccompAuto)
 	)
 	fs.StringVar(&o.ContextDir, "context", "", "Build context directory (required)")
 	fs.StringVar(&o.DockerfilePath, "dockerfile", "", "Full path to Dockerfile (required)")
@@ -173,7 +269,18 @@ func parseBuild(args []string) (executor.Options, error) {
 		"Scratch directory for unpacking rootfs and layers")
 	reg.register(fs)
 	fs.Var(&buildArgs, "build-arg", "Build argument K=V; a bare K reads the environment (repeatable)")
+	fs.StringVar(&o.Target, "target", "", "Optional multi-stage Dockerfile target stage")
+	fs.Var(&labels, "label", "OCI image config label K=V (repeatable)")
+	fs.Var(&annotations, "annotation", "OCI image manifest annotation K=V (repeatable)")
+	fs.StringVar(&platformStr, "platform", "", "Target OCI platform such as linux/amd64 or linux/arm64")
+	fs.Var(&allowedBasePrefix, "allowed-base-image-prefix", "Allowed FROM base image prefix (repeatable)")
+	fs.Var(&secrets, "secret", "Read-only build secret binding id=path for RUN --mount=type=secret (repeatable)")
+	fs.Var(&cacheFrom, "cache-from", "Remote OCI layer cache reference to consult (repeatable)")
+	fs.BoolVar(&o.WriteCacheMetadata, "write-cache-metadata", false,
+		"Write imgbuild-cache.json into OCI layout for push --cache-to")
+	fs.StringVar(&o.MetaDir, "meta-dir", "", "Optional metadata directory written by clone")
 	fs.StringVar(&o.CacheDir, "cache-dir", "", "Directory caching pulled layers")
+	fs.Int64Var(&cacheMaxBytes, "cache-max-bytes", 0, "Maximum bytes for --cache-dir LRU eviction (0 disables)")
 	fs.Int64Var(&o.MaxDownloadBytes, "max-download-bytes", executor.DefaultMaxDownloadBytes,
 		"Maximum size of one ADD <url> download")
 	fs.DurationVar(&o.DownloadTimeout, "download-timeout", executor.DefaultDownloadTimeout,
@@ -197,8 +304,18 @@ func parseBuild(args []string) (executor.Options, error) {
 		return o, err
 	}
 	ro.CacheDir = o.CacheDir
+	ro.CacheMaxBytes = cacheMaxBytes
+	if strings.TrimSpace(platformStr) != "" {
+		plat, perr := executor.ParsePlatform(platformStr)
+		if perr != nil {
+			return o, perr
+		}
+		ro.Platform = plat
+	}
 	o.RegistryOptions = ro
 	o.PRootNoSeccomp = string(prootNoSeccomp)
+	o.AllowedBaseImagePrefixes = allowedBasePrefix
+	o.CacheFrom = cacheFrom
 	if len(buildArgs) > 0 {
 		o.BuildArgs = make(map[string]string, len(buildArgs))
 		for _, kv := range buildArgs {
@@ -216,6 +333,15 @@ func parseBuild(args []string) (executor.Options, error) {
 			}
 			o.BuildArgs[k] = v
 		}
+	}
+	if o.Labels, err = parseKVList("label", labels); err != nil {
+		return o, err
+	}
+	if o.Annotations, err = parseKVList("annotation", annotations); err != nil {
+		return o, err
+	}
+	if o.SecretFiles, err = parseKVList("secret", secrets); err != nil {
+		return o, err
 	}
 	if err := o.Validate(); err != nil {
 		return o, err
@@ -235,6 +361,7 @@ func parsePush(args []string) (executor.PushOptions, error) {
 	fs.Var(&dst, "destination", "Full OCI image reference to push (repeatable, >=1 required)")
 	fs.StringVar(&o.TerminationLog, "termination-log", executor.DefaultTerminationLog,
 		"Path to write the pushed manifest digest on success")
+	fs.StringVar(&o.CacheTo, "cache-to", "", "Optional OCI reference to push layer cache metadata to")
 	fs.Var(&pullAuths, "pull-auth-dir",
 		"Directory with pull-only dockerconfigjson files for remote base layers (repeatable)")
 	reg.register(fs)
@@ -257,6 +384,51 @@ func parsePush(args []string) (executor.PushOptions, error) {
 	return o, nil
 }
 
+func parseIndex(args []string) (executor.IndexOptions, error) {
+	fs := newFlagSet("index")
+	var (
+		o         executor.IndexOptions
+		reg       registryFlags
+		dst       stringList
+		manifests stringList
+	)
+	fs.Var(&manifests, "manifest", "Platform manifest mapping <os>/<arch>[/<variant>]=<ref> (repeatable)")
+	fs.Var(&dst, "destination", "Full OCI image index reference to push (repeatable, >=1 required)")
+	fs.StringVar(&o.TerminationLog, "termination-log", executor.DefaultTerminationLog,
+		"Path to write the pushed index digest on success")
+	reg.register(fs)
+	if err := fs.Parse(args); err != nil {
+		return o, err
+	}
+	if fs.NArg() > 0 {
+		return o, fmt.Errorf("unexpected arguments: %v", fs.Args())
+	}
+	ro, err := reg.options()
+	if err != nil {
+		return o, err
+	}
+	o.RegistryOptions = ro
+	o.Destinations = dst
+	for _, m := range manifests {
+		platRaw, ref, ok := strings.Cut(m, "=")
+		if !ok || strings.TrimSpace(platRaw) == "" || strings.TrimSpace(ref) == "" {
+			return o, fmt.Errorf("invalid --manifest %q: expected <platform>=<ref>", m)
+		}
+		plat, perr := executor.ParsePlatform(platRaw)
+		if perr != nil {
+			return o, perr
+		}
+		o.Manifests = append(o.Manifests, executor.PlatformManifestRef{
+			Platform:  plat,
+			Reference: strings.TrimSpace(ref),
+		})
+	}
+	if err := o.Validate(); err != nil {
+		return o, err
+	}
+	return o, nil
+}
+
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
 		return fmt.Errorf("missing subcommand; %s", strings.TrimSpace(usage))
@@ -272,6 +444,22 @@ func run(ctx context.Context, args []string) error {
 			return err
 		}
 		log.Printf("Cloned repository url=%s revision=%s dest=%s", o.URL, o.Revision, o.Dest)
+		return nil
+	case "git-askpass":
+		prompt := ""
+		if len(rest) > 0 {
+			prompt = rest[0]
+		}
+		return executor.RunGitAskPass(prompt, os.Stdout)
+	case "fetch-archive":
+		o, err := parseFetchArchive(rest)
+		if err != nil {
+			return err
+		}
+		if err := executor.FetchArchive(ctx, o); err != nil {
+			return err
+		}
+		log.Printf("Fetched archive url=%s dest=%s", o.URL, o.Dest)
 		return nil
 	case "build":
 		o, err := parseBuild(rest)
@@ -290,6 +478,13 @@ func run(ctx context.Context, args []string) error {
 			return err
 		}
 		_, err = executor.Push(ctx, o)
+		return err
+	case "index":
+		o, err := parseIndex(rest)
+		if err != nil {
+			return err
+		}
+		_, err = executor.PushIndex(ctx, o)
 		return err
 	case "-h", "--help", "help":
 		fmt.Fprint(os.Stderr, usage)

@@ -17,11 +17,15 @@ import (
 	"unicode/utf8"
 
 	"github.com/scclabs/imgbuild/pkg/httpclient"
+	"github.com/scclabs/imgbuild/pkg/netguard"
 	"github.com/scclabs/imgbuild/pkg/registry"
 )
 
-// Compile-time check that *Client implements registry.Provider directly.
-var _ registry.Provider = (*Client)(nil)
+// Compile-time checks that *Client implements registry.Provider and registry.ProjectPolicyProvider.
+var (
+	_ registry.Provider              = (*Client)(nil)
+	_ registry.ProjectPolicyProvider = (*Client)(nil)
+)
 
 const (
 	// DefaultProjectPrefix prefixes Harbor projects created for namespaces.
@@ -135,6 +139,10 @@ func NewClientWithOptions(cfg Config, opts Options) (*Client, error) {
 		cp.CheckRedirect = refuseRedirect
 		hc = &cp
 	} else {
+		rootCAs, cerr := netguard.LoadRootCAs(cfg.CAFile)
+		if cerr != nil {
+			return nil, fmt.Errorf("load harbor CA file: %w", cerr)
+		}
 		hc = httpclient.NewSafeClient(httpclient.Options{
 			Timeout:               defaultHTTPTimeout,
 			MaxIdleConns:          defaultIdleConns,
@@ -142,6 +150,7 @@ func NewClientWithOptions(cfg Config, opts Options) (*Client, error) {
 			MaxConnsPerHost:       defaultHostConns,
 			MaxResponseBytes:      httpclient.DefaultMaxResponseBytes,
 			InsecureSkipTLSVerify: cfg.Insecure,
+			RootCAs:               rootCAs,
 		})
 		// Harbor surfaces a typed error instead of the generic 3xx response so
 		// callers can distinguish a redirect attempt from an upstream failure.

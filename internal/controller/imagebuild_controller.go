@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -27,6 +28,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
@@ -42,11 +44,12 @@ import (
 
 	v1 "github.com/scclabs/imgbuild/api/v1alpha1"
 	"github.com/scclabs/imgbuild/pkg/imagebuild"
+	"github.com/scclabs/imgbuild/pkg/metrics"
 	"github.com/scclabs/imgbuild/pkg/naming"
 )
 
 const (
-	// waitInterval is the initial retry interval while a build waits for its registry credentials.
+	// waitInterval is the initial retry interval while a build waits for credentials or a concurrency slot.
 	waitInterval = 10 * time.Second
 	// maxWaitInterval caps the exponential backoff for missing registry credentials.
 	maxWaitInterval = 5 * time.Minute
@@ -61,6 +64,7 @@ const (
 	maxMessageBytes = 2048
 	// DefaultMaxConcurrentReconciles is the default worker concurrency for ImageBuildReconciler.
 	DefaultMaxConcurrentReconciles = 32
+	reasonBuildFailed              = "BuildFailed"
 )
 
 // ImageBuildReconciler builds the images of ImageBuilds with a Job in the
@@ -84,7 +88,7 @@ type ImageBuildReconciler struct {
 	ShardTotal int
 }
 
-// +kubebuilder:rbac:groups=imgbuild.scclabs.dev,resources=imagebuilds,verbs=get;list;watch;patch
+// +kubebuilder:rbac:groups=imgbuild.scclabs.dev,resources=imagebuilds,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups=imgbuild.scclabs.dev,resources=imagebuilds/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=imgbuild.scclabs.dev,resources=imagebuilds/finalizers,verbs=update
 // +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch;create;delete
@@ -106,14 +110,14 @@ func (r *ImageBuildReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		if !controllerutil.ContainsFinalizer(b, naming.FinalizerImageBuild) {
 			return ctrl.Result{}, nil
 		}
-		// The Job lives in another namespace, so the finalizer deletes it.
-		if err := r.deleteJob(ctx, b.Name, bns); err != nil {
+		// Jobs live in another namespace, so the finalizer deletes them.
+		if err := r.deleteAllBuildJobs(ctx, b.Name, bns); err != nil {
 			return ctrl.Result{}, err
 		}
 		return ctrl.Result{}, r.patchFinalizer(ctx, b, false)
 	}
 	if isTerminalPhase(b.Status.Phase) {
-		return ctrl.Result{}, r.collectJob(ctx, b, bns)
+		return r.reconcileTerminal(ctx, b, bns)
 	}
 	if !controllerutil.ContainsFinalizer(b, naming.FinalizerImageBuild) {
 		if err := r.patchFinalizer(ctx, b, true); err != nil {
@@ -122,7 +126,17 @@ func (r *ImageBuildReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	}
 
 	origStatus := b.Status.DeepCopy()
-	res, err := r.reconcileBuild(ctx, b, bns)
+	b.Status.ObservedGeneration = b.Generation
+
+	var (
+		res ctrl.Result
+		err error
+	)
+	if b.Annotations[naming.AnnotationCancel] == labelTrue {
+		err = r.cancelBuild(ctx, b, bns)
+	} else {
+		res, err = r.reconcileBuild(ctx, b, bns)
+	}
 	if err != nil {
 		return res, err
 	}
@@ -135,12 +149,78 @@ func (r *ImageBuildReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		if b.Status.Phase != origStatus.Phase {
 			log.Info("Image build changed phase", "imagebuild", b.Name, "phase", b.Status.Phase)
 			r.recordPhase(b)
+			if isTerminalPhase(b.Status.Phase) {
+				r.recordTerminalMetrics(b)
+			}
 		}
 	}
 	if isTerminalPhase(b.Status.Phase) {
-		return res, r.collectJob(ctx, b, bns)
+		termRes, termErr := r.reconcileTerminal(ctx, b, bns)
+		if termErr != nil {
+			return termRes, termErr
+		}
+		return mergeRequeue(res, termRes), nil
 	}
 	return res, nil
+}
+
+func (r *ImageBuildReconciler) cancelBuild(ctx context.Context, b *v1.ImageBuild, bns string) error {
+	if err := r.deleteAllBuildJobs(ctx, b.Name, bns); err != nil {
+		return err
+	}
+	now := metav1.Now()
+	b.Status.CompletionTime = &now
+	failBuildWithReason(b, "Cancelled", "build cancelled via annotation")
+	return nil
+}
+
+func (r *ImageBuildReconciler) reconcileTerminal(ctx context.Context, b *v1.ImageBuild, bns string) (ctrl.Result, error) {
+	jobRes, err := r.collectJob(ctx, b, bns)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	ttlRes, err := r.collectCompletedCR(ctx, b)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	return mergeRequeue(jobRes, ttlRes), nil
+}
+
+func (r *ImageBuildReconciler) collectCompletedCR(ctx context.Context, b *v1.ImageBuild) (ctrl.Result, error) {
+	var ttl time.Duration
+	if b.Spec.TTLSecondsAfterFinished != nil {
+		ttl = time.Duration(*b.Spec.TTLSecondsAfterFinished) * time.Second
+	} else {
+		ttl = r.Config.CompletedBuildTTL
+	}
+	if ttl <= 0 {
+		return ctrl.Result{}, nil
+	}
+	ref := b.CreationTimestamp.Time
+	if b.Status.CompletionTime != nil && !b.Status.CompletionTime.IsZero() {
+		ref = b.Status.CompletionTime.Time
+	}
+	if ref.IsZero() {
+		return ctrl.Result{}, nil
+	}
+	remain := time.Until(ref.Add(ttl))
+	if remain > 0 {
+		return ctrl.Result{RequeueAfter: remain}, nil
+	}
+	return ctrl.Result{}, client.IgnoreNotFound(r.Delete(ctx, b))
+}
+
+func mergeRequeue(a, b ctrl.Result) ctrl.Result {
+	switch {
+	case a.RequeueAfter <= 0:
+		return b
+	case b.RequeueAfter <= 0:
+		return a
+	case a.RequeueAfter < b.RequeueAfter:
+		return a
+	default:
+		return b
+	}
 }
 
 func isTerminalPhase(p v1.ImageBuildPhase) bool {
@@ -159,49 +239,44 @@ func (r *ImageBuildReconciler) patchFinalizer(ctx context.Context, b *v1.ImageBu
 	return client.IgnoreNotFound(r.Patch(ctx, b, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})))
 }
 
-// collectJob deletes the Job, and with it the pod, of a successful build once
-// its result is in the status, and then removes the finalizer so finished
-// builds can be deleted without operator intervention. Failed Jobs stay until
-// their TTL so their logs can be read, and so does any Job of a build annotated
-// to retain it.
-func (r *ImageBuildReconciler) collectJob(ctx context.Context, b *v1.ImageBuild, bns string) error {
+// collectJob deletes the Job(s), and with them the pods, of a successful build
+// once its result is in the status (or after SucceededJobTTL when configured),
+// and then removes the finalizer so finished builds can be deleted without
+// operator intervention. Failed Jobs stay until their TTL so logs can be read.
+func (r *ImageBuildReconciler) collectJob(ctx context.Context, b *v1.ImageBuild, bns string) (ctrl.Result, error) {
 	if b.Status.Phase != v1.ImageBuildSucceeded || b.Annotations[naming.AnnotationRetainJob] == labelTrue {
-		return nil
+		return ctrl.Result{}, nil
 	}
-	job := &batchv1.Job{}
-	err := r.Get(ctx, types.NamespacedName{Namespace: bns, Name: b.Name}, job)
-	switch {
-	case err == nil:
-		if job.DeletionTimestamp.IsZero() {
-			if err := r.deleteJob(ctx, b.Name, bns); err != nil {
-				return err
-			}
+	if r.Config.SucceededJobTTL > 0 && b.Status.CompletionTime != nil && !b.Status.CompletionTime.IsZero() {
+		if remain := time.Until(b.Status.CompletionTime.Add(r.Config.SucceededJobTTL)); remain > 0 {
+			return ctrl.Result{RequeueAfter: remain}, nil
 		}
-	case !apierrors.IsNotFound(err):
-		return err
+	}
+	if err := r.deleteAllBuildJobs(ctx, b.Name, bns); err != nil {
+		return ctrl.Result{}, err
 	}
 	if controllerutil.ContainsFinalizer(b, naming.FinalizerImageBuild) {
-		return r.patchFinalizer(ctx, b, false)
+		return ctrl.Result{}, r.patchFinalizer(ctx, b, false)
 	}
-	return nil
+	return ctrl.Result{}, nil
 }
 
 // reconcileBuild starts the Job of the build once and then maps its state to the status.
 func (r *ImageBuildReconciler) reconcileBuild(ctx context.Context, b *v1.ImageBuild, bns string) (ctrl.Result, error) {
 	if naming.IsBuildNamespace(b.Namespace) {
-		failBuild(b, "ImageBuild cannot run inside a build namespace")
+		failBuildWithReason(b, "InvalidNamespace", "ImageBuild cannot run inside a build namespace")
 		return ctrl.Result{}, nil
 	}
 	if r.Config.EffectiveRegistry(b.Spec.Destination) == "" {
-		failBuild(b, "the operator has no image registry configured")
+		failBuildWithReason(b, "RegistryUnconfigured", "the operator has no image registry configured")
 		return ctrl.Result{}, nil
 	}
 	if err := r.Config.Validate(); err != nil {
-		failBuild(b, err.Error())
+		failBuildWithReason(b, "InvalidConfig", err.Error())
 		return ctrl.Result{}, nil
 	}
-	if err := imagebuild.Validate(b.Name, b.Spec); err != nil {
-		failBuild(b, err.Error())
+	if err := imagebuild.ValidateWithConfig(b.Name, b.Spec, r.Config); err != nil {
+		failBuildWithReason(b, "ValidationFailed", err.Error())
 		return ctrl.Result{}, nil
 	}
 	opts := imagebuild.Options{
@@ -211,12 +286,16 @@ func (r *ImageBuildReconciler) reconcileBuild(ctx context.Context, b *v1.ImageBu
 		Config:          r.Config,
 	}
 
+	if len(b.Spec.Platforms) > 1 {
+		return r.reconcileMultiArchBuild(ctx, b, bns, opts)
+	}
+
 	job := &batchv1.Job{}
 	err := r.Get(ctx, types.NamespacedName{Namespace: bns, Name: b.Name}, job)
 	switch {
 	case apierrors.IsNotFound(err) && b.Status.Phase == v1.ImageBuildRunning:
 		// The build namespace or its Job was removed under a running build.
-		failBuild(b, "the build objects were removed")
+		failBuildWithReason(b, "JobRemoved", "the build objects were removed")
 		return ctrl.Result{}, nil
 	case apierrors.IsNotFound(err):
 		return r.startBuild(ctx, b, opts)
@@ -226,34 +305,101 @@ func (r *ImageBuildReconciler) reconcileBuild(ctx context.Context, b *v1.ImageBu
 	return r.observeBuild(ctx, b, job, opts), nil
 }
 
-// startBuild prepares the build namespace and creates the Job. It waits while
-// the push credentials are not in the build namespace.
-func (r *ImageBuildReconciler) startBuild(ctx context.Context, b *v1.ImageBuild, opts imagebuild.Options) (ctrl.Result, error) {
-	bns := opts.Namespace()
+// prepareBuildPrerequisites ensures the build namespace, validates required Secrets,
+// checks concurrency caps, and returns resolved push/pull Secret names.
+func (r *ImageBuildReconciler) prepareBuildPrerequisites(
+	ctx context.Context,
+	b *v1.ImageBuild,
+	bns string,
+) (pushName string, pulls []string, waitRes *ctrl.Result, err error) {
 	if err := r.ensureBuildNamespace(ctx, b.Namespace, bns); err != nil {
-		return ctrl.Result{}, err
+		return "", nil, nil, err
 	}
-	pushName := strings.TrimSpace(b.Spec.Destination.CredentialsSecretRef)
+	pushName = strings.TrimSpace(b.Spec.Destination.CredentialsSecretRef)
 	if pushName == "" {
 		pushName = naming.DefaultPushSecretName
 	}
 	found, err := r.pushSecretReady(ctx, bns, pushName)
 	if err != nil {
-		return ctrl.Result{}, err
+		return "", nil, nil, err
 	}
 	if !found {
-		return waitBuild(b, "waiting for the push Secret "+pushName+" of type "+
-			string(corev1.SecretTypeDockerConfigJson)+" in namespace "+bns)
+		msg := "waiting for the push Secret " + pushName + " of type " +
+			string(corev1.SecretTypeDockerConfigJson) + " in namespace " + bns
+		setBuildCondition(&b.Status.Conditions, b.Generation, v1.ConditionCredentialsReady,
+			metav1.ConditionFalse, "MissingPushSecret", msg)
+		res := waitBuild(b, msg)
+		return "", nil, &res, nil
 	}
-	pulls, err := r.pullSecretNames(ctx, bns, pushName)
+	if srcSec := sourceCredentialsSecretRef(b.Spec.Source); srcSec != "" {
+		ok, serr := r.sourceSecretReady(ctx, bns, srcSec)
+		if serr != nil {
+			return "", nil, nil, serr
+		}
+		if !ok {
+			msg := "waiting for the source credentials Secret " + srcSec +
+				" (with password or token key) in namespace " + bns
+			setBuildCondition(&b.Status.Conditions, b.Generation, v1.ConditionCredentialsReady,
+				metav1.ConditionFalse, "MissingSourceSecret", msg)
+			res := waitBuild(b, msg)
+			return "", nil, &res, nil
+		}
+	}
+	if b.Spec.Build != nil && len(b.Spec.Build.Secrets) > 0 {
+		waitMsg, failMsg, berr := r.checkBuildSecrets(ctx, bns, pushName, b.Spec.Build.Secrets)
+		if berr != nil {
+			return "", nil, nil, berr
+		}
+		if failMsg != "" {
+			failBuildWithReason(b, "InvalidBuildSecret", failMsg)
+			res := ctrl.Result{}
+			return "", nil, &res, nil
+		}
+		if waitMsg != "" {
+			setBuildCondition(&b.Status.Conditions, b.Generation, v1.ConditionCredentialsReady,
+				metav1.ConditionFalse, "MissingBuildSecret", waitMsg)
+			res := waitBuild(b, waitMsg)
+			return "", nil, &res, nil
+		}
+	}
+	setBuildCondition(&b.Status.Conditions, b.Generation, v1.ConditionCredentialsReady,
+		metav1.ConditionTrue, "Ready", "all required credentials are ready")
+
+	if blocked, msg, cerr := r.concurrencyLimitReached(ctx, bns, b.Name); cerr != nil {
+		return "", nil, nil, cerr
+	} else if blocked {
+		setBuildCondition(&b.Status.Conditions, b.Generation, v1.ConditionQueued,
+			metav1.ConditionTrue, "ConcurrencyLimitReached", msg)
+		b.Status.Phase = v1.ImageBuildPending
+		b.Status.Message = msg
+		res := ctrl.Result{RequeueAfter: waitInterval}
+		return "", nil, &res, nil
+	}
+	setBuildCondition(&b.Status.Conditions, b.Generation, v1.ConditionQueued,
+		metav1.ConditionFalse, "Scheduled", "build slot acquired")
+
+	pulls, err = r.pullSecretNames(ctx, bns, pushName)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	return pushName, pulls, nil, nil
+}
+
+// startBuild prepares the build namespace and creates the Job.
+func (r *ImageBuildReconciler) startBuild(ctx context.Context, b *v1.ImageBuild, opts imagebuild.Options) (ctrl.Result, error) {
+	bns := opts.Namespace()
+	pushName, pulls, waitRes, err := r.prepareBuildPrerequisites(ctx, b, bns)
 	if err != nil {
 		return ctrl.Result{}, err
+	}
+	if waitRes != nil {
+		return *waitRes, nil
 	}
 	opts.PushSecretName = pushName
 	opts.PullSecretNames = pulls
 	job, err := imagebuild.Job(opts)
 	if err != nil {
-		failBuild(b, err.Error())
+		failBuildWithReason(b, "RenderFailed", err.Error())
 		return ctrl.Result{}, nil
 	}
 	if err := r.Create(ctx, job); err != nil && !apierrors.IsAlreadyExists(err) {
@@ -262,7 +408,19 @@ func (r *ImageBuildReconciler) startBuild(ctx context.Context, b *v1.ImageBuild,
 	b.Status.Phase = v1.ImageBuildPending
 	b.Status.Message = ""
 	b.Status.Images = nil
+	setBuildCondition(&b.Status.Conditions, b.Generation, v1.ConditionReady,
+		metav1.ConditionFalse, "Pending", "build job created")
 	return ctrl.Result{}, nil
+}
+
+func sourceCredentialsSecretRef(src v1.ImageBuildSource) string {
+	if src.Git != nil {
+		return strings.TrimSpace(src.Git.CredentialsSecretRef)
+	}
+	if src.Archive != nil {
+		return strings.TrimSpace(src.Archive.CredentialsSecretRef)
+	}
+	return ""
 }
 
 // pushSecretReady reports whether the named dockerconfigjson Secret is in the build namespace.
@@ -276,6 +434,89 @@ func (r *ImageBuildReconciler) pushSecretReady(ctx context.Context, bns, name st
 		return false, err
 	}
 	return s.Type == corev1.SecretTypeDockerConfigJson && len(s.Data[corev1.DockerConfigJsonKey]) > 0, nil
+}
+
+func (r *ImageBuildReconciler) sourceSecretReady(ctx context.Context, bns, name string) (bool, error) {
+	s := &corev1.Secret{}
+	err := r.APIReader.Get(ctx, types.NamespacedName{Namespace: bns, Name: name}, s)
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return len(s.Data["password"]) > 0 || len(s.Data["token"]) > 0, nil
+}
+
+func (r *ImageBuildReconciler) checkBuildSecrets(
+	ctx context.Context,
+	bns, pushName string,
+	refs []v1.ImageBuildSecretRef,
+) (waitMsg, failMsg string, err error) {
+	for _, ref := range refs {
+		if ref.SecretName == pushName || ref.SecretName == naming.DefaultPushSecretName {
+			return "", fmt.Sprintf("build secret %q cannot reference the push Secret", ref.SecretName), nil
+		}
+		s := &corev1.Secret{}
+		gerr := r.APIReader.Get(ctx, types.NamespacedName{Namespace: bns, Name: ref.SecretName}, s)
+		if apierrors.IsNotFound(gerr) {
+			return fmt.Sprintf("waiting for build Secret %s in namespace %s", ref.SecretName, bns), "", nil
+		}
+		if gerr != nil {
+			return "", "", gerr
+		}
+		if s.Labels[naming.LabelBuildSecret] != labelTrue {
+			return "", fmt.Sprintf("build Secret %s in namespace %s must carry label %s=true",
+				ref.SecretName, bns, naming.LabelBuildSecret), nil
+		}
+		key := strings.TrimSpace(ref.Key)
+		if key == "" {
+			key = ref.ID
+		}
+		if _, ok := s.Data[key]; !ok {
+			return fmt.Sprintf("waiting for key %q in build Secret %s/%s", key, bns, ref.SecretName), "", nil
+		}
+	}
+	return "", "", nil
+}
+
+func (r *ImageBuildReconciler) concurrencyLimitReached(ctx context.Context, bns, buildName string) (bool, string, error) {
+	if r.Config.MaxConcurrentBuilds <= 0 && r.Config.MaxConcurrentBuildsPerNamespace <= 0 {
+		return false, "", nil
+	}
+	jobs := &batchv1.JobList{}
+	if err := r.List(ctx, jobs); err != nil {
+		return false, "", err
+	}
+	globalActive := map[string]bool{}
+	nsActive := map[string]bool{}
+	for i := range jobs.Items {
+		j := &jobs.Items[i]
+		bn := j.Labels[naming.LabelImageBuild]
+		if bn == "" || !j.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if jobCondition(j, batchv1.JobComplete) != nil || jobCondition(j, batchv1.JobFailed) != nil || j.Status.Succeeded > 0 {
+			continue
+		}
+		key := j.Namespace + "/" + bn
+		if j.Namespace == bns && bn == buildName {
+			continue
+		}
+		globalActive[key] = true
+		if j.Namespace == bns {
+			nsActive[bn] = true
+		}
+	}
+	if r.Config.MaxConcurrentBuildsPerNamespace > 0 && len(nsActive) >= r.Config.MaxConcurrentBuildsPerNamespace {
+		return true, fmt.Sprintf("queued: namespace active build limit (%d) reached",
+			r.Config.MaxConcurrentBuildsPerNamespace), nil
+	}
+	if r.Config.MaxConcurrentBuilds > 0 && len(globalActive) >= r.Config.MaxConcurrentBuilds {
+		return true, fmt.Sprintf("queued: cluster active build limit (%d) reached",
+			r.Config.MaxConcurrentBuilds), nil
+	}
+	return false, "", nil
 }
 
 // pullSecretNames lists, by metadata only, the pull Secrets of the build namespace.
@@ -298,11 +539,7 @@ func (r *ImageBuildReconciler) pullSecretNames(ctx context.Context, bns, pushNam
 	return names, nil
 }
 
-// ensureBuildNamespace creates the build namespace of a namespace, or fixes its
-// labels. It reads the namespace from the metadata cache, so a build namespace
-// that is already set up costs no API request. Pre-existing namespaces that were
-// not created by imgbuild are never tagged as managed-by imgbuild so GC will
-// never delete them when the source namespace is removed.
+// ensureBuildNamespace creates the build namespace of a namespace, or fixes its labels.
 func (r *ImageBuildReconciler) ensureBuildNamespace(ctx context.Context, source, bns string) error {
 	return ensureManagedBuildNamespace(ctx, r.Client, r.NetworkPolicy, source, bns)
 }
@@ -355,12 +592,20 @@ func ensureManagedBuildNamespace(ctx context.Context, c client.Client, netpol *N
 	return nil
 }
 
-// observeBuild maps the Job, and the pod it ran, to the phase of the build.
+// observeBuild maps the Job, and the pod it ran, to the phase and stage of the build.
 func (r *ImageBuildReconciler) observeBuild(ctx context.Context, b *v1.ImageBuild, job *batchv1.Job, opts imagebuild.Options) ctrl.Result {
 	if job.Status.StartTime != nil {
 		b.Status.StartTime = job.Status.StartTime
 	}
 	pod, _ := r.buildPod(ctx, opts.Namespace(), b.Name)
+	if pod != nil {
+		if commit := extractCloneCommit(pod); commit != "" {
+			b.Status.Commit = commit
+		}
+		if stage := deriveBuildStage(pod); stage != "" {
+			b.Status.Stage = stage
+		}
+	}
 	if c := jobCondition(job, batchv1.JobComplete); c != nil || job.Status.Succeeded > 0 {
 		digest := ""
 		if pod != nil {
@@ -372,12 +617,16 @@ func (r *ImageBuildReconciler) observeBuild(ctx context.Context, b *v1.ImageBuil
 			if t != nil && t.ExitCode == 0 {
 				digest = imagebuild.ParseDigest(t.Message)
 			}
+			observePodStageMetrics(pod)
 		}
 		b.Status.Phase = v1.ImageBuildSucceeded
+		b.Status.Stage = v1.ImageBuildStageCompleted
 		b.Status.Message = ""
 		b.Status.Images = opts.Config.ImageRefsFor(b.Namespace, b.Spec.Destination)
 		b.Status.Digest = digest
 		b.Status.CompletionTime = job.Status.CompletionTime
+		setBuildCondition(&b.Status.Conditions, b.Generation, v1.ConditionReady,
+			metav1.ConditionTrue, "BuildSucceeded", "image built and pushed successfully")
 		return ctrl.Result{}
 	}
 	if c := jobCondition(job, batchv1.JobFailed); c != nil {
@@ -385,28 +634,115 @@ func (r *ImageBuildReconciler) observeBuild(ctx context.Context, b *v1.ImageBuil
 		if msg == "" {
 			msg = c.Reason
 		}
+		reason := reasonBuildFailed
 		if pod != nil {
-			if detail := failureDetail(pod); detail != "" {
+			observePodStageMetrics(pod)
+			if detail, failContainer := failureDetailWithContainer(pod); detail != "" {
 				msg += ", " + detail
+				reason = failureReasonForContainer(failContainer)
 			}
 		}
-		failBuild(b, truncate(msg, maxMessageBytes))
+		if c.Reason == "DeadlineExceeded" {
+			reason = "Timeout"
+		}
+		failBuildWithReason(b, reason, truncate(msg, maxMessageBytes))
 		b.Status.CompletionTime = job.Status.CompletionTime
 		return ctrl.Result{}
 	}
 	if job.Status.Active > 0 {
 		b.Status.Phase = v1.ImageBuildRunning
+		setBuildCondition(&b.Status.Conditions, b.Generation, v1.ConditionReady,
+			metav1.ConditionFalse, "Running", "build pod is running")
 	} else if b.Status.Phase != v1.ImageBuildRunning {
 		b.Status.Phase = v1.ImageBuildPending
 	}
 	b.Status.Message = ""
-	// A pod that cannot start stays pending until the Job times out. Say why meanwhile.
 	if pod != nil {
 		if msg := startProblem(pod); msg != "" {
 			b.Status.Message = msg
 		}
 	}
 	return ctrl.Result{}
+}
+
+func deriveBuildStage(pod *corev1.Pod) v1.ImageBuildStage {
+	if pod == nil {
+		return ""
+	}
+	var last v1.ImageBuildStage
+	for _, s := range allStatuses(pod) {
+		var stage v1.ImageBuildStage
+		switch s.Name {
+		case imagebuild.ContainerClone:
+			stage = v1.ImageBuildStageCloning
+		case imagebuild.ContainerBuild:
+			stage = v1.ImageBuildStageBuilding
+		case imagebuild.ContainerPush:
+			stage = v1.ImageBuildStagePushing
+		case imagebuild.ContainerIndex:
+			stage = v1.ImageBuildStageIndexing
+		default:
+			continue
+		}
+		if s.State.Running != nil {
+			return stage
+		}
+		if s.State.Terminated != nil {
+			last = stage
+		}
+	}
+	return last
+}
+
+func extractCloneCommit(pod *corev1.Pod) string {
+	if t := containerTerminated(pod, imagebuild.ContainerClone); t != nil && t.ExitCode == 0 {
+		return imagebuild.ParseCommit(t.Message)
+	}
+	return ""
+}
+
+func observePodStageMetrics(pod *corev1.Pod) {
+	if pod == nil {
+		return
+	}
+	for _, s := range allStatuses(pod) {
+		t := s.State.Terminated
+		if t == nil || t.StartedAt.IsZero() || t.FinishedAt.IsZero() {
+			continue
+		}
+		if dur := t.FinishedAt.Sub(t.StartedAt.Time); dur > 0 {
+			metrics.ObserveStageDuration(s.Name, dur)
+		}
+	}
+}
+
+func (r *ImageBuildReconciler) recordTerminalMetrics(b *v1.ImageBuild) {
+	reason := "Completed"
+	if c := meta.FindStatusCondition(b.Status.Conditions, v1.ConditionReady); c != nil && c.Reason != "" {
+		reason = c.Reason
+	}
+	var dur time.Duration
+	if b.Status.StartTime != nil && b.Status.CompletionTime != nil {
+		dur = b.Status.CompletionTime.Sub(b.Status.StartTime.Time)
+	} else if !b.CreationTimestamp.IsZero() {
+		dur = time.Since(b.CreationTimestamp.Time)
+	}
+	metrics.ObserveBuildCompleted(string(b.Status.Phase), reason, dur)
+}
+
+func failureReasonForContainer(container string) string {
+	switch container {
+	case imagebuild.ContainerClone:
+		return "CloneFailed"
+	case imagebuild.ContainerBuild:
+		return reasonBuildFailed
+	case imagebuild.ContainerPush:
+		return "PushFailed"
+	case imagebuild.ContainerIndex:
+		return "IndexFailed"
+	default:
+		return reasonBuildFailed
+	}
 }
 
 // completionRefTime picks the most accurate timestamp for when a Job finished
@@ -431,6 +767,11 @@ func completionRefTime(c *batchv1.JobCondition, job *batchv1.Job, b *v1.ImageBui
 // failureDetail names the first container of the pod that failed and quotes
 // the end of its termination message, which falls back to its log.
 func failureDetail(pod *corev1.Pod) string {
+	msg, _ := failureDetailWithContainer(pod)
+	return msg
+}
+
+func failureDetailWithContainer(pod *corev1.Pod) (string, string) {
 	for _, s := range allStatuses(pod) {
 		t := s.State.Terminated
 		if t == nil || t.ExitCode == 0 {
@@ -440,9 +781,9 @@ func failureDetail(pod *corev1.Pod) string {
 		if m := strings.TrimSpace(t.Message); m != "" {
 			msg += ": " + tail(m, maxMessageBytes/2)
 		}
-		return msg
+		return msg, s.Name
 	}
-	return ""
+	return "", ""
 }
 
 func allStatuses(pod *corev1.Pod) []corev1.ContainerStatus {
@@ -473,13 +814,20 @@ func startProblem(pod *corev1.Pod) string {
 
 // buildPod returns the newest pod of the build, or nil when there is none.
 func (r *ImageBuildReconciler) buildPod(ctx context.Context, bns, name string) (*corev1.Pod, error) {
+	return r.jobPod(ctx, bns, name, "")
+}
+
+func (r *ImageBuildReconciler) jobPod(ctx context.Context, bns, buildName, jobName string) (*corev1.Pod, error) {
 	pods := &corev1.PodList{}
-	if err := r.List(ctx, pods, client.MatchingFields{indexPodBuildKey: podBuildKey(bns, name)}); err != nil {
+	if err := r.List(ctx, pods, client.MatchingFields{indexPodBuildKey: podBuildKey(bns, buildName)}); err != nil {
 		return nil, err
 	}
 	var newest *corev1.Pod
 	for i := range pods.Items {
 		p := &pods.Items[i]
+		if jobName != "" && p.Labels["job-name"] != jobName {
+			continue
+		}
 		if newest == nil || p.CreationTimestamp.After(newest.CreationTimestamp.Time) {
 			newest = p
 		}
@@ -497,10 +845,42 @@ func containerTerminated(pod *corev1.Pod, name string) *corev1.ContainerStateTer
 	return nil
 }
 
-// deleteJob deletes the Job of a build together with its pods.
+// deleteJob deletes one Job of a build together with its pods.
 func (r *ImageBuildReconciler) deleteJob(ctx context.Context, name, bns string) error {
 	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: bns}}
 	return client.IgnoreNotFound(r.Delete(ctx, job, client.PropagationPolicy(metav1.DeletePropagationBackground)))
+}
+
+// deleteAllBuildJobs deletes every Job associated with buildName in bns (single or multi-arch).
+// It reads from the local Job cache first so terminal reconciles issue zero writes when no Job exists.
+func (r *ImageBuildReconciler) deleteAllBuildJobs(ctx context.Context, buildName, bns string) error {
+	seen := map[string]bool{}
+	jobs := &batchv1.JobList{}
+	if err := r.List(ctx, jobs, client.InNamespace(bns), client.MatchingLabels{naming.LabelImageBuild: buildName}); err != nil {
+		return err
+	}
+	for i := range jobs.Items {
+		j := &jobs.Items[i]
+		seen[j.Name] = true
+		if !j.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if err := r.deleteJob(ctx, j.Name, bns); err != nil {
+			return err
+		}
+	}
+	if !seen[buildName] {
+		job := &batchv1.Job{}
+		err := r.Get(ctx, types.NamespacedName{Namespace: bns, Name: buildName}, job)
+		if err == nil && job.DeletionTimestamp.IsZero() {
+			if derr := r.deleteJob(ctx, buildName, bns); derr != nil {
+				return derr
+			}
+		} else if err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+	}
+	return nil
 }
 
 func (r *ImageBuildReconciler) recordPhase(b *v1.ImageBuild) {
@@ -526,18 +906,36 @@ func jobCondition(job *batchv1.Job, t batchv1.JobConditionType) *batchv1.JobCond
 	return nil
 }
 
-func failBuild(b *v1.ImageBuild, msg string) {
+func failBuildWithReason(b *v1.ImageBuild, reason, msg string) {
 	b.Status.Phase = v1.ImageBuildFailed
 	b.Status.Message = msg
+	setBuildCondition(&b.Status.Conditions, b.Generation, v1.ConditionReady, metav1.ConditionFalse, reason, msg)
+}
+
+func setBuildCondition(
+	conds *[]metav1.Condition,
+	gen int64,
+	condType string,
+	status metav1.ConditionStatus,
+	reason, msg string,
+) {
+	meta.SetStatusCondition(conds, metav1.Condition{
+		Type:               condType,
+		Status:             status,
+		ObservedGeneration: gen,
+		Reason:             reason,
+		Message:            truncate(msg, maxMessageBytes),
+	})
 }
 
 // waitBuild keeps the build pending and checks again with exponential backoff
 // based on the build's age so missing Secrets across thousands of namespaces
 // do not hammer the API server.
-func waitBuild(b *v1.ImageBuild, msg string) (ctrl.Result, error) {
+func waitBuild(b *v1.ImageBuild, msg string) ctrl.Result {
 	b.Status.Phase = v1.ImageBuildPending
 	b.Status.Message = msg
-	return ctrl.Result{RequeueAfter: waitBackoff(b.CreationTimestamp.Time)}, nil
+	setBuildCondition(&b.Status.Conditions, b.Generation, v1.ConditionReady, metav1.ConditionFalse, "Waiting", msg)
+	return ctrl.Result{RequeueAfter: waitBackoff(b.CreationTimestamp.Time)}
 }
 
 func waitBackoff(created time.Time) time.Duration {

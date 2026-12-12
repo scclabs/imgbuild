@@ -199,7 +199,10 @@ func imageBuildPredicate() predicate.Predicate {
 			if e.ObjectOld.GetDeletionTimestamp().IsZero() && !e.ObjectNew.GetDeletionTimestamp().IsZero() {
 				return true
 			}
-			return e.ObjectOld.GetAnnotations()[naming.AnnotationRetainJob] != e.ObjectNew.GetAnnotations()[naming.AnnotationRetainJob]
+			oldAnn := e.ObjectOld.GetAnnotations()
+			newAnn := e.ObjectNew.GetAnnotations()
+			return oldAnn[naming.AnnotationRetainJob] != newAnn[naming.AnnotationRetainJob] ||
+				oldAnn[naming.AnnotationCancel] != newAnn[naming.AnnotationCancel]
 		},
 	}
 }
@@ -287,7 +290,7 @@ func podPredicate() predicate.Predicate {
 			if !ok || !hasBuildLabel(pod) {
 				return false
 			}
-			return startProblem(pod) != "" || anyTerminated(pod)
+			return startProblem(pod) != "" || anyTerminated(pod) || anyRunning(pod)
 		},
 		DeleteFunc:  func(event.DeleteEvent) bool { return false },
 		GenericFunc: func(event.GenericEvent) bool { return false },
@@ -297,9 +300,33 @@ func podPredicate() predicate.Predicate {
 			if !okOld || !okNew || !hasBuildLabel(newPod) {
 				return false
 			}
-			return startProblem(oldPod) != startProblem(newPod) || !terminatedStatesEqual(oldPod, newPod)
+			return startProblem(oldPod) != startProblem(newPod) ||
+				!terminatedStatesEqual(oldPod, newPod) ||
+				!runningStatesEqual(oldPod, newPod)
 		},
 	}
+}
+
+func anyRunning(pod *corev1.Pod) bool {
+	for _, s := range allStatuses(pod) {
+		if s.State.Running != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func runningStatesEqual(a, b *corev1.Pod) bool {
+	as, bs := allStatuses(a), allStatuses(b)
+	if len(as) != len(bs) {
+		return false
+	}
+	for i := range as {
+		if as[i].Name != bs[i].Name || (as[i].State.Running != nil) != (bs[i].State.Running != nil) {
+			return false
+		}
+	}
+	return true
 }
 
 func anyTerminated(pod *corev1.Pod) bool {

@@ -27,6 +27,9 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
     spec:
+      {{- $metrics := .Values.metrics | default dict }}
+      {{- $reg := .Values.registry | default dict }}
+      {{- $harbor := $reg.harbor | default dict }}
       serviceAccountName: {{ include "imgbuild.fullname" . }}
       enableServiceLinks: false
       securityContext:
@@ -62,7 +65,13 @@ spec:
                   key: {{ $harbor.passwordKey | default "password" }}
             {{- end }}
           args:
+            {{- $metrics := .Values.metrics | default dict }}
+            {{- if $metrics.enabled }}
+            - --metrics-bind-address=:{{ $metrics.port | default 8080 }}
+            - --metrics-secure={{ $metrics.secure | default false }}
+            {{- else }}
             - --metrics-bind-address=0
+            {{- end }}
             - --health-probe-bind-address=:8081
             - --leader-elect={{ .Values.leaderElection }}
             - --max-concurrent-reconciles={{ .Values.maxConcurrentReconciles }}
@@ -99,9 +108,54 @@ spec:
             - --build-cpu-limit={{ .Values.config.buildResources.cpuLimit }}
             - --build-memory-limit={{ .Values.config.buildResources.memoryLimit }}
             - --build-storage-limit={{ .Values.config.buildStorageLimit }}
+            {{- with .Values.config.customCAConfigMapName }}
+            - --custom-ca-configmap={{ . }}
+            {{- end }}
+            {{- $proxy := .Values.config.proxy | default dict }}
+            {{- with $proxy.httpProxy }}
+            - --http-proxy={{ . }}
+            {{- end }}
+            {{- with $proxy.httpsProxy }}
+            - --https-proxy={{ . }}
+            {{- end }}
+            {{- with $proxy.noProxy }}
+            - --no-proxy={{ . }}
+            {{- end }}
+            {{- range .Values.config.allowedBaseImagePrefixes }}
+            - --allowed-base-image-prefix={{ . }}
+            {{- end }}
             - --job-ttl={{ .Values.config.jobTTL }}
+            {{- if and .Values.config.succeededJobTTL (ne .Values.config.succeededJobTTL "0s") }}
+            - --succeeded-job-ttl={{ .Values.config.succeededJobTTL }}
+            {{- end }}
+            {{- if and .Values.config.completedBuildTTL (ne .Values.config.completedBuildTTL "0s") }}
+            - --completed-build-ttl={{ .Values.config.completedBuildTTL }}
+            {{- end }}
+            {{- $conc := .Values.config.concurrency | default dict }}
+            {{- if and $conc.maxBuilds (gt (int $conc.maxBuilds) 0) }}
+            - --max-concurrent-builds={{ $conc.maxBuilds }}
+            {{- end }}
+            {{- if and $conc.maxBuildsPerNamespace (gt (int $conc.maxBuildsPerNamespace) 0) }}
+            - --max-concurrent-builds-per-namespace={{ $conc.maxBuildsPerNamespace }}
+            {{- end }}
+            {{- $lims := .Values.config.limits | default dict }}
+            {{- with $lims.maxBuildTimeout }}
+            - --max-build-timeout={{ . }}
+            {{- end }}
+            {{- with $lims.maxBuildCPULimit }}
+            - --max-build-cpu-limit={{ . }}
+            {{- end }}
+            {{- with $lims.maxBuildMemoryLimit }}
+            - --max-build-memory-limit={{ . }}
+            {{- end }}
+            {{- with $lims.maxBuildStorageLimit }}
+            - --max-build-storage-limit={{ . }}
+            {{- end }}
             {{- with .Values.config.buildCacheClaimName }}
             - --build-cache-claim-name={{ . }}
+            {{- end }}
+            {{- if and .Values.config.buildCacheMaxBytes (gt (int64 .Values.config.buildCacheMaxBytes) 0) }}
+            - --build-cache-max-bytes={{ .Values.config.buildCacheMaxBytes }}
             {{- end }}
             {{- if .Values.config.buildNetworkPolicy.enabled }}
             - --build-network-policy=true
@@ -118,6 +172,9 @@ spec:
             {{- $autoProv := $reg.autoProvision | default dict }}
             - --enable-registry-controller=true
             - --harbor-url={{ $harbor.url }}
+            {{- if $harbor.caSecret }}
+            - --harbor-ca-file=/etc/imgbuild/harbor-ca/{{ $harbor.caKey | default "ca.crt" }}
+            {{- end }}
             - --harbor-insecure={{ $harbor.insecure | default false }}
             {{- if $harbor.allowInsecureHTTP }}
             - --harbor-allow-insecure-http=true
@@ -166,6 +223,17 @@ spec:
             - name: health
               containerPort: 8081
               protocol: TCP
+            {{- if ($metrics.enabled | default false) }}
+            - name: metrics
+              containerPort: {{ $metrics.port | default 8080 }}
+              protocol: TCP
+            {{- end }}
+          {{- if and $reg.enabled $harbor.caSecret }}
+          volumeMounts:
+            - name: harbor-ca
+              mountPath: /etc/imgbuild/harbor-ca
+              readOnly: true
+          {{- end }}
           livenessProbe:
             httpGet:
               path: /healthz
@@ -186,6 +254,17 @@ spec:
             capabilities:
               drop:
                 - ALL
+      {{- if and $reg.enabled $harbor.caSecret }}
+      volumes:
+        - name: harbor-ca
+          secret:
+            secretName: {{ $harbor.caSecret }}
+            defaultMode: 0440
+      {{- end }}
+      {{- with .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

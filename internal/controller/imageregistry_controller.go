@@ -362,6 +362,13 @@ func (r *ImageRegistryReconciler) reconcileHarbor(
 		r.clearOIDCGroup(ns)
 	}
 
+	if err := r.syncHarborProjectPolicies(ctx, ir, proj); err != nil {
+		return 0, err
+	}
+
+	rotateNonce := strings.TrimSpace(ir.Annotations[naming.AnnotationRotateAt])
+	forceRotate := rotateNonce != "" && rotateNonce != ir.Status.LastRotatedNonce
+
 	now := r.now()
 	reader := r.reader()
 	ownerDesc := "ns/" + ns
@@ -372,7 +379,7 @@ func (r *ImageRegistryReconciler) reconcileHarbor(
 	pullRes, err := reconcileHarborRobotSecret(
 		ctx, r.Client, reader, r.Harbor, now, ownerDesc,
 		ns, naming.DefaultPullSecretName, robotBase+"-pull", tenantLabels,
-		harborPullPermissions(proj.Name, cfg.PublicProject),
+		harborPullPermissions(proj.Name, cfg.PublicProject), forceRotate,
 	)
 	if err != nil {
 		setReadyCondition(&ir.Status.Conditions, ir.Generation, metav1.ConditionFalse, "PullSecretFailed", err.Error())
@@ -393,10 +400,13 @@ func (r *ImageRegistryReconciler) reconcileHarbor(
 	}
 
 	pushRequeue, pushSecretName, err := r.reconcilePushSecret(
-		ctx, reader, ir, ns, ownerDesc, proj.Name, robotBase, pullDockerCfg, tenantLabels, now,
+		ctx, reader, ir, ns, ownerDesc, proj.Name, robotBase, pullDockerCfg, tenantLabels, now, forceRotate,
 	)
 	if err != nil {
 		return 0, err
+	}
+	if forceRotate {
+		ir.Status.LastRotatedNonce = rotateNonce
 	}
 
 	var quotaQty *resource.Quantity
@@ -424,6 +434,35 @@ func (r *ImageRegistryReconciler) reconcileHarbor(
 	return minPositiveDuration(pullRequeue, saRequeue, pushRequeue), nil
 }
 
+func (r *ImageRegistryReconciler) syncHarborProjectPolicies(
+	ctx context.Context,
+	ir *v1.ImageRegistry,
+	proj *registry.Project,
+) error {
+	policyProvider, ok := r.Harbor.(registry.ProjectPolicyProvider)
+	if !ok || (ir.Spec.AutoScan == nil && len(ir.Spec.ImmutableTagPatterns) == 0 && ir.Spec.TagRetention == nil) {
+		return nil
+	}
+	var ret *registry.TagRetentionPolicy
+	if ir.Spec.TagRetention != nil {
+		ret = &registry.TagRetentionPolicy{
+			KeepLastCount:     ir.Spec.TagRetention.KeepLastCount,
+			KeepDays:          ir.Spec.TagRetention.KeepDays,
+			ExcludeTagPattern: ir.Spec.TagRetention.ExcludeTagPattern,
+			Schedule:          ir.Spec.TagRetention.Schedule,
+		}
+	}
+	if err := policyProvider.SyncProjectPolicies(ctx, proj.ProjectID, proj.Name, registry.ProjectPolicies{
+		AutoScan:             ir.Spec.AutoScan,
+		ImmutableTagPatterns: ir.Spec.ImmutableTagPatterns,
+		TagRetention:         ret,
+	}); err != nil {
+		setReadyCondition(&ir.Status.Conditions, ir.Generation, metav1.ConditionFalse, "PolicySyncFailed", err.Error())
+		return fmt.Errorf("sync harbor project policies for %s: %w", proj.Name, err)
+	}
+	return nil
+}
+
 func (r *ImageRegistryReconciler) reconcilePushSecret(
 	ctx context.Context,
 	reader client.Reader,
@@ -432,6 +471,7 @@ func (r *ImageRegistryReconciler) reconcilePushSecret(
 	pullDockerCfg []byte,
 	tenantLabels map[string]string,
 	now time.Time,
+	forceRotate bool,
 ) (time.Duration, string, error) {
 	bns := naming.BuildNamespace(ns)
 	buildLabels := map[string]string{
@@ -449,7 +489,7 @@ func (r *ImageRegistryReconciler) reconcilePushSecret(
 		pushRes, err := reconcileHarborRobotSecret(
 			ctx, r.Client, reader, r.Harbor, now, ownerDesc,
 			bns, naming.DefaultPushSecretName, robotBase+"-push", buildLabels,
-			harborPushPermissions(projectName),
+			harborPushPermissions(projectName), forceRotate,
 		)
 		if err != nil {
 			setReadyCondition(&ir.Status.Conditions, ir.Generation, metav1.ConditionFalse, "PushSecretFailed", err.Error())
@@ -643,6 +683,9 @@ func imageRegistryPredicate() predicate.Predicate {
 			if e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() {
 				return true
 			}
+			if e.ObjectOld.GetAnnotations()[naming.AnnotationRotateAt] != e.ObjectNew.GetAnnotations()[naming.AnnotationRotateAt] {
+				return true
+			}
 			return e.ObjectOld.GetDeletionTimestamp().IsZero() && !e.ObjectNew.GetDeletionTimestamp().IsZero()
 		},
 	}
@@ -795,6 +838,7 @@ func reconcileHarborRobotSecret(
 	ns, secretName, robotPrefix string,
 	labels map[string]string,
 	perms []registry.Permission,
+	forceRotate bool,
 ) (robotSecretResult, error) {
 	log := logf.FromContext(ctx)
 	cfg := hc.Config()
@@ -837,12 +881,12 @@ func reconcileHarborRobotSecret(
 		}
 	}
 
-	needsProvision := !exists || len(cur.Data[corev1.DockerConfigJsonKey]) == 0
+	needsProvision := !exists || len(cur.Data[corev1.DockerConfigJsonKey]) == 0 || forceRotate
 	var curSlot string
 	var curID int64
 	var curExp time.Time
 	var curRobotName string
-	if !needsProvision {
+	if exists && len(cur.Data[corev1.DockerConfigJsonKey]) > 0 {
 		curSlot = cur.Annotations[naming.AnnotationRobotSlot]
 		curID, _ = strconv.ParseInt(cur.Annotations[naming.AnnotationRobotID], 10, 64)
 		curRobotName = cur.Annotations[naming.AnnotationRobotName]

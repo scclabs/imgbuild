@@ -24,6 +24,7 @@ rules:
   - imgbuild.scclabs.dev
   resources:
   - imagebuilds
+  - imagebuildtemplates
   verbs:
   - create
   - delete
@@ -36,6 +37,7 @@ rules:
   - imgbuild.scclabs.dev
   resources:
   - imagebuilds/status
+  - imagebuildtemplates/status
   verbs:
   - get
 {{- $reg := .Values.registry | default dict }}
@@ -77,6 +79,7 @@ rules:
   - imgbuild.scclabs.dev
   resources:
   - imagebuilds
+  - imagebuildtemplates
   verbs:
   - get
   - list
@@ -85,6 +88,7 @@ rules:
   - imgbuild.scclabs.dev
   resources:
   - imagebuilds/status
+  - imagebuildtemplates/status
   verbs:
   - get
 {{- $reg := .Values.registry | default dict }}

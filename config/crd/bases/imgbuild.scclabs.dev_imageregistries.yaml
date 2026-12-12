@@ -71,6 +71,10 @@ spec:
                   attachToDefaultSA appends the managed pull Secret to the Namespace's default
                   ServiceAccount imagePullSecrets (defaults to true when omitted).
                 type: boolean
+              autoScan:
+                description: autoScan optionally toggles automatic Harbor vulnerability
+                  scanning on image push.
+                type: boolean
               deletionPolicy:
                 default: Retain
                 description: |-
@@ -85,6 +89,13 @@ spec:
                   enabled toggles Harbor project and credential provisioning for this namespace.
                   Defaults to true when omitted.
                 type: boolean
+              immutableTagPatterns:
+                description: immutableTagPatterns optionally configures Harbor immutable
+                  tag patterns (e.g. "v*").
+                items:
+                  type: string
+                maxItems: 16
+                type: array
               oidcAdminGroup:
                 description: |-
                   oidcAdminGroup optionally names a Harbor OIDC user group to grant ProjectAdmin
@@ -122,6 +133,34 @@ spec:
                   Empty uses the operator default (--harbor-storage-quota-bytes).
                 pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                 x-kubernetes-int-or-string: true
+              tagRetention:
+                description: tagRetention optionally configures Harbor project tag
+                  retention cleanup rules.
+                properties:
+                  excludeTagPattern:
+                    description: excludeTagPattern protects matching tags (e.g. "v*")
+                      from retention deletion.
+                    maxLength: 128
+                    type: string
+                  keepDays:
+                    description: keepDays retains tags pushed within the last N days.
+                    format: int32
+                    maximum: 3650
+                    minimum: 1
+                    type: integer
+                  keepLastCount:
+                    description: keepLastCount retains the most recently pushed N
+                      tags per repository.
+                    format: int32
+                    maximum: 1000
+                    minimum: 1
+                    type: integer
+                  schedule:
+                    description: schedule is the Harbor retention cron schedule (defaults
+                      to "0 0 2 * * *").
+                    maxLength: 64
+                    type: string
+                type: object
             type: object
             x-kubernetes-validations:
             - message: spec.project is immutable
@@ -191,6 +230,10 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              lastRotatedNonce:
+                description: lastRotatedNonce records the most recently honored imgbuild.scclabs.dev/rotate-at
+                  annotation value.
+                type: string
               message:
                 description: message explains conflict, disabled, or error states.
                 type: string

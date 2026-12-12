@@ -56,6 +56,7 @@ kubectl -n team-a get imb -w
 | [docs/crd.md](docs/crd.md) | `ImageBuild` spec/status 字段、构建源类型与镜像推送地址规则 |
 | [docs/deployment.md](docs/deployment.md) | Helm 安装、凭据、网络控制、缓存与 Chart / CLI 参数 |
 | [docs/development.md](docs/development.md) | 本地开发校验命令、目录结构与发布流程 |
+| [docs/recommended-features-plan.md](docs/recommended-features-plan.md) | 常见功能扩展建议与分阶段实施方案 |
 
 ## 许可证
 

@@ -45,7 +45,7 @@ func FuzzPlanDockerfile(f *testing.F) {
 	}
 	platform := v1.Platform{OS: "linux", Architecture: "amd64"}
 	f.Fuzz(func(t *testing.T, data []byte) {
-		plan, err := planDockerfile(bytes.NewReader(data), "Dockerfile", ctxDir, platform, map[string]string{"X": "y"})
+		plan, err := planDockerfile(bytes.NewReader(data), "Dockerfile", ctxDir, platform, map[string]string{"X": "y"}, PlanOptions{})
 		if err != nil {
 			return
 		}
