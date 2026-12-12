@@ -94,6 +94,38 @@ type ImageRegistrySpec struct {
 	// +kubebuilder:default=Retain
 	// +optional
 	DeletionPolicy DeletionPolicy `json:"deletionPolicy,omitempty"`
+	// tagRetention optionally configures Harbor project tag retention cleanup rules.
+	// +optional
+	TagRetention *TagRetentionPolicy `json:"tagRetention,omitempty"`
+	// immutableTagPatterns optionally configures Harbor immutable tag patterns (e.g. "v*").
+	// +optional
+	// +kubebuilder:validation:MaxItems=16
+	ImmutableTagPatterns []string `json:"immutableTagPatterns,omitempty"`
+	// autoScan optionally toggles automatic Harbor vulnerability scanning on image push.
+	// +optional
+	AutoScan *bool `json:"autoScan,omitempty"`
+}
+
+// TagRetentionPolicy declares a Harbor project tag retention rule.
+type TagRetentionPolicy struct {
+	// keepLastCount retains the most recently pushed N tags per repository.
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=1000
+	KeepLastCount *int32 `json:"keepLastCount,omitempty"`
+	// keepDays retains tags pushed within the last N days.
+	// +optional
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=3650
+	KeepDays *int32 `json:"keepDays,omitempty"`
+	// excludeTagPattern protects matching tags (e.g. "v*") from retention deletion.
+	// +optional
+	// +kubebuilder:validation:MaxLength=128
+	ExcludeTagPattern string `json:"excludeTagPattern,omitempty"`
+	// schedule is the Harbor retention cron schedule (defaults to "0 0 2 * * *").
+	// +optional
+	// +kubebuilder:validation:MaxLength=64
+	Schedule string `json:"schedule,omitempty"`
 }
 
 // ImageRegistryStatus defines the observed state of ImageRegistry.
@@ -134,6 +166,9 @@ type ImageRegistryStatus struct {
 	// message explains conflict, disabled, or error states.
 	// +optional
 	Message string `json:"message,omitempty"`
+	// lastRotatedNonce records the most recently honored imgbuild.scclabs.dev/rotate-at annotation value.
+	// +optional
+	LastRotatedNonce string `json:"lastRotatedNonce,omitempty"`
 	// conditions represent the latest available observations of the ImageRegistry state.
 	// +listType=map
 	// +listMapKey=type

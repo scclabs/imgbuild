@@ -22,11 +22,14 @@ package netguard
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -92,6 +95,35 @@ type Policy struct {
 	AllowLoopback bool
 	// Resolver resolves host names; nil uses net.DefaultResolver.
 	Resolver *net.Resolver
+	// RootCAs optionally overrides TLS trust roots (typically system roots + custom CA).
+	RootCAs *x509.CertPool
+	// HTTPProxy optionally routes plain HTTP requests through an operator-configured proxy.
+	HTTPProxy string
+	// HTTPSProxy optionally routes HTTPS requests through an operator-configured proxy.
+	HTTPSProxy string
+	// NoProxy is a comma-separated list of hosts, domains, or CIDRs bypassing proxy.
+	NoProxy string
+}
+
+// LoadRootCAs loads PEM certificates from caFile and appends them to a copy of the
+// system certificate pool. If caFile is empty, nil is returned.
+func LoadRootCAs(caFile string) (*x509.CertPool, error) {
+	caFile = strings.TrimSpace(caFile)
+	if caFile == "" {
+		return nil, nil
+	}
+	pemBytes, err := os.ReadFile(caFile)
+	if err != nil {
+		return nil, fmt.Errorf("read custom CA bundle %q: %w", caFile, err)
+	}
+	pool, err := x509.SystemCertPool()
+	if err != nil || pool == nil {
+		pool = x509.NewCertPool()
+	}
+	if !pool.AppendCertsFromPEM(pemBytes) {
+		return nil, fmt.Errorf("custom CA bundle %q contains no valid PEM certificates", caFile)
+	}
+	return pool, nil
 }
 
 // ParseCIDRs parses CIDR strings, accepting bare IPs as single-address prefixes.
@@ -295,9 +327,26 @@ func (p *Policy) DialContext(d *net.Dialer) func(ctx context.Context, network, a
 // insecureTLS is true the transport skips certificate verification; callers
 // must only use such a transport for explicitly configured insecure hosts.
 func (p *Policy) Transport(insecureTLS bool) *http.Transport {
-	tr := &http.Transport{
-		Proxy:                 nil,
-		DialContext:           p.DialContext(nil),
+	dialPolicy := p
+	var proxyFn func(*http.Request) (*url.URL, error)
+	if strings.TrimSpace(p.HTTPProxy) != "" || strings.TrimSpace(p.HTTPSProxy) != "" {
+		cp := *p
+		cp.AllowedHosts = slices.Clone(p.AllowedHosts)
+		for _, raw := range []string{p.HTTPProxy, p.HTTPSProxy} {
+			if u, err := parseProxyURL(raw); err == nil && u != nil && u.Hostname() != "" {
+				cp.AllowedHosts = append(cp.AllowedHosts, u.Hostname())
+			}
+		}
+		dialPolicy = &cp
+		proxyFn = p.proxyFunc()
+	}
+	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: p.RootCAs}
+	if insecureTLS {
+		tlsCfg.InsecureSkipVerify = true //nolint:gosec // only for configured insecure registries
+	}
+	return &http.Transport{
+		Proxy:                 proxyFn,
+		DialContext:           dialPolicy.DialContext(nil),
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          100,
 		MaxIdleConnsPerHost:   16,
@@ -305,12 +354,105 @@ func (p *Policy) Transport(insecureTLS bool) *http.Transport {
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: time.Second,
 		ResponseHeaderTimeout: 2 * time.Minute,
-		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
+		TLSClientConfig:       tlsCfg,
 	}
-	if insecureTLS {
-		tr.TLSClientConfig.InsecureSkipVerify = true //nolint:gosec // only for configured insecure registries
+}
+
+func parseProxyURL(raw string) (*url.URL, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil, nil
 	}
-	return tr
+	u, err := url.Parse(s)
+	if err != nil {
+		return nil, fmt.Errorf("invalid proxy URL %q: %w", s, err)
+	}
+	if (u.Scheme != schemeHTTP && u.Scheme != schemeHTTPS) || u.Host == "" {
+		return nil, fmt.Errorf("proxy URL %q must use http or https with a host", s)
+	}
+	return u, nil
+}
+
+// ValidateProxyURL validates an operator-supplied HTTP/HTTPS proxy URL.
+func ValidateProxyURL(raw string) error {
+	_, err := parseProxyURL(raw)
+	return err
+}
+
+// proxyFunc returns a Transport.Proxy callback that enforces SSRF target host
+// checks BEFORE routing a request through an upstream proxy, preventing builds
+// from using the corporate proxy to reach metadata/loopback/cluster-internal targets.
+func (p *Policy) proxyFunc() func(*http.Request) (*url.URL, error) {
+	httpU, httpErr := parseProxyURL(p.HTTPProxy)
+	httpsU, httpsErr := parseProxyURL(p.HTTPSProxy)
+	return func(req *http.Request) (*url.URL, error) {
+		if req == nil || req.URL == nil {
+			return nil, nil
+		}
+		targetHost := req.URL.Hostname()
+		if err := p.CheckHost(targetHost); err != nil {
+			return nil, err
+		}
+		if noProxyMatches(req.URL, p.NoProxy) {
+			return nil, nil
+		}
+		switch strings.ToLower(req.URL.Scheme) {
+		case schemeHTTP:
+			return httpU, httpErr
+		case schemeHTTPS:
+			if httpsU != nil || httpsErr != nil {
+				return httpsU, httpsErr
+			}
+			return httpU, httpErr
+		default:
+			return nil, nil
+		}
+	}
+}
+
+func noProxyMatches(u *url.URL, noProxy string) bool {
+	if strings.TrimSpace(noProxy) == "" || u == nil {
+		return false
+	}
+	host := NormalizeHost(u.Hostname())
+	port := u.Port()
+	ip, ipErr := netip.ParseAddr(host)
+	for entry := range strings.SplitSeq(noProxy, ",") {
+		e := strings.TrimSpace(strings.ToLower(entry))
+		if e == "" {
+			continue
+		}
+		if e == "*" {
+			return true
+		}
+		if prefix, err := netip.ParsePrefix(e); err == nil {
+			if ipErr == nil && prefix.Contains(ip.Unmap()) {
+				return true
+			}
+			continue
+		}
+		eHost, ePort, hasPort := splitHostOptionalPort(e)
+		if hasPort && port != "" && ePort != port {
+			continue
+		}
+		if suffix, ok := strings.CutPrefix(eHost, "."); ok {
+			if host == suffix || strings.HasSuffix(host, eHost) {
+				return true
+			}
+			continue
+		}
+		if host == eHost || strings.HasSuffix(host, "."+eHost) {
+			return true
+		}
+	}
+	return false
+}
+
+func splitHostOptionalPort(s string) (string, string, bool) {
+	if h, p, err := net.SplitHostPort(s); err == nil {
+		return NormalizeHost(h), p, true
+	}
+	return strings.TrimSuffix(strings.TrimPrefix(s, "["), "]"), "", false
 }
 
 // HTTPClient returns a client that dials through the policy, follows at most

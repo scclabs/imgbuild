@@ -22,6 +22,7 @@ limitations under the License.
 package executor
 
 import (
+	"crypto/x509"
 	"fmt"
 	"io"
 	"log"
@@ -70,6 +71,8 @@ const (
 	PRootNoSeccompAlways = "true"
 	// PRootNoSeccompNever disables automatic PROOT_NO_SECCOMP=1 fallback.
 	PRootNoSeccompNever = "false"
+
+	schemeHTTPS = "https"
 )
 
 // Limits bounds archive and layer extraction so a tar or gzip bomb cannot
@@ -125,10 +128,20 @@ type RegistryOptions struct {
 	AllowLoopback bool
 	// CacheDir optional caches pulled layers on disk.
 	CacheDir string
+	// CacheMaxBytes caps CacheDir size with LRU eviction (0 disables eviction).
+	CacheMaxBytes int64
+	// CAFile optionally points to a PEM CA certificate bundle appended to system roots.
+	CAFile string
+	// HTTPProxy, HTTPSProxy, and NoProxy optionally route outbound requests via an HTTP proxy.
+	HTTPProxy  string
+	HTTPSProxy string
+	NoProxy    string
 	// Platform selects the platform of pulled images.
 	Platform v1.Platform
 	// Logger receives progress logs.
 	Logger func(format string, args ...any)
+
+	rootCAs *x509.CertPool
 }
 
 // Policy returns the network policy: allowed hosts include the mirrors and the
@@ -144,6 +157,10 @@ func (r RegistryOptions) Policy() *netguard.Policy {
 		AllowedHosts:  hosts,
 		AllowedCIDRs:  r.AllowedCIDRs,
 		AllowLoopback: r.AllowLoopback,
+		RootCAs:       r.rootCAs,
+		HTTPProxy:     r.HTTPProxy,
+		HTTPSProxy:    r.HTTPSProxy,
+		NoProxy:       r.NoProxy,
 	}
 }
 
@@ -160,6 +177,23 @@ func (r *RegistryOptions) normalize() error {
 	for host, mirror := range r.RegistryMirrors {
 		if strings.TrimSpace(host) == "" || mirrorHost(mirror) == "" {
 			return fmt.Errorf("invalid registry mirror %q=%q", host, mirror)
+		}
+	}
+	if err := netguard.ValidateProxyURL(r.HTTPProxy); err != nil {
+		return err
+	}
+	if err := netguard.ValidateProxyURL(r.HTTPSProxy); err != nil {
+		return err
+	}
+	if ca := strings.TrimSpace(r.CAFile); ca != "" {
+		if _, err := os.Stat(ca); err == nil {
+			pool, lerr := netguard.LoadRootCAs(ca)
+			if lerr != nil {
+				return lerr
+			}
+			r.rootCAs = pool
+		} else if !os.IsNotExist(err) {
+			return fmt.Errorf("stat CA file %q: %w", ca, err)
 		}
 	}
 	return nil
@@ -184,6 +218,22 @@ type Options struct {
 	WorkDir   string
 	// BuildArgs override ARG defaults.
 	BuildArgs map[string]string
+	// Target optionally stops a multi-stage build at the named stage.
+	Target string
+	// Labels adds or overrides OCI image config labels.
+	Labels map[string]string
+	// Annotations adds OCI image manifest annotations.
+	Annotations map[string]string
+	// AllowedBaseImagePrefixes optionally restricts external FROM references.
+	AllowedBaseImagePrefixes []string
+	// SecretFiles maps RUN --mount=type=secret,id=<id> to read-only mounted secret files.
+	SecretFiles map[string]string
+	// CacheFrom lists remote OCI cache image references to read cached layers from.
+	CacheFrom []string
+	// WriteCacheMetadata enables writing imgbuild-cache.json into OCILayout for push --cache-to.
+	WriteCacheMetadata bool
+	// MetaDir optionally points to metadata written by clone (commit.txt, source.txt).
+	MetaDir string
 	// MaxDownloadBytes and DownloadTimeout bound every ADD <url>.
 	MaxDownloadBytes int64
 	DownloadTimeout  time.Duration
@@ -287,8 +337,27 @@ type PushOptions struct {
 	OCILayout      string
 	Destinations   []string
 	TerminationLog string
+	// CacheTo optionally pushes layer cache metadata from OCILayout to a registry tag.
+	CacheTo string
 	// MaxLayoutBytes bounds the local blobs accepted from the layout.
 	MaxLayoutBytes int64
+}
+
+// ParsePlatform parses an OCI platform string such as "linux/amd64" or "linux/arm/v7".
+func ParsePlatform(raw string) (v1.Platform, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return v1.Platform{}, nil
+	}
+	parts := strings.Split(s, "/")
+	if len(parts) < 2 || len(parts) > 3 || parts[0] == "" || parts[1] == "" {
+		return v1.Platform{}, fmt.Errorf("invalid platform %q: expected os/arch[/variant]", raw)
+	}
+	p := v1.Platform{OS: parts[0], Architecture: parts[1]}
+	if len(parts) == 3 {
+		p.Variant = parts[2]
+	}
+	return p, nil
 }
 
 // Validate normalizes defaults and checks required fields.

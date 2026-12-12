@@ -75,6 +75,12 @@ type PlannedDockerfile struct {
 // maxDockerfileBytes bounds the Dockerfile read by PlanDockerfile.
 const maxDockerfileBytes = 4 << 20
 
+// PlanOptions configures optional target pruning and base image policy checks.
+type PlanOptions struct {
+	Target                   string
+	AllowedBaseImagePrefixes []string
+}
+
 // PlanDockerfile parses dockerfilePath, loads .dockerignore from contextDir,
 // expands global ARGs (overridden by buildArgs) in FROM statements, and plans
 // Fast Path vs PRoot/Unpack per stage.
@@ -83,12 +89,25 @@ func PlanDockerfile(
 	platform v1.Platform,
 	buildArgs map[string]string,
 ) (*PlannedDockerfile, error) {
+	return PlanDockerfileWithOptions(dockerfilePath, contextDir, platform, buildArgs, PlanOptions{})
+}
+
+// PlanDockerfileWithOptions parses dockerfilePath with optional target stage pruning
+// and allowed base image prefix validation.
+func PlanDockerfileWithOptions(
+	dockerfilePath, contextDir string,
+	platform v1.Platform,
+	buildArgs map[string]string,
+	opts PlanOptions,
+) (*PlannedDockerfile, error) {
 	dfFile, err := os.Open(dockerfilePath)
 	if err != nil {
 		return nil, fmt.Errorf("open dockerfile %q: %w", dockerfilePath, err)
 	}
 	defer func() { _ = dfFile.Close() }()
-	return planDockerfile(io.LimitReader(dfFile, maxDockerfileBytes), dockerfilePath, contextDir, platform, buildArgs)
+	return planDockerfile(
+		io.LimitReader(dfFile, maxDockerfileBytes), dockerfilePath, contextDir, platform, buildArgs, opts,
+	)
 }
 
 func planDockerfile(
@@ -96,6 +115,7 @@ func planDockerfile(
 	dockerfilePath, contextDir string,
 	platform v1.Platform,
 	buildArgs map[string]string,
+	opts PlanOptions,
 ) (*PlannedDockerfile, error) {
 	parsed, err := parser.Parse(r)
 	if err != nil {
@@ -135,6 +155,7 @@ func planDockerfile(
 
 	stageByName := make(map[string]int, len(rawStages))
 	needCopyFrom := make(map[int]bool)
+	copyFromDeps := make(map[int][]int, len(rawStages))
 	planned := make([]PlannedStage, 0, len(rawStages))
 	globalSlice := mapToEnvSlice(globalArgs)
 
@@ -168,7 +189,28 @@ func planDockerfile(
 		if st.Name != "" {
 			stageByName[strings.ToLower(st.Name)] = idx
 		}
-		markCopyFromReferences(shlex, st.Commands, idx, globalArgs, buildArgs, stageByName, needCopyFrom)
+		deps := markCopyFromReferences(shlex, st.Commands, idx, globalArgs, buildArgs, stageByName, needCopyFrom)
+		copyFromDeps[idx] = deps
+	}
+
+	if target := strings.TrimSpace(opts.Target); target != "" {
+		var perr error
+		planned, needCopyFrom, perr = pruneStagesForTarget(planned, stageByName, copyFromDeps, target)
+		if perr != nil {
+			return nil, perr
+		}
+	}
+
+	if len(opts.AllowedBaseImagePrefixes) > 0 {
+		for _, ps := range planned {
+			if ps.IsScratch || ps.BaseStageIndex >= 0 {
+				continue
+			}
+			if !matchesAllowedBaseImage(ps.BaseImage, opts.AllowedBaseImagePrefixes) {
+				return nil, fmt.Errorf("base image %q in stage %d is not allowed by allowed-base-image-prefix policy",
+					ps.BaseImage, ps.Index)
+			}
+		}
 	}
 
 	return &PlannedDockerfile{
@@ -180,6 +222,73 @@ func planDockerfile(
 		HasIgnoreExceptions: hasIgnoreExceptions,
 		NeedCopyFrom:        needCopyFrom,
 	}, nil
+}
+
+func pruneStagesForTarget(
+	stages []PlannedStage,
+	stageByName map[string]int,
+	copyFromDeps map[int][]int,
+	target string,
+) ([]PlannedStage, map[int]bool, error) {
+	targetIdx, ok := stageByName[strings.ToLower(target)]
+	if !ok {
+		return nil, nil, fmt.Errorf("target stage %q not found in Dockerfile", target)
+	}
+	reachable := map[int]bool{targetIdx: true}
+	queue := []int{targetIdx}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if baseIdx := stages[cur].BaseStageIndex; baseIdx >= 0 && !reachable[baseIdx] {
+			reachable[baseIdx] = true
+			queue = append(queue, baseIdx)
+		}
+		for _, dep := range copyFromDeps[cur] {
+			if dep >= 0 && dep < len(stages) && !reachable[dep] {
+				reachable[dep] = true
+				queue = append(queue, dep)
+			}
+		}
+	}
+
+	oldToNew := make(map[int]int, len(reachable))
+	out := make([]PlannedStage, 0, len(reachable))
+	for _, st := range stages {
+		if !reachable[st.Index] {
+			continue
+		}
+		newIdx := len(out)
+		oldToNew[st.Index] = newIdx
+		cp := st
+		cp.Index = newIdx
+		if cp.BaseStageIndex >= 0 {
+			cp.BaseStageIndex = oldToNew[cp.BaseStageIndex]
+		}
+		out = append(out, cp)
+	}
+	newNeedCopy := make(map[int]bool)
+	for oldIdx := range reachable {
+		for _, dep := range copyFromDeps[oldIdx] {
+			if newDep, ok := oldToNew[dep]; ok {
+				newNeedCopy[newDep] = true
+			}
+		}
+	}
+	return out, newNeedCopy, nil
+}
+
+func matchesAllowedBaseImage(baseImage string, prefixes []string) bool {
+	img := strings.ToLower(strings.TrimSpace(baseImage))
+	for _, raw := range prefixes {
+		p := strings.ToLower(strings.TrimSpace(raw))
+		if p == "" {
+			continue
+		}
+		if strings.HasPrefix(img, p) {
+			return true
+		}
+	}
+	return false
 }
 
 func seedBuiltinPlatformArgs(platform v1.Platform) map[string]string {
@@ -304,8 +413,15 @@ func markCopyFromReferences(
 	globalArgs, buildArgs map[string]string,
 	stageByName map[string]int,
 	needCopyFrom map[int]bool,
-) {
+) []int {
 	env := maps.Clone(globalArgs)
+	var deps []int
+	addDep := func(idx int) {
+		needCopyFrom[idx] = true
+		if !slices.Contains(deps, idx) {
+			deps = append(deps, idx)
+		}
+	}
 	for _, cmd := range cmds {
 		switch c := cmd.(type) {
 		case *instructions.ArgCommand:
@@ -328,17 +444,18 @@ func markCopyFromReferences(
 				res, err := shlex.ProcessWordWithMatches(from, shell.EnvsFromSlice(mapToEnvSlice(env)))
 				if err != nil || len(res.Unmatched) > 0 || strings.Contains(res.Result, "$") {
 					for i := range curStage {
-						needCopyFrom[i] = true
+						addDep(i)
 					}
 					continue
 				}
 				from = res.Result
 			}
 			if idx, found := resolveStageRef(from, curStage, stageByName); found {
-				needCopyFrom[idx] = true
+				addDep(idx)
 			}
 		}
 	}
+	return deps
 }
 
 func resolveStageRef(from string, curStage int, stageByName map[string]int) (int, bool) {

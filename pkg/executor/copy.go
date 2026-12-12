@@ -864,7 +864,7 @@ func downloadURLToTemp(
 	if err != nil {
 		return "", "", 0, fmt.Errorf("parse ADD URL %q: %w", rawURL, err)
 	}
-	if parsedURL.Scheme != "http" && parsedURL.Scheme != "https" {
+	if parsedURL.Scheme != "http" && parsedURL.Scheme != schemeHTTPS {
 		return "", "", 0, fmt.Errorf("ADD URL %q must use http or https", rawURL)
 	}
 	if timeout > 0 {

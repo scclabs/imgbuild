@@ -3,9 +3,11 @@
 //
 // The Job runs three containers with separate privileges:
 //
-//   - clone (init): fetches the Git context; mounts no registry credentials.
+//   - clone (init): fetches the Git or Archive context; mounts only optional
+//     source credentials and never mounts registry credentials.
 //   - build (init): runs the Dockerfile, including untrusted RUN steps, and
-//     writes an OCI image layout; mounts only the read-only pull credentials.
+//     writes an OCI image layout; mounts only read-only pull credentials and
+//     explicitly labeled build secrets, never push or git credentials.
 //   - push: pure Go that validates the layout and pushes it; it runs no user
 //     code and is the only container that mounts the push credentials.
 package imagebuild
@@ -40,8 +42,12 @@ const (
 	DockerfileName = "Dockerfile"
 	// Timeout bounds one build, clone and push included.
 	Timeout = time.Hour
+	// DefaultMaxBuildTimeout caps per-build spec.timeout overrides.
+	DefaultMaxBuildTimeout = 4 * time.Hour
 	// DefaultJobTTL keeps a finished Job, so the logs of a failed build can be read.
 	DefaultJobTTL = time.Hour
+	// DefaultCacheTag is the default tag under the destination repository for OCI layer cache.
+	DefaultCacheTag = "buildcache"
 	// MaxInlineDockerfileBytes bounds an inline or synthesized Dockerfile, which
 	// travels as a pod annotation (the API server caps annotations at 256 KiB).
 	MaxInlineDockerfileBytes = 200 * 1024
@@ -49,37 +55,53 @@ const (
 	// PodSecurityLevel is the Pod Security Standard enforced in build namespaces.
 	PodSecurityLevel = "restricted"
 
-	// ContainerClone, ContainerBuild and ContainerPush name the build pod containers.
+	// ContainerClone, ContainerBuild, ContainerPush and ContainerIndex name the build pod containers.
 	ContainerClone = "clone"
 	ContainerBuild = "build"
 	ContainerPush  = "push"
+	ContainerIndex = "index"
 
 	workspaceSrc    = "/workspace/src"
 	workspaceWork   = "/workspace/work"
 	workspaceOCI    = "/workspace/oci"
 	workspaceCache  = "/workspace/cache"
+	workspaceMeta   = "/workspace/meta"
 	dockerfileMount = "/workspace/dockerfile"
 	pullAuthDir     = "/var/run/imgbuild/pull"
 	pushAuthDir     = "/var/run/imgbuild/push"
+	gitAuthDir      = "/var/run/imgbuild/git-auth"
+	buildSecretsDir = "/var/run/imgbuild/secrets"
+	caBundleDir     = "/var/run/imgbuild/ca"
+	caBundleKey     = "ca-certificates.crt"
+	caBundleFile    = caBundleDir + "/" + caBundleKey
 	tmpDir          = "/tmp"
 	terminationLog  = "/dev/termination-log"
 	// builderUID runs every container of the build pod.
 	builderUID = 1000
 
-	volSrc        = "src"
-	volWork       = "work"
-	volOCI        = "oci"
-	volTmp        = "tmp"
-	volCache      = "cache"
-	volDockerfile = "dockerfile"
-	volPull       = "pull-auth"
-	volPush       = "push-auth"
+	volSrc          = "src"
+	volWork         = "work"
+	volOCI          = "oci"
+	volMeta         = "meta"
+	volTmp          = "tmp"
+	volCache        = "cache"
+	volDockerfile   = "dockerfile"
+	volPull         = "pull-auth"
+	volPush         = "push-auth"
+	volGitAuth      = "git-auth"
+	volBuildSecrets = "build-secrets"
+	volCA           = "custom-ca"
 
 	capAll corev1.Capability = "ALL"
+
+	maxKVKeyBytes   = 128
+	maxKVValueBytes = 4096
 )
 
 var (
 	digestPattern = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
+	commitPattern = regexp.MustCompile(`^[a-f0-9]{40}$`)
+	sha256Pattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
 	// registryHostPattern is a registry domain with an optional port.
 	registryHostPattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?$`)
 	// registryRefPattern is a domain with an optional port and an optional path.
@@ -90,6 +112,10 @@ var (
 	repoPattern = regexp.MustCompile(`^[a-z0-9]+([._-][a-z0-9]+)*(/[a-z0-9]+([._-][a-z0-9]+)*)*$`)
 	// tagPattern matches OCI image tags.
 	tagPattern = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$`)
+	// platformPattern matches supported OCI build platforms.
+	platformPattern = regexp.MustCompile(`^linux/(amd64|arm64|arm/v7|ppc64le|s390x|riscv64)$`)
+	// secretIDPattern matches RUN --mount=type=secret,id=<id> identifiers.
+	secretIDPattern = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$`)
 )
 
 // Config is the platform configuration a build needs.
@@ -118,6 +144,15 @@ type Config struct {
 	// AllowedCIDRs are address ranges builds may always reach, such as an
 	// internal Git server network.
 	AllowedCIDRs []string
+	// CustomCAConfigMapName optionally names a ConfigMap in each <ns>-build
+	// (key ca-certificates.crt) mounted read-only into clone, build and push.
+	CustomCAConfigMapName string
+	// HTTPProxy, HTTPSProxy, and NoProxy optionally route outbound build requests via proxy.
+	HTTPProxy  string
+	HTTPSProxy string
+	NoProxy    string
+	// AllowedBaseImagePrefixes optionally restricts external FROM references to approved prefixes.
+	AllowedBaseImagePrefixes []string
 	// NodeSelector constrains the nodes build pods run on.
 	NodeSelector map[string]string
 	// Tolerations of the build pods.
@@ -126,12 +161,27 @@ type Config struct {
 	Resources corev1.ResourceRequirements
 	// StorageLimit is the size limit of each scratch volume (source, rootfs, OCI layout).
 	StorageLimit resource.Quantity
-	// JobTTL is how long a finished Job is kept. Successful Jobs are deleted by
-	// the operator right away; the TTL keeps failed ones around for their logs.
+	// JobTTL is how long a failed Job is kept.
 	JobTTL time.Duration
+	// SucceededJobTTL keeps successful Jobs for this duration before GC (0 deletes immediately).
+	SucceededJobTTL time.Duration
+	// CompletedBuildTTL optionally deletes terminal ImageBuild CRs after this duration (0 disables).
+	CompletedBuildTTL time.Duration
+	// MaxConcurrentBuilds caps cluster-wide active builds (0 disables).
+	MaxConcurrentBuilds int
+	// MaxConcurrentBuildsPerNamespace caps active builds per source namespace (0 disables).
+	MaxConcurrentBuildsPerNamespace int
+	// MaxBuildTimeout caps per-build spec.timeout overrides (0 uses DefaultMaxBuildTimeout).
+	MaxBuildTimeout time.Duration
+	// MaxBuildCPULimit, MaxBuildMemoryLimit, MaxBuildStorageLimit cap per-build resource overrides.
+	MaxBuildCPULimit     resource.Quantity
+	MaxBuildMemoryLimit  resource.Quantity
+	MaxBuildStorageLimit resource.Quantity
 	// CacheClaimName optionally names a PersistentVolumeClaim in each build
 	// namespace that caches pulled base image layers across builds.
 	CacheClaimName string
+	// CacheMaxBytes caps local PVC cache size with LRU eviction (0 disables).
+	CacheMaxBytes int64
 }
 
 // EffectiveExecutorImage returns ExecutorImage, or DefaultExecutorImage when it is empty.
@@ -140,6 +190,14 @@ func (c Config) EffectiveExecutorImage() string {
 		return img
 	}
 	return DefaultExecutorImage
+}
+
+// EffectiveMaxBuildTimeout returns MaxBuildTimeout or DefaultMaxBuildTimeout when unset.
+func (c Config) EffectiveMaxBuildTimeout() time.Duration {
+	if c.MaxBuildTimeout > 0 {
+		return c.MaxBuildTimeout
+	}
+	return DefaultMaxBuildTimeout
 }
 
 // Validate reports whether the configuration can be rendered into a build.
@@ -172,13 +230,37 @@ func (c Config) Validate() error {
 	if _, err := netguard.ParseCIDRs(c.AllowedCIDRs); err != nil {
 		return err
 	}
+	if err := validateOptionalProxyAndCA(c); err != nil {
+		return err
+	}
 	if c.CacheClaimName != "" {
 		if errs := validation.IsDNS1123Subdomain(c.CacheClaimName); len(errs) > 0 {
 			return fmt.Errorf("cache claim name %q is invalid: %s", c.CacheClaimName, strings.Join(errs, "; "))
 		}
 	}
-	if c.JobTTL < 0 {
-		return fmt.Errorf("job TTL %s must not be negative", c.JobTTL)
+	if c.CacheMaxBytes < 0 {
+		return fmt.Errorf("cache max bytes %d must not be negative", c.CacheMaxBytes)
+	}
+	if c.JobTTL < 0 || c.SucceededJobTTL < 0 || c.CompletedBuildTTL < 0 || c.MaxBuildTimeout < 0 {
+		return fmt.Errorf("build TTL and timeout durations must not be negative")
+	}
+	if c.MaxConcurrentBuilds < 0 || c.MaxConcurrentBuildsPerNamespace < 0 {
+		return fmt.Errorf("concurrency limits must not be negative")
+	}
+	return nil
+}
+
+func validateOptionalProxyAndCA(c Config) error {
+	if ca := strings.TrimSpace(c.CustomCAConfigMapName); ca != "" {
+		if errs := validation.IsDNS1123Subdomain(ca); len(errs) > 0 {
+			return fmt.Errorf("custom CA ConfigMap name %q is invalid: %s", ca, strings.Join(errs, "; "))
+		}
+	}
+	if err := netguard.ValidateProxyURL(c.HTTPProxy); err != nil {
+		return err
+	}
+	if err := netguard.ValidateProxyURL(c.HTTPSProxy); err != nil {
+		return err
 	}
 	return nil
 }
@@ -232,31 +314,29 @@ func hasControlOrSpace(s string) bool {
 	return false
 }
 
-func validateGitURL(raw string) error {
+func validateHTTPSURL(field, raw string) error {
 	if raw == "" {
-		return fmt.Errorf("git.url is required")
+		return fmt.Errorf("%s is required", field)
 	}
 	if hasControlOrSpace(raw) {
-		return fmt.Errorf("git.url %q must not contain whitespace or control characters", raw)
+		return fmt.Errorf("%s %q must not contain whitespace or control characters", field, raw)
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return fmt.Errorf("git.url %q is invalid: %w", raw, err)
+		return fmt.Errorf("%s %q is invalid: %w", field, raw, err)
 	}
 	if u.Scheme != "https" {
-		return fmt.Errorf("git.url %q must use https", raw)
+		return fmt.Errorf("%s %q must use https", field, raw)
 	}
 	if u.User != nil {
-		return fmt.Errorf("git.url must not embed credentials")
+		return fmt.Errorf("%s must not embed credentials", field)
 	}
 	host := netguard.NormalizeHost(u.Hostname())
 	if host == "" {
-		return fmt.Errorf("git.url %q must include a host", raw)
+		return fmt.Errorf("%s %q must include a host", field, raw)
 	}
-	// Cluster-internal names are not rejected here: the clone container blocks
-	// private addresses at dial time unless the operator allows the host.
 	if netguard.IsBlockedHostname(host) {
-		return fmt.Errorf("git.url host %q is not allowed", host)
+		return fmt.Errorf("%s host %q is not allowed", field, host)
 	}
 	return nil
 }
@@ -274,10 +354,18 @@ func validateGitRevision(rev string) error {
 	return nil
 }
 
-// Options describes one ImageBuild.
+// Options describes one ImageBuild (or one platform sub-Job of a multi-arch build).
 type Options struct {
-	// Name is the ImageBuild name, which the Job shares.
+	// Name is the ImageBuild name.
 	Name string
+	// JobName optionally overrides the rendered Job name (defaults to Name).
+	JobName string
+	// JobRole optionally marks the Job role label ("build" or "platform").
+	JobRole string
+	// Platform optionally selects one target platform (e.g. "linux/arm64").
+	Platform string
+	// DestinationOverride optionally overrides the pushed image references (e.g. for platform sub-Jobs).
+	DestinationOverride []string
 	// SourceNamespace is the namespace of the ImageBuild.
 	SourceNamespace string
 	// PushSecretName is the dockerconfigjson Secret in the build namespace
@@ -297,46 +385,241 @@ func (o Options) Namespace() string { return naming.BuildNamespace(o.SourceNames
 // spec; this checks what the CRD cannot, such as paths that leave the repository,
 // SSRF targets, and CLI option injection.
 func Validate(name string, spec v1.ImageBuildSpec) error {
+	return ValidateWithConfig(name, spec, Config{})
+}
+
+// ValidateWithConfig checks both static spec validity and platform upper bounds.
+func ValidateWithConfig(name string, spec v1.ImageBuildSpec, cfg Config) error {
 	if errs := validation.IsDNS1123Label(name); len(errs) > 0 {
 		return fmt.Errorf("name %q is not a DNS label: %s", name, strings.Join(errs, "; "))
 	}
-	if reg := normalizeRegistry(spec.Destination.Registry); reg != "" {
-		if !isValidRegistryRef(reg) {
-			return fmt.Errorf("destination registry %q is not a domain with an optional path", spec.Destination.Registry)
-		}
-		if netguard.IsBlockedHostname(registryHost(reg)) {
-			return fmt.Errorf("destination registry host %q is not allowed", registryHost(reg))
-		}
+	if err := validateDestination(spec.Destination); err != nil {
+		return err
 	}
-	if ref := strings.TrimSpace(spec.Destination.CredentialsSecretRef); ref != "" {
-		if errs := validation.IsDNS1123Subdomain(ref); len(errs) > 0 {
-			return fmt.Errorf("credentialsSecretRef %q is not a valid Secret name: %s", ref, strings.Join(errs, "; "))
-		}
+	if err := validateSource(spec.Source); err != nil {
+		return err
 	}
-	if len(spec.Destination.Repository) > 200 || !repoPattern.MatchString(spec.Destination.Repository) {
-		return fmt.Errorf("destination repository %q is invalid", spec.Destination.Repository)
+	if err := validateBuildOptions(spec.Build, spec.Destination.CredentialsSecretRef); err != nil {
+		return err
 	}
-	if len(spec.Destination.Tags) == 0 {
-		return fmt.Errorf("at least one destination tag is required")
+	if err := validateCacheOptions(spec.Cache); err != nil {
+		return err
 	}
-	for _, t := range spec.Destination.Tags {
-		if !tagPattern.MatchString(string(t)) {
-			return fmt.Errorf("destination tag %q is invalid", t)
-		}
+	if err := validatePlatforms(spec.Platforms); err != nil {
+		return err
 	}
-	if spec.Source.Git != nil {
-		if err := validateGitURL(spec.Source.Git.URL); err != nil {
-			return err
-		}
-		if err := validateGitRevision(spec.Source.Git.Revision); err != nil {
-			return err
-		}
+	if err := validateResourceCaps(spec, cfg); err != nil {
+		return err
 	}
 	if _, _, err := layout(spec.Source); err != nil {
 		return err
 	}
 	if df := EffectiveDockerfile(spec.Source); len(df) > MaxInlineDockerfileBytes {
 		return fmt.Errorf("the inline Dockerfile is %d bytes, more than %d", len(df), MaxInlineDockerfileBytes)
+	}
+	return nil
+}
+
+func validateDestination(dest v1.ImageBuildDestination) error {
+	if reg := normalizeRegistry(dest.Registry); reg != "" {
+		if !isValidRegistryRef(reg) {
+			return fmt.Errorf("destination registry %q is not a domain with an optional path", dest.Registry)
+		}
+		if netguard.IsBlockedHostname(registryHost(reg)) {
+			return fmt.Errorf("destination registry host %q is not allowed", registryHost(reg))
+		}
+	}
+	if ref := strings.TrimSpace(dest.CredentialsSecretRef); ref != "" {
+		if errs := validation.IsDNS1123Subdomain(ref); len(errs) > 0 {
+			return fmt.Errorf("credentialsSecretRef %q is not a valid Secret name: %s", ref, strings.Join(errs, "; "))
+		}
+	}
+	if len(dest.Repository) > 200 || !repoPattern.MatchString(dest.Repository) {
+		return fmt.Errorf("destination repository %q is invalid", dest.Repository)
+	}
+	if len(dest.Tags) == 0 {
+		return fmt.Errorf("at least one destination tag is required")
+	}
+	for _, t := range dest.Tags {
+		if !tagPattern.MatchString(string(t)) {
+			return fmt.Errorf("destination tag %q is invalid", t)
+		}
+	}
+	return nil
+}
+
+func validateSource(src v1.ImageBuildSource) error {
+	if src.Git != nil && src.Archive != nil {
+		return fmt.Errorf("source.git and source.archive cannot both be set")
+	}
+	if src.Git != nil {
+		if err := validateHTTPSURL("git.url", src.Git.URL); err != nil {
+			return err
+		}
+		if err := validateGitRevision(src.Git.Revision); err != nil {
+			return err
+		}
+		if ref := strings.TrimSpace(src.Git.CredentialsSecretRef); ref != "" {
+			if errs := validation.IsDNS1123Subdomain(ref); len(errs) > 0 {
+				return fmt.Errorf("git.credentialsSecretRef %q is invalid: %s", ref, strings.Join(errs, "; "))
+			}
+		}
+		if src.Git.Depth != nil && *src.Git.Depth < 0 {
+			return fmt.Errorf("git.depth %d must not be negative", *src.Git.Depth)
+		}
+	}
+	if src.Archive != nil {
+		if err := validateHTTPSURL("archive.url", src.Archive.URL); err != nil {
+			return err
+		}
+		if !sha256Pattern.MatchString(strings.ToLower(strings.TrimSpace(src.Archive.SHA256))) {
+			return fmt.Errorf("archive.sha256 must be 64 lowercase hex characters")
+		}
+		if ref := strings.TrimSpace(src.Archive.CredentialsSecretRef); ref != "" {
+			if errs := validation.IsDNS1123Subdomain(ref); len(errs) > 0 {
+				return fmt.Errorf("archive.credentialsSecretRef %q is invalid: %s", ref, strings.Join(errs, "; "))
+			}
+		}
+		if src.Archive.StripComponents < 0 || src.Archive.StripComponents > 16 {
+			return fmt.Errorf("archive.stripComponents %d must be between 0 and 16", src.Archive.StripComponents)
+		}
+	}
+	return nil
+}
+
+func validateBuildOptions(b *v1.ImageBuildOptions, pushSecretRef string) error {
+	if b == nil {
+		return nil
+	}
+	for _, kv := range []struct {
+		name string
+		m    map[string]string
+	}{
+		{"build.args", b.Args},
+		{"build.labels", b.Labels},
+		{"build.annotations", b.Annotations},
+	} {
+		if len(kv.m) > 64 {
+			return fmt.Errorf("%s exceeds maximum of 64 entries", kv.name)
+		}
+		for k, v := range kv.m {
+			if k == "" || len(k) > maxKVKeyBytes || hasControlOrSpace(k) || strings.Contains(k, "=") {
+				return fmt.Errorf("%s key %q is invalid", kv.name, k)
+			}
+			if len(v) > maxKVValueBytes {
+				return fmt.Errorf("%s value for key %q exceeds %d bytes", kv.name, k, maxKVValueBytes)
+			}
+		}
+	}
+	if t := strings.TrimSpace(b.Target); t != "" && !tagPattern.MatchString(t) {
+		return fmt.Errorf("build.target %q is invalid", b.Target)
+	}
+	pushName := strings.TrimSpace(pushSecretRef)
+	if pushName == "" {
+		pushName = naming.DefaultPushSecretName
+	}
+	seenIDs := make(map[string]bool, len(b.Secrets))
+	for _, s := range b.Secrets {
+		if !secretIDPattern.MatchString(s.ID) {
+			return fmt.Errorf("build.secrets id %q is invalid", s.ID)
+		}
+		if seenIDs[s.ID] {
+			return fmt.Errorf("duplicate build secret id %q", s.ID)
+		}
+		seenIDs[s.ID] = true
+		if errs := validation.IsDNS1123Subdomain(s.SecretName); len(errs) > 0 {
+			return fmt.Errorf("build.secrets secretName %q is invalid: %s", s.SecretName, strings.Join(errs, "; "))
+		}
+		if s.SecretName == pushName || s.SecretName == naming.DefaultPushSecretName {
+			return fmt.Errorf("build.secrets cannot mount push Secret %q", s.SecretName)
+		}
+	}
+	return nil
+}
+
+func validateCacheOptions(c *v1.ImageBuildCache) error {
+	if c == nil {
+		return nil
+	}
+	if t := strings.TrimSpace(c.Tag); t != "" && !tagPattern.MatchString(t) {
+		return fmt.Errorf("cache.tag %q is invalid", c.Tag)
+	}
+	if len(c.ExtraSources) > 4 {
+		return fmt.Errorf("cache.extraSources exceeds maximum of 4 items")
+	}
+	for _, src := range c.ExtraSources {
+		if strings.TrimSpace(src) == "" || hasControlOrSpace(src) {
+			return fmt.Errorf("cache.extraSources entry %q is invalid", src)
+		}
+		host, _, _ := strings.Cut(src, "/")
+		if netguard.IsBlockedHostname(host) {
+			return fmt.Errorf("cache.extraSources host %q is not allowed", host)
+		}
+	}
+	return nil
+}
+
+func validatePlatforms(platforms []v1.ImageBuildPlatform) error {
+	if len(platforms) > 4 {
+		return fmt.Errorf("platforms exceeds maximum of 4 items")
+	}
+	seen := make(map[string]bool, len(platforms))
+	for _, p := range platforms {
+		s := string(p)
+		if !platformPattern.MatchString(s) {
+			return fmt.Errorf("platform %q is not supported", s)
+		}
+		if seen[s] {
+			return fmt.Errorf("duplicate platform %q", s)
+		}
+		seen[s] = true
+	}
+	return nil
+}
+
+func validateResourceCaps(spec v1.ImageBuildSpec, cfg Config) error {
+	if spec.Timeout != nil {
+		if spec.Timeout.Duration <= 0 {
+			return fmt.Errorf("spec.timeout must be positive")
+		}
+		if maxT := cfg.EffectiveMaxBuildTimeout(); spec.Timeout.Duration > maxT {
+			return fmt.Errorf("spec.timeout %s exceeds operator maximum %s", spec.Timeout.Duration, maxT)
+		}
+	}
+	if spec.Resources != nil {
+		if err := checkResourceCap("cpu", spec.Resources.Limits.Cpu(), cfg.MaxBuildCPULimit); err != nil {
+			return err
+		}
+		if err := checkResourceCap("cpu request", spec.Resources.Requests.Cpu(), cfg.MaxBuildCPULimit); err != nil {
+			return err
+		}
+		if err := checkResourceCap("memory", spec.Resources.Limits.Memory(), cfg.MaxBuildMemoryLimit); err != nil {
+			return err
+		}
+		if err := checkResourceCap("memory request", spec.Resources.Requests.Memory(), cfg.MaxBuildMemoryLimit); err != nil {
+			return err
+		}
+	}
+	if spec.StorageLimit != nil {
+		if spec.StorageLimit.Sign() <= 0 {
+			return fmt.Errorf("spec.storageLimit must be positive")
+		}
+		if err := checkResourceCap("storageLimit", spec.StorageLimit, cfg.MaxBuildStorageLimit); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkResourceCap(name string, requested *resource.Quantity, capLimit resource.Quantity) error {
+	if requested == nil || requested.IsZero() {
+		return nil
+	}
+	if requested.Sign() < 0 {
+		return fmt.Errorf("spec.resources %s must not be negative", name)
+	}
+	if !capLimit.IsZero() && requested.Cmp(capLimit) > 0 {
+		return fmt.Errorf("%s %s exceeds operator maximum %s", name, requested.String(), capLimit.String())
 	}
 	return nil
 }
@@ -373,7 +656,7 @@ func CleanPath(p string) (string, error) {
 
 // layout returns the build context and the Dockerfile path inside the build
 // container. An inline Dockerfile or synthesized baseImage+script wins over
-// the one in the repository, and without a repository the context is empty.
+// the one in the repository/archive, and without a repo/archive the context is empty.
 func layout(src v1.ImageBuildSource) (contextDir, dockerfilePath string, err error) {
 	if base := strings.TrimSpace(src.BaseImage); base != "" {
 		if hasControlOrSpace(base) || strings.HasPrefix(base, "-") || strings.ContainsAny(base, `"'#$\`) {
@@ -388,13 +671,27 @@ func layout(src v1.ImageBuildSource) (contextDir, dockerfilePath string, err err
 	}
 	inline := path.Join(dockerfileMount, DockerfileName)
 	inlineDF := EffectiveDockerfile(src)
-	if src.Git == nil {
+
+	var ctxPath, dfPath string
+	hasExternalCtx := false
+	switch {
+	case src.Git != nil:
+		hasExternalCtx = true
+		ctxPath = src.Git.ContextPath
+		dfPath = src.Git.DockerfilePath
+	case src.Archive != nil:
+		hasExternalCtx = true
+		ctxPath = src.Archive.ContextPath
+		dfPath = src.Archive.DockerfilePath
+	}
+
+	if !hasExternalCtx {
 		if inlineDF == "" {
-			return "", "", fmt.Errorf("a git repository, a Dockerfile, or baseImage with script is required")
+			return "", "", fmt.Errorf("a git repository, an archive, a Dockerfile, or baseImage with script is required")
 		}
 		return workspaceSrc, inline, nil
 	}
-	ctx, err := CleanPath(src.Git.ContextPath)
+	ctx, err := CleanPath(ctxPath)
 	if err != nil {
 		return "", "", fmt.Errorf("contextPath: %w", err)
 	}
@@ -402,15 +699,15 @@ func layout(src v1.ImageBuildSource) (contextDir, dockerfilePath string, err err
 	if inlineDF != "" {
 		return contextDir, inline, nil
 	}
-	df, err := CleanPath(src.Git.DockerfilePath)
+	df, err := CleanPath(dfPath)
 	if err != nil {
 		return "", "", fmt.Errorf("dockerfilePath: %w", err)
 	}
 	if df == "." {
-		return "", "", fmt.Errorf("dockerfilePath %q is not a file", src.Git.DockerfilePath)
+		return "", "", fmt.Errorf("dockerfilePath %q is not a file", dfPath)
 	}
 	if name := path.Base(df); strings.HasPrefix(name, "-") || hasControlOrSpace(name) {
-		return "", "", fmt.Errorf("dockerfilePath %q has an invalid file name", src.Git.DockerfilePath)
+		return "", "", fmt.Errorf("dockerfilePath %q has an invalid file name", dfPath)
 	}
 	return contextDir, path.Join(workspaceSrc, df), nil
 }
@@ -422,6 +719,11 @@ func ImageRefs(registry, repositoryPath string, dest v1.ImageBuildDestination) [
 		refs = append(refs, registry+"/"+repositoryPath+"/"+dest.Repository+":"+string(t))
 	}
 	return refs
+}
+
+// RepositoryRef returns the repository without tag: <registry>/<repoPath>/<repository>.
+func (c Config) RepositoryRef(namespace string, dest v1.ImageBuildDestination) string {
+	return c.EffectiveRegistry(dest) + "/" + c.RepositoryPath(namespace, dest) + "/" + dest.Repository
 }
 
 // ImageRefsFor returns the references an ImageBuild in namespace is pushed to.
@@ -439,13 +741,29 @@ func ParseDigest(msg string) string {
 	return ""
 }
 
+// ParseCommit returns the 40-char hex git commit SHA from clone's termination message, or "".
+func ParseCommit(msg string) string {
+	c := strings.TrimSpace(msg)
+	if commitPattern.MatchString(c) {
+		return c
+	}
+	return ""
+}
+
 // Labels returns the labels of the Job and the pods of an ImageBuild.
 func Labels(o Options) map[string]string {
-	return map[string]string{
+	l := map[string]string{
 		naming.LabelManagedBy:       naming.ManagedBy,
 		naming.LabelSourceNamespace: o.SourceNamespace,
 		naming.LabelImageBuild:      o.Name,
 	}
+	if o.JobRole != "" {
+		l[naming.LabelJobRole] = o.JobRole
+	}
+	if o.Platform != "" {
+		l[naming.LabelPlatform] = PlatformSlug(o.Platform)
+	}
+	return l
 }
 
 // networkArgs are the flags that tell an executor which internal destinations it may reach.
@@ -462,12 +780,24 @@ func (c Config) networkArgs(includeRegistries bool) []string {
 	for _, h := range c.AllowedHosts {
 		hosts[strings.ToLower(h)] = struct{}{}
 	}
-	args := make([]string, 0, len(hosts)+len(c.AllowedCIDRs))
+	args := make([]string, 0, len(hosts)+len(c.AllowedCIDRs)+4)
 	for _, h := range slices.Sorted(maps.Keys(hosts)) {
 		args = append(args, "--allow-host="+h)
 	}
 	for _, cidr := range c.AllowedCIDRs {
 		args = append(args, "--allow-cidr="+strings.TrimSpace(cidr))
+	}
+	if strings.TrimSpace(c.CustomCAConfigMapName) != "" {
+		args = append(args, "--ca-file="+caBundleFile)
+	}
+	if p := strings.TrimSpace(c.HTTPProxy); p != "" {
+		args = append(args, "--http-proxy="+p)
+	}
+	if p := strings.TrimSpace(c.HTTPSProxy); p != "" {
+		args = append(args, "--https-proxy="+p)
+	}
+	if p := strings.TrimSpace(c.NoProxy); p != "" {
+		args = append(args, "--no-proxy="+p)
 	}
 	return args
 }
@@ -498,7 +828,7 @@ func restrictedSecurityContext() *corev1.SecurityContext {
 	}
 }
 
-// auxResources are the resources of the clone and push containers.
+// auxResources are the resources of the clone, push, and index containers.
 func auxResources() corev1.ResourceRequirements {
 	return corev1.ResourceRequirements{
 		Requests: corev1.ResourceList{
@@ -517,13 +847,33 @@ func emptyDir(limit *resource.Quantity) corev1.VolumeSource {
 	return corev1.VolumeSource{EmptyDir: ed}
 }
 
+func effectiveBuildResources(cfg Config, override *corev1.ResourceRequirements) corev1.ResourceRequirements {
+	res := *cfg.Resources.DeepCopy()
+	if override == nil {
+		return res
+	}
+	if res.Requests == nil && len(override.Requests) > 0 {
+		res.Requests = corev1.ResourceList{}
+	}
+	if res.Limits == nil && len(override.Limits) > 0 {
+		res.Limits = corev1.ResourceList{}
+	}
+	for k, v := range override.Requests {
+		res.Requests[k] = v.DeepCopy()
+	}
+	for k, v := range override.Limits {
+		res.Limits[k] = v.DeepCopy()
+	}
+	return res
+}
+
 // Job renders the Job that clones the repository, builds the image and pushes
 // it to the registry, under the restricted Pod Security level.
 func Job(o Options) (*batchv1.Job, error) {
 	if err := o.Config.Validate(); err != nil {
 		return nil, err
 	}
-	if err := Validate(o.Name, o.Spec); err != nil {
+	if err := ValidateWithConfig(o.Name, o.Spec, o.Config); err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(o.PushSecretName) == "" {
@@ -538,15 +888,23 @@ func Job(o Options) (*batchv1.Job, error) {
 	if registry == "" {
 		return nil, fmt.Errorf("no image registry is configured")
 	}
-	refs := ImageRefs(registry, cfg.RepositoryPath(o.SourceNamespace, o.Spec.Destination), o.Spec.Destination)
+	refs := o.DestinationOverride
+	if len(refs) == 0 {
+		refs = ImageRefs(registry, cfg.RepositoryPath(o.SourceNamespace, o.Spec.Destination), o.Spec.Destination)
+	}
 	labels := Labels(o)
 	storage := cfg.StorageLimit
+	if o.Spec.StorageLimit != nil && !o.Spec.StorageLimit.IsZero() {
+		storage = o.Spec.StorageLimit.DeepCopy()
+	}
 	tmpLimit := resource.MustParse("1Gi")
+	metaLimit := resource.MustParse("1Mi")
 
 	volumes := []corev1.Volume{
 		{Name: volSrc, VolumeSource: emptyDir(&storage)},
 		{Name: volWork, VolumeSource: emptyDir(&storage)},
 		{Name: volOCI, VolumeSource: emptyDir(&storage)},
+		{Name: volMeta, VolumeSource: emptyDir(&metaLimit)},
 		{Name: volTmp, VolumeSource: emptyDir(&tmpLimit)},
 		{Name: volPush, VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
 			SecretName:  o.PushSecretName,
@@ -554,6 +912,19 @@ func Job(o Options) (*batchv1.Job, error) {
 			DefaultMode: new(int32(0o440)),
 		}}},
 	}
+
+	var caMounts []corev1.VolumeMount
+	if caCM := strings.TrimSpace(cfg.CustomCAConfigMapName); caCM != "" {
+		volumes = append(volumes, corev1.Volume{Name: volCA, VolumeSource: corev1.VolumeSource{
+			ConfigMap: &corev1.ConfigMapVolumeSource{
+				LocalObjectReference: corev1.LocalObjectReference{Name: caCM},
+				Optional:             new(true),
+				Items:                []corev1.KeyToPath{{Key: caBundleKey, Path: caBundleKey}},
+			},
+		}})
+		caMounts = []corev1.VolumeMount{{Name: volCA, MountPath: caBundleDir, ReadOnly: true}}
+	}
+
 	pullMounts := []corev1.VolumeMount(nil)
 	if len(o.PullSecretNames) > 0 {
 		sources := make([]corev1.VolumeProjection, 0, len(o.PullSecretNames))
@@ -578,9 +949,11 @@ func Job(o Options) (*batchv1.Job, error) {
 		{Name: volSrc, MountPath: workspaceSrc, ReadOnly: true},
 		{Name: volWork, MountPath: workspaceWork},
 		{Name: volOCI, MountPath: workspaceOCI},
+		{Name: volMeta, MountPath: workspaceMeta, ReadOnly: true},
 		{Name: volTmp, MountPath: tmpDir},
 	}
 	buildMounts = append(buildMounts, pullMounts...)
+	buildMounts = append(buildMounts, caMounts...)
 	if df := EffectiveDockerfile(o.Spec.Source); df != "" {
 		podAnnotations = map[string]string{naming.AnnotationDockerfile: df}
 		volumes = append(volumes, corev1.Volume{Name: volDockerfile, VolumeSource: corev1.VolumeSource{
@@ -591,12 +964,14 @@ func Job(o Options) (*batchv1.Job, error) {
 		}})
 		buildMounts = append(buildMounts, corev1.VolumeMount{Name: volDockerfile, MountPath: dockerfileMount, ReadOnly: true})
 	}
+
 	buildArgs := []string{
 		"build",
 		"--context=" + contextDir,
 		"--dockerfile=" + dockerfilePath,
 		"--oci-layout=" + workspaceOCI,
 		"--workdir=" + workspaceWork,
+		"--meta-dir=" + workspaceMeta,
 	}
 	if len(pullMounts) > 0 {
 		buildArgs = append(buildArgs, "--auth-dir="+pullAuthDir)
@@ -607,7 +982,25 @@ func Job(o Options) (*batchv1.Job, error) {
 		}})
 		buildMounts = append(buildMounts, corev1.VolumeMount{Name: volCache, MountPath: workspaceCache})
 		buildArgs = append(buildArgs, "--cache-dir="+workspaceCache)
+		if cfg.CacheMaxBytes > 0 {
+			buildArgs = append(buildArgs, "--cache-max-bytes="+strconv.FormatInt(cfg.CacheMaxBytes, 10))
+		}
 	}
+
+	buildArgs, volumes, buildMounts = appendBuildOptions(o.Spec.Build, buildArgs, volumes, buildMounts)
+
+	targetPlatform := effectiveTargetPlatform(o)
+	if targetPlatform != "" {
+		buildArgs = append(buildArgs, "--platform="+targetPlatform)
+	}
+	for _, prefix := range cfg.AllowedBaseImagePrefixes {
+		if p := strings.TrimSpace(prefix); p != "" {
+			buildArgs = append(buildArgs, "--allowed-base-image-prefix="+p)
+		}
+	}
+	var cacheRef string
+	cacheRef, buildArgs = appendRemoteCacheArgs(o, cfg, targetPlatform, buildArgs)
+
 	buildArgs = append(buildArgs, cfg.registryArgs()...)
 	buildArgs = append(buildArgs, cfg.networkArgs(true)...)
 
@@ -617,26 +1010,12 @@ func Job(o Options) (*batchv1.Job, error) {
 		{Name: "HOME", Value: tmpDir},
 	}
 	var inits []corev1.Container
-	if g := o.Spec.Source.Git; g != nil {
-		revision := g.Revision
-		if revision == "" {
-			revision = "HEAD"
+	cloneContainer, gitAuthVol := renderSourceInitContainer(o.Spec.Source, image, tmpEnv, caMounts, cfg)
+	if cloneContainer != nil {
+		if gitAuthVol != nil {
+			volumes = append(volumes, *gitAuthVol)
 		}
-		cloneArgs := append([]string{"clone", "--url=" + g.URL, "--revision=" + revision, "--dest=" + workspaceSrc},
-			cfg.networkArgs(false)...)
-		inits = append(inits, corev1.Container{
-			Name:  ContainerClone,
-			Image: image,
-			Args:  cloneArgs,
-			Env:   tmpEnv,
-			VolumeMounts: []corev1.VolumeMount{
-				{Name: volSrc, MountPath: workspaceSrc},
-				{Name: volTmp, MountPath: tmpDir},
-			},
-			Resources:                auxResources(),
-			SecurityContext:          restrictedSecurityContext(),
-			TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
-		})
+		inits = append(inits, *cloneContainer)
 	}
 	inits = append(inits, corev1.Container{
 		Name:  ContainerBuild,
@@ -646,7 +1025,7 @@ func Job(o Options) (*batchv1.Job, error) {
 			{Name: "PROOT_TMP_DIR", Value: tmpDir},
 		}, tmpEnv...),
 		VolumeMounts:             buildMounts,
-		Resources:                *cfg.Resources.DeepCopy(),
+		Resources:                effectiveBuildResources(cfg, o.Spec.Resources),
 		SecurityContext:          restrictedSecurityContext(),
 		TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
 	})
@@ -656,18 +1035,22 @@ func Job(o Options) (*batchv1.Job, error) {
 		pushArgs = append(pushArgs, "--destination="+ref)
 	}
 	pushArgs = append(pushArgs, "--termination-log="+terminationLog)
+	if cacheRef != "" {
+		pushArgs = append(pushArgs, "--cache-to="+cacheRef)
+	}
 	if len(pullMounts) > 0 {
 		pushArgs = append(pushArgs, "--pull-auth-dir="+pullAuthDir)
 	}
 	pushArgs = append(pushArgs, "--auth-dir="+pushAuthDir)
 	pushArgs = append(pushArgs, cfg.registryArgs()...)
 	pushArgs = append(pushArgs, cfg.networkArgs(true)...)
-	pushMounts := make([]corev1.VolumeMount, 0, 3+len(pullMounts))
+	pushMounts := make([]corev1.VolumeMount, 0, 3+len(pullMounts)+len(caMounts))
 	pushMounts = append(pushMounts,
 		corev1.VolumeMount{Name: volOCI, MountPath: workspaceOCI, ReadOnly: true},
 		corev1.VolumeMount{Name: volTmp, MountPath: tmpDir},
 	)
 	pushMounts = append(pushMounts, pullMounts...)
+	pushMounts = append(pushMounts, caMounts...)
 	pushMounts = append(pushMounts, corev1.VolumeMount{Name: volPush, MountPath: pushAuthDir, ReadOnly: true})
 	push := corev1.Container{
 		Name:                     ContainerPush,
@@ -688,19 +1071,28 @@ func Job(o Options) (*batchv1.Job, error) {
 	if cfg.JobTTL > 0 {
 		ttl = new(int32(cfg.JobTTL / time.Second))
 	}
+	timeout := Timeout
+	if o.Spec.Timeout != nil && o.Spec.Timeout.Duration > 0 {
+		timeout = o.Spec.Timeout.Duration
+	}
+	nodeSelector := platformNodeSelector(cfg.NodeSelector, targetPlatform)
+	jobName := o.JobName
+	if jobName == "" {
+		jobName = o.Name
+	}
 
 	return &batchv1.Job{
-		ObjectMeta: metav1.ObjectMeta{Name: o.Name, Namespace: o.Namespace(), Labels: labels},
+		ObjectMeta: metav1.ObjectMeta{Name: jobName, Namespace: o.Namespace(), Labels: labels},
 		Spec: batchv1.JobSpec{
 			BackoffLimit:            new(int32(0)),
-			ActiveDeadlineSeconds:   new(int64(Timeout / time.Second)),
+			ActiveDeadlineSeconds:   new(int64(timeout / time.Second)),
 			TTLSecondsAfterFinished: ttl,
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: labels, Annotations: podAnnotations},
 				Spec: corev1.PodSpec{
 					RestartPolicy:                corev1.RestartPolicyNever,
 					RuntimeClassName:             runtimeClassName,
-					NodeSelector:                 maps.Clone(cfg.NodeSelector),
+					NodeSelector:                 nodeSelector,
 					Tolerations:                  slices.Clone(cfg.Tolerations),
 					AutomountServiceAccountToken: new(false),
 					EnableServiceLinks:           new(false),
@@ -716,6 +1108,195 @@ func Job(o Options) (*batchv1.Job, error) {
 			},
 		},
 	}, nil
+}
+
+func effectiveTargetPlatform(o Options) string {
+	if p := strings.TrimSpace(o.Platform); p != "" {
+		return p
+	}
+	if len(o.Spec.Platforms) == 1 {
+		return string(o.Spec.Platforms[0])
+	}
+	return ""
+}
+
+func appendBuildOptions(
+	b *v1.ImageBuildOptions,
+	buildArgs []string,
+	volumes []corev1.Volume,
+	buildMounts []corev1.VolumeMount,
+) ([]string, []corev1.Volume, []corev1.VolumeMount) {
+	if b == nil {
+		return buildArgs, volumes, buildMounts
+	}
+	for _, k := range slices.Sorted(maps.Keys(b.Args)) {
+		buildArgs = append(buildArgs, "--build-arg="+k+"="+b.Args[k])
+	}
+	if t := strings.TrimSpace(b.Target); t != "" {
+		buildArgs = append(buildArgs, "--target="+t)
+	}
+	for _, k := range slices.Sorted(maps.Keys(b.Labels)) {
+		buildArgs = append(buildArgs, "--label="+k+"="+b.Labels[k])
+	}
+	for _, k := range slices.Sorted(maps.Keys(b.Annotations)) {
+		buildArgs = append(buildArgs, "--annotation="+k+"="+b.Annotations[k])
+	}
+	if len(b.Secrets) > 0 {
+		projections := make([]corev1.VolumeProjection, 0, len(b.Secrets))
+		for _, sec := range b.Secrets {
+			key := strings.TrimSpace(sec.Key)
+			if key == "" {
+				key = sec.ID
+			}
+			projections = append(projections, corev1.VolumeProjection{Secret: &corev1.SecretProjection{
+				LocalObjectReference: corev1.LocalObjectReference{Name: sec.SecretName},
+				Items:                []corev1.KeyToPath{{Key: key, Path: sec.ID}},
+			}})
+			buildArgs = append(buildArgs, "--secret="+sec.ID+"="+buildSecretsDir+"/"+sec.ID)
+		}
+		volumes = append(volumes, corev1.Volume{Name: volBuildSecrets, VolumeSource: corev1.VolumeSource{
+			Projected: &corev1.ProjectedVolumeSource{Sources: projections, DefaultMode: new(int32(0o440))},
+		}})
+		buildMounts = append(buildMounts, corev1.VolumeMount{
+			Name: volBuildSecrets, MountPath: buildSecretsDir, ReadOnly: true,
+		})
+	}
+	return buildArgs, volumes, buildMounts
+}
+
+func appendRemoteCacheArgs(o Options, cfg Config, targetPlatform string, buildArgs []string) (string, []string) {
+	if o.Spec.Cache == nil || !o.Spec.Cache.Enabled {
+		return "", buildArgs
+	}
+	cacheTag := strings.TrimSpace(o.Spec.Cache.Tag)
+	if cacheTag == "" {
+		cacheTag = DefaultCacheTag
+	}
+	if targetPlatform != "" && len(o.Spec.Platforms) > 1 {
+		cacheTag = cacheTag + "-" + PlatformSlug(targetPlatform)
+	}
+	cacheRef := cfg.RepositoryRef(o.SourceNamespace, o.Spec.Destination) + ":" + cacheTag
+	buildArgs = append(buildArgs, "--cache-from="+cacheRef, "--write-cache-metadata=true")
+	for _, extra := range o.Spec.Cache.ExtraSources {
+		if e := strings.TrimSpace(extra); e != "" {
+			buildArgs = append(buildArgs, "--cache-from="+e)
+		}
+	}
+	return cacheRef, buildArgs
+}
+
+func renderSourceInitContainer(
+	src v1.ImageBuildSource,
+	image string,
+	tmpEnv []corev1.EnvVar,
+	caMounts []corev1.VolumeMount,
+	cfg Config,
+) (*corev1.Container, *corev1.Volume) {
+	mounts := []corev1.VolumeMount{
+		{Name: volSrc, MountPath: workspaceSrc},
+		{Name: volMeta, MountPath: workspaceMeta},
+		{Name: volTmp, MountPath: tmpDir},
+	}
+	mounts = append(mounts, caMounts...)
+	var authVol *corev1.Volume
+
+	if g := src.Git; g != nil {
+		revision := g.Revision
+		if revision == "" {
+			revision = "HEAD"
+		}
+		args := []string{
+			"clone",
+			"--url=" + g.URL,
+			"--revision=" + revision,
+			"--dest=" + workspaceSrc,
+			"--meta-dir=" + workspaceMeta,
+			"--termination-log=" + terminationLog,
+		}
+		if g.Depth != nil {
+			args = append(args, "--depth="+strconv.Itoa(int(*g.Depth)))
+		}
+		if g.Submodules {
+			args = append(args, "--submodules=true")
+		}
+		if ref := strings.TrimSpace(g.CredentialsSecretRef); ref != "" {
+			authVol = &corev1.Volume{
+				Name: volGitAuth,
+				VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
+					SecretName:  ref,
+					DefaultMode: new(int32(0o440)),
+				}},
+			}
+			mounts = append(mounts, corev1.VolumeMount{Name: volGitAuth, MountPath: gitAuthDir, ReadOnly: true})
+			args = append(args, "--auth-dir="+gitAuthDir)
+		}
+		args = append(args, cfg.networkArgs(false)...)
+		return &corev1.Container{
+			Name:                     ContainerClone,
+			Image:                    image,
+			Args:                     args,
+			Env:                      tmpEnv,
+			VolumeMounts:             mounts,
+			Resources:                auxResources(),
+			SecurityContext:          restrictedSecurityContext(),
+			TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
+		}, authVol
+	}
+
+	if a := src.Archive; a != nil {
+		args := []string{
+			"fetch-archive",
+			"--url=" + a.URL,
+			"--sha256=" + strings.ToLower(strings.TrimSpace(a.SHA256)),
+			"--dest=" + workspaceSrc,
+			"--meta-dir=" + workspaceMeta,
+		}
+		if a.StripComponents > 0 {
+			args = append(args, "--strip-components="+strconv.Itoa(int(a.StripComponents)))
+		}
+		if ref := strings.TrimSpace(a.CredentialsSecretRef); ref != "" {
+			authVol = &corev1.Volume{
+				Name: volGitAuth,
+				VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
+					SecretName:  ref,
+					DefaultMode: new(int32(0o440)),
+				}},
+			}
+			mounts = append(mounts, corev1.VolumeMount{Name: volGitAuth, MountPath: gitAuthDir, ReadOnly: true})
+			args = append(args, "--auth-dir="+gitAuthDir)
+		}
+		args = append(args, cfg.networkArgs(false)...)
+		return &corev1.Container{
+			Name:                     ContainerClone,
+			Image:                    image,
+			Args:                     args,
+			Env:                      tmpEnv,
+			VolumeMounts:             mounts,
+			Resources:                auxResources(),
+			SecurityContext:          restrictedSecurityContext(),
+			TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
+		}, authVol
+	}
+
+	return nil, nil
+}
+
+func platformNodeSelector(base map[string]string, platform string) map[string]string {
+	out := maps.Clone(base)
+	p := strings.TrimSpace(platform)
+	if p == "" {
+		return out
+	}
+	parts := strings.Split(p, "/")
+	if len(parts) < 2 {
+		return out
+	}
+	if out == nil {
+		out = map[string]string{}
+	}
+	out["kubernetes.io/os"] = parts[0]
+	out["kubernetes.io/arch"] = parts[1]
+	return out
 }
 
 // ExitMessage describes a non-zero exit of a build pod container.

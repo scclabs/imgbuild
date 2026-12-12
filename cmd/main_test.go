@@ -48,7 +48,10 @@ func TestHelmValuesAndCLIFlagsParity(t *testing.T) {
 	for _, m := range regexp.MustCompile(`- --([a-z0-9-]+)=`).FindAllStringSubmatch(string(tmpl), -1) {
 		rendered[m[1]] = true
 	}
-	known := map[string]bool{"metrics-bind-address": true, "health-probe-bind-address": true, "leader-elect": true}
+	known := map[string]bool{
+		"metrics-bind-address": true, "metrics-secure": true,
+		"health-probe-bind-address": true, "leader-elect": true,
+	}
 	fs.VisitAll(func(f *flag.Flag) {
 		known[f.Name] = true
 		if !rendered[f.Name] {

@@ -46,8 +46,29 @@ imagePullSecrets: []
 nodeSelector: {}
 tolerations: []
 affinity: {}
+topologySpreadConstraints: []
 podAnnotations: {}
 podLabels: {}
+
+# Optional PodDisruptionBudget for HA multi-replica deployments.
+podDisruptionBudget:
+  enabled: false
+  minAvailable: 1
+
+# Optional NetworkPolicy restricting operator pod ingress/egress.
+operatorNetworkPolicy:
+  enabled: false
+
+# Optional Prometheus metrics endpoint and Prometheus Operator ServiceMonitor.
+metrics:
+  enabled: false
+  secure: false
+  port: 8080
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    scrapeTimeout: 10s
+    additionalLabels: {}
 
 # The build configuration, passed to the manager as flags.
 config:
@@ -87,12 +108,37 @@ config:
     memoryLimit: 4Gi
   # Size limit of each scratch volume of a build pod.
   buildStorageLimit: 10Gi
+  # Optional ConfigMap name in each <ns>-build holding ca-certificates.crt.
+  customCAConfigMapName: ""
+  # Optional HTTP/HTTPS proxy settings for build containers (SSRF-guarded by netguard).
+  proxy:
+    httpProxy: ""
+    httpsProxy: ""
+    noProxy: ""
+  # Optional list of allowed FROM base image prefixes (empty allows any registry).
+  allowedBaseImagePrefixes: []
   # How long a failed build Job is kept for its logs. Successful Jobs are
-  # deleted as soon as their result is recorded.
+  # deleted right away unless succeededJobTTL > 0.
   jobTTL: 1h
+  # How long a successful build Job is kept for its logs before deletion (0 deletes immediately).
+  succeededJobTTL: 0s
+  # Optional TTL after which terminal ImageBuild CRs are deleted (0 disables).
+  completedBuildTTL: 0s
+  # Optional concurrency limits across cluster and per source namespace (0 disables).
+  concurrency:
+    maxBuilds: 0
+    maxBuildsPerNamespace: 0
+  # Optional hard caps on per-build spec.timeout / spec.resources / spec.storageLimit overrides.
+  limits:
+    maxBuildTimeout: 4h
+    maxBuildCPULimit: ""
+    maxBuildMemoryLimit: ""
+    maxBuildStorageLimit: ""
   # Optional PersistentVolumeClaim, in each build namespace, that caches base
   # image layers across builds.
   buildCacheClaimName: ""
+  # Optional byte cap for LRU eviction of buildCacheClaimName (0 disables).
+  buildCacheMaxBytes: 0
   # Create a NetworkPolicy in every build namespace that denies ingress,
   # denies in-cluster pod egress except allowedNamespaces, and denies egress
   # to deniedCIDRs as a network-level backstop to the executor checks.
@@ -114,6 +160,9 @@ registry:
     existingSecret: ""
     usernameKey: username
     passwordKey: password
+    # Optional Secret in the release namespace holding a custom Harbor CA cert (key: ca.crt).
+    caSecret: ""
+    caKey: ca.crt
     insecure: false
     allowInsecureHTTP: false
     clusterName: ""

@@ -42,6 +42,7 @@ type Config struct {
 	Password            string
 	Insecure            bool
 	AllowInsecureHTTP   bool
+	CAFile              string
 	ClusterName         string
 	ProjectPrefix       string
 	PublicProject       string
@@ -169,6 +170,27 @@ type Provider interface {
 	DeleteProject(ctx context.Context, name string) error
 	CreateRobot(ctx context.Context, req CreateRobotRequest) (*RobotAccount, error)
 	DeleteRobot(ctx context.Context, id int64) error
+}
+
+// TagRetentionPolicy configures registry tag retention cleanup rules.
+type TagRetentionPolicy struct {
+	KeepLastCount     *int32
+	KeepDays          *int32
+	ExcludeTagPattern string
+	Schedule          string
+}
+
+// ProjectPolicies describes optional declarative governance policies for a project.
+type ProjectPolicies struct {
+	AutoScan             *bool
+	ImmutableTagPatterns []string
+	TagRetention         *TagRetentionPolicy
+}
+
+// ProjectPolicyProvider is an optional Provider extension for syncing project-level
+// Harbor policies (auto-scan, immutable tags, and tag retention rules).
+type ProjectPolicyProvider interface {
+	SyncProjectPolicies(ctx context.Context, projectID int64, projectName string, policies ProjectPolicies) error
 }
 
 // IsNil reports whether p is nil or a typed-nil interface value (e.g. (*harbor.Client)(nil)).

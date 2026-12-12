@@ -20,6 +20,15 @@ const (
 	// namespace whose credentials are mounted read-only into the build and push
 	// containers so builds can pull private base images (value = "true").
 	LabelPullSecret = "imgbuild.scclabs.dev/pull-secret"
+	// LabelBuildSecret marks a Secret in a build namespace explicitly allowed
+	// to be mounted read-only into the build container via spec.build.secrets (value = "true").
+	LabelBuildSecret = "imgbuild.scclabs.dev/build-secret"
+	// LabelPlatform records the target platform slug on multi-arch platform sub-Jobs.
+	LabelPlatform = "imgbuild.scclabs.dev/platform"
+	// LabelJobRole distinguishes build jobs ("build", "platform", "index").
+	LabelJobRole = "imgbuild.scclabs.dev/job-role"
+	// LabelTemplate marks ImageBuilds instantiated by an ImageBuildTemplate.
+	LabelTemplate = "imgbuild.scclabs.dev/template"
 	// LabelRegistry opts a namespace into ("enabled") or out of ("disabled")
 	// automatic ImageRegistry provisioning.
 	LabelRegistry = "imgbuild.scclabs.dev/registry"
@@ -29,6 +38,12 @@ const (
 	// AnnotationRetainJob on an ImageBuild keeps its Job and pods after a
 	// successful build for debugging (value = "true"). The Job TTL still applies.
 	AnnotationRetainJob = "imgbuild.scclabs.dev/retain-job"
+	// AnnotationCancel on an ImageBuild gracefully cancels an active or queued build (value = "true").
+	AnnotationCancel = "imgbuild.scclabs.dev/cancel"
+	// AnnotationRotateAt on an ImageRegistry triggers immediate dual-slot robot rotation when changed.
+	AnnotationRotateAt = "imgbuild.scclabs.dev/rotate-at"
+	// AnnotationTrigger on an ImageBuildTemplate triggers an immediate build run when changed.
+	AnnotationTrigger = "imgbuild.scclabs.dev/trigger"
 	// AnnotationDockerfile carries the inline Dockerfile on the build pod. It is
 	// projected into the build container with the downward API, so no
 	// ConfigMap has to be created and garbage collected.

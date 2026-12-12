@@ -335,6 +335,31 @@ func (c *RegistryClient) puller(ctx context.Context, insecure bool) (*remote.Pul
 // Push writes img once to the first destination and tags every other
 // destination in the same repository, returning the manifest digest.
 func (c *RegistryClient) Push(ctx context.Context, img v1.Image, destRefs []string) (string, error) {
+	return c.pushTaggable(ctx, "image", img, destRefs, func(ref name.Reference, opts []remote.Option) error {
+		return remote.Write(ref, img, opts...)
+	})
+}
+
+// PushIndex writes an OCI ImageIndex once to the first destination and tags every
+// other destination in the same repository, returning the index digest.
+func (c *RegistryClient) PushIndex(ctx context.Context, idx v1.ImageIndex, destRefs []string) (string, error) {
+	return c.pushTaggable(ctx, "image index", idx, destRefs, func(ref name.Reference, opts []remote.Option) error {
+		return remote.WriteIndex(ref, idx, opts...)
+	})
+}
+
+type digestableTaggable interface {
+	remote.Taggable
+	Digest() (v1.Hash, error)
+}
+
+func (c *RegistryClient) pushTaggable(
+	ctx context.Context,
+	kind string,
+	item digestableTaggable,
+	destRefs []string,
+	writeFn func(name.Reference, []remote.Option) error,
+) (string, error) {
 	if len(destRefs) == 0 {
 		return "", fmt.Errorf("at least one destination reference is required")
 	}
@@ -352,19 +377,19 @@ func (c *RegistryClient) Push(ctx context.Context, img v1.Image, destRefs []stri
 	for i, ref := range refs {
 		opts := c.options(ctx, insecure[i])
 		if containsRepo(written, ref.Context()) {
-			if err := remote.Put(ref, img, opts...); err != nil {
-				return "", fmt.Errorf("tag image %q: %w", ref.Name(), err)
+			if err := remote.Put(ref, item, opts...); err != nil {
+				return "", fmt.Errorf("tag %s %q: %w", kind, ref.Name(), err)
 			}
 			continue
 		}
-		if err := remote.Write(ref, img, opts...); err != nil {
-			return "", fmt.Errorf("push image %q: %w", ref.Name(), err)
+		if err := writeFn(ref, opts); err != nil {
+			return "", fmt.Errorf("push %s %q: %w", kind, ref.Name(), err)
 		}
 		written = append(written, ref.Context())
 	}
-	digest, err := img.Digest()
+	digest, err := item.Digest()
 	if err != nil {
-		return "", fmt.Errorf("compute image digest: %w", err)
+		return "", fmt.Errorf("compute %s digest: %w", kind, err)
 	}
 	return digest.String(), nil
 }

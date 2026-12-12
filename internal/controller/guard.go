@@ -55,7 +55,8 @@ func NewGuardedClient(c client.Client, operatorNamespace string) client.Client {
 var ErrWriteOutsideBuildNamespace = fmt.Errorf("imgbuild only writes to build namespaces")
 
 func (g *guardedClient) check(obj client.Object) error {
-	if _, ok := obj.(*v1.ImageBuild); ok {
+	switch obj.(type) {
+	case *v1.ImageBuild, *v1.ImageBuildTemplate:
 		return nil
 	}
 	ns := obj.GetNamespace()

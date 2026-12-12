@@ -35,6 +35,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/moby/buildkit/frontend/dockerfile/instructions"
+	"github.com/moby/buildkit/frontend/dockerfile/parser"
 	"github.com/moby/buildkit/frontend/dockerfile/shell"
 )
 
@@ -80,23 +81,35 @@ func (e *Executor) Build(ctx context.Context) (*BuildResult, error) {
 		return nil, fmt.Errorf("create oci layout %q: %w", e.opts.OCILayout, err)
 	}
 
-	plan, err := PlanDockerfile(e.opts.DockerfilePath, e.opts.ContextDir, e.opts.Platform, e.opts.BuildArgs)
+	plan, err := PlanDockerfileWithOptions(
+		e.opts.DockerfilePath,
+		e.opts.ContextDir,
+		e.opts.Platform,
+		e.opts.BuildArgs,
+		PlanOptions{
+			Target:                   e.opts.Target,
+			AllowedBaseImagePrefixes: e.opts.AllowedBaseImagePrefixes,
+		},
+	)
 	if err != nil {
 		return nil, err
 	}
 
+	remoteCache := loadRemoteCaches(ctx, e.reg, e.opts.CacheFrom)
 	sess := &buildSession{
-		exec:        e,
-		plan:        plan,
-		shlex:       shell.NewLex(plan.EscapeToken),
-		blobDir:     blobs,
-		stageImages: make(map[int]v1.Image, len(plan.Stages)),
-		stageByName: make(map[string]int, len(plan.Stages)),
-		stageRootfs: make(map[int]string),
-		stageMeta:   make(map[int]*MetaStore),
-		extRootfs:   make(map[string]string),
-		extMeta:     make(map[string]*MetaStore),
-		now:         time.Now().UTC(),
+		exec:         e,
+		plan:         plan,
+		shlex:        shell.NewLex(plan.EscapeToken),
+		blobDir:      blobs,
+		stageImages:  make(map[int]v1.Image, len(plan.Stages)),
+		stageByName:  make(map[string]int, len(plan.Stages)),
+		stageRootfs:  make(map[int]string),
+		stageMeta:    make(map[int]*MetaStore),
+		extRootfs:    make(map[string]string),
+		extMeta:      make(map[string]*MetaStore),
+		remoteCache:  remoteCache,
+		cacheRecords: make(map[string]CachedStageRecord),
+		now:          time.Now().UTC(),
 	}
 
 	allFast := true
@@ -116,10 +129,23 @@ func (e *Executor) Build(ctx context.Context) (*BuildResult, error) {
 		finalImg = img
 	}
 
+	finalImg, err = applyFinalMetadata(finalImg, e.opts, sess.now)
+	if err != nil {
+		return nil, fmt.Errorf("apply final image metadata: %w", err)
+	}
+
 	written, err := writeLayout(e.opts.OCILayout, finalImg, e.reg.Sources())
 	if err != nil {
 		return nil, fmt.Errorf("write oci layout %q: %w", e.opts.OCILayout, err)
 	}
+	if e.opts.WriteCacheMetadata && len(sess.cacheRecords) > 0 {
+		cacheMeta := CacheMetadata{Version: 1, Stages: sess.cacheRecords}
+		if cerr := writeJSONFile(filepath.Join(e.opts.OCILayout, CacheMetadataFile), cacheMeta); cerr != nil {
+			return nil, fmt.Errorf("write cache metadata: %w", cerr)
+		}
+	}
+	pruneCacheDir(e.opts.CacheDir, e.opts.CacheMaxBytes, e.opts.Logger)
+
 	res := &BuildResult{
 		Digest:       written.digest.String(),
 		FastPath:     allFast,
@@ -163,6 +189,13 @@ func Push(ctx context.Context, opts PushOptions) (string, error) {
 	if digest != img.digest.String() {
 		return "", fmt.Errorf("pushed digest %s does not match oci layout digest %s", digest, img.digest)
 	}
+	if strings.TrimSpace(opts.CacheTo) != "" {
+		if cerr := pushCacheManifest(ctx, pushReg, img, opts.CacheTo); cerr != nil {
+			opts.Logger("Warning: failed to push cache manifest cacheTo=%s err=%v", opts.CacheTo, cerr)
+		} else {
+			opts.Logger("Pushed layer cache manifest cacheTo=%s", opts.CacheTo)
+		}
+	}
 	if err := WriteTerminationLog(opts.TerminationLog, digest); err != nil {
 		return "", err
 	}
@@ -181,6 +214,8 @@ type buildSession struct {
 	stageMeta       map[int]*MetaStore
 	extRootfs       map[string]string
 	extMeta         map[string]*MetaStore
+	remoteCache     map[string]CachedStageRecord
+	cacheRecords    map[string]CachedStageRecord
 	stickyNoSeccomp bool
 	now             time.Time
 }
@@ -208,11 +243,33 @@ func (s *buildSession) runStage(ctx context.Context, ps PlannedStage) (v1.Image,
 	if err != nil {
 		return nil, err
 	}
+	cacheKey := s.stageCacheKey(ps, baseImg)
+	if cachedImg, hit, cerr := s.tryStageCacheHit(ctx, ps, cacheKey); cerr != nil {
+		return nil, cerr
+	} else if hit {
+		return cachedImg, nil
+	}
+
 	origCF, err := baseImg.ConfigFile()
 	if err != nil {
 		return nil, fmt.Errorf("read base image config: %w", err)
 	}
+	parentOnBuild := slices.Clone(origCF.Config.OnBuild)
 	cf := cloneConfigFile(origCF, s.exec.opts.Platform, ps.IsScratch, s.now)
+	cf.Config.OnBuild = nil
+
+	onBuildCmds, err := parseOnBuildTriggers(parentOnBuild)
+	if err != nil {
+		return nil, fmt.Errorf("parse base image ONBUILD triggers: %w", err)
+	}
+	allCommands := ps.Commands
+	effectiveMode := ps.Mode
+	if len(onBuildCmds) > 0 {
+		allCommands = append(onBuildCmds, ps.Commands...)
+		if m := determineStageMode(allCommands, s.exec.opts.ContextDir); m > effectiveMode {
+			effectiveMode = m
+		}
+	}
 
 	shellCmd := slices.Clone(cf.Config.Shell)
 	if len(shellCmd) == 0 {
@@ -221,7 +278,7 @@ func (s *buildSession) runStage(ctx context.Context, ps PlannedStage) (v1.Image,
 
 	st := &stageState{
 		index:    ps.Index,
-		mode:     ps.Mode,
+		mode:     effectiveMode,
 		img:      baseImg,
 		cfg:      cf,
 		env:      slices.Clone(cf.Config.Env),
@@ -230,7 +287,7 @@ func (s *buildSession) runStage(ctx context.Context, ps PlannedStage) (v1.Image,
 		layerMT:  layerMediaType(baseImg),
 	}
 
-	if ps.Mode == ModeFast {
+	if effectiveMode == ModeFast {
 		st.fastBuilder = newFastLayerBuilder(s.now, baseImg, ps.IsScratch)
 	} else {
 		rootfs := filepath.Join(s.exec.opts.WorkDir, "stages", strconv.Itoa(ps.Index), "rootfs")
@@ -249,7 +306,7 @@ func (s *buildSession) runStage(ctx context.Context, ps PlannedStage) (v1.Image,
 		st.ms = ms
 	}
 
-	for _, rawCmd := range ps.Commands {
+	for _, rawCmd := range allCommands {
 		if err := s.applyCommand(ctx, st, rawCmd); err != nil {
 			return nil, err
 		}
@@ -266,6 +323,8 @@ func (s *buildSession) runStage(ctx context.Context, ps PlannedStage) (v1.Image,
 		return nil, fmt.Errorf("update stage config: %w", err)
 	}
 	st.img = finalImg
+
+	s.recordStageCache(cacheKey, st.img)
 
 	if s.plan.NeedCopyFrom[ps.Index] {
 		if st.mode == ModeFast {
@@ -285,6 +344,75 @@ func (s *buildSession) runStage(ctx context.Context, ps PlannedStage) (v1.Image,
 	}
 
 	return st.img, nil
+}
+
+func (s *buildSession) stageCacheKey(ps PlannedStage, baseImg v1.Image) string {
+	if len(s.remoteCache) == 0 && !s.exec.opts.WriteCacheMetadata {
+		return ""
+	}
+	baseDigest := "scratch"
+	if !ps.IsScratch {
+		if d, err := baseImg.Digest(); err == nil {
+			baseDigest = d.String()
+		}
+	}
+	key, err := computeStageCacheKey(
+		baseDigest, s.exec.opts.Platform, ps,
+		s.plan.GlobalArgs, s.plan.BuildArgs, s.exec.opts.ContextDir, s.plan,
+	)
+	if err != nil {
+		return ""
+	}
+	return key
+}
+
+func (s *buildSession) tryStageCacheHit(ctx context.Context, ps PlannedStage, cacheKey string) (v1.Image, bool, error) {
+	if cacheKey == "" || len(s.remoteCache) == 0 {
+		return nil, false, nil
+	}
+	rec, ok := s.remoteCache[cacheKey]
+	if !ok {
+		return nil, false, nil
+	}
+	cachedImg, err := reconstructCachedImage(ctx, s.exec.reg, rec)
+	if err != nil {
+		return nil, false, nil
+	}
+	s.exec.opts.Logger("Stage cache hit stage=%d key=%s", ps.Index, cacheKey[:12])
+	if s.exec.opts.WriteCacheMetadata {
+		s.cacheRecords[cacheKey] = rec
+	}
+	if s.plan.NeedCopyFrom[ps.Index] {
+		rootfs := filepath.Join(s.exec.opts.WorkDir, "stages", strconv.Itoa(ps.Index), "rootfs")
+		ms := NewMetaStore()
+		if uerr := UnpackImageToDir(cachedImg, rootfs, ms, s.exec.opts.Limits); uerr != nil {
+			return nil, false, fmt.Errorf("materialize cached stage %d for COPY --from: %w", ps.Index, uerr)
+		}
+		s.stageRootfs[ps.Index] = rootfs
+		s.stageMeta[ps.Index] = ms
+	}
+	return cachedImg, true, nil
+}
+
+func (s *buildSession) recordStageCache(cacheKey string, img v1.Image) {
+	if cacheKey == "" || !s.exec.opts.WriteCacheMetadata {
+		return
+	}
+	m, err := img.Manifest()
+	if err != nil {
+		return
+	}
+	rawCF, err := img.RawConfigFile()
+	if err != nil {
+		return
+	}
+	mt, _ := img.MediaType()
+	s.cacheRecords[cacheKey] = CachedStageRecord{
+		Key:        cacheKey,
+		MediaType:  mt,
+		Layers:     slices.Clone(m.Layers),
+		ConfigJSON: rawCF,
+	}
 }
 
 func (s *buildSession) resolveBaseImage(ctx context.Context, ps PlannedStage) (v1.Image, error) {
@@ -359,6 +487,16 @@ func (s *buildSession) applyCommand(ctx context.Context, st *stageState, rawCmd 
 		st.cfg.Config.Cmd = resolveCmdLine(st.shellCmd, cmd.ShellDependantCmdLine)
 		st.emptyHistories = append(st.emptyHistories, emptyHistory(s.now, "CMD"))
 		return nil
+	case *instructions.HealthCheckCommand:
+		return s.applyHealthCheckCommand(st, cmd)
+	case *instructions.OnbuildCommand:
+		st.cfg.Config.OnBuild = append(st.cfg.Config.OnBuild, cmd.Expression)
+		st.emptyHistories = append(st.emptyHistories, emptyHistory(s.now, "ONBUILD "+cmd.Expression))
+		return nil
+	case *instructions.MaintainerCommand:
+		st.cfg.Author = cmd.Maintainer
+		st.emptyHistories = append(st.emptyHistories, emptyHistory(s.now, "MAINTAINER "+cmd.Maintainer))
+		return nil
 	case *instructions.WorkdirCommand:
 		return s.applyWorkdirCommand(st, cmd, expander)
 	case *instructions.CopyCommand:
@@ -366,10 +504,96 @@ func (s *buildSession) applyCommand(ctx context.Context, st *stageState, rawCmd 
 	case *instructions.AddCommand:
 		return s.applyAddCommand(ctx, st, cmd, expander)
 	case *instructions.RunCommand:
-		return s.applyRunCommand(ctx, st, cmd)
+		return s.applyRunCommand(ctx, st, cmd, expander)
 	default:
 		return fmt.Errorf("unsupported Dockerfile instruction %q", rawCmd.Name())
 	}
+}
+
+func (s *buildSession) applyHealthCheckCommand(st *stageState, cmd *instructions.HealthCheckCommand) error {
+	if cmd.Health == nil {
+		st.cfg.Config.Healthcheck = nil
+	} else {
+		st.cfg.Config.Healthcheck = &v1.HealthConfig{
+			Test:        slices.Clone(cmd.Health.Test),
+			Interval:    cmd.Health.Interval,
+			Timeout:     cmd.Health.Timeout,
+			StartPeriod: cmd.Health.StartPeriod,
+			Retries:     cmd.Health.Retries,
+		}
+	}
+	st.emptyHistories = append(st.emptyHistories, emptyHistory(s.now, cmd.String()))
+	return nil
+}
+
+func parseOnBuildTriggers(triggers []string) ([]instructions.Command, error) {
+	if len(triggers) == 0 {
+		return nil, nil
+	}
+	out := make([]instructions.Command, 0, len(triggers))
+	for _, expr := range triggers {
+		expr = strings.TrimSpace(expr)
+		if expr == "" {
+			continue
+		}
+		parsed, err := parser.Parse(strings.NewReader(expr + "\n"))
+		if err != nil {
+			return nil, fmt.Errorf("parse ONBUILD %q: %w", expr, err)
+		}
+		for _, child := range parsed.AST.Children {
+			cmd, cerr := instructions.ParseCommand(child)
+			if cerr != nil {
+				return nil, fmt.Errorf("parse ONBUILD command %q: %w", expr, cerr)
+			}
+			switch cmd.Name() {
+			case "from", "onbuild":
+				return nil, fmt.Errorf("ONBUILD trigger %q cannot contain %s", expr, cmd.Name())
+			}
+			out = append(out, cmd)
+		}
+	}
+	return out, nil
+}
+
+func applyFinalMetadata(img v1.Image, opts Options, now time.Time) (v1.Image, error) {
+	labels := make(map[string]string, len(opts.Labels)+3)
+	// Seed standard OCI provenance labels when available (user labels take precedence).
+	labels["org.opencontainers.image.created"] = now.UTC().Format(time.RFC3339)
+	if metaDir := strings.TrimSpace(opts.MetaDir); metaDir != "" {
+		if src := strings.TrimSpace(readOptionalFile(filepath.Join(metaDir, MetaSourceFile))); src != "" {
+			labels["org.opencontainers.image.source"] = src
+		}
+		if sha := strings.TrimSpace(readOptionalFile(filepath.Join(metaDir, MetaCommitFile))); sha != "" {
+			labels["org.opencontainers.image.revision"] = sha
+		}
+	}
+	maps.Copy(labels, opts.Labels)
+
+	cf, err := img.ConfigFile()
+	if err != nil {
+		return nil, err
+	}
+	cf = cf.DeepCopy()
+	if cf.Config.Labels == nil {
+		cf.Config.Labels = make(map[string]string, len(labels))
+	}
+	for k, v := range labels {
+		// Preserve existing Dockerfile LABEL for auto-populated OCI keys unless explicitly overridden by opts.Labels.
+		if _, explicit := opts.Labels[k]; !explicit {
+			if _, exists := cf.Config.Labels[k]; exists {
+				continue
+			}
+		}
+		cf.Config.Labels[k] = v
+	}
+	img, err = mutate.ConfigFile(img, cf)
+	if err != nil {
+		return nil, err
+	}
+	if len(opts.Annotations) > 0 {
+		img = mutate.Annotations(img, opts.Annotations).(v1.Image)
+	}
+	return img, nil
 }
 
 func (s *buildSession) applyArgCommand(
@@ -742,7 +966,11 @@ func (s *buildSession) applyRunCommand(
 	ctx context.Context,
 	st *stageState,
 	cmd *instructions.RunCommand,
+	expander instructions.SingleWordExpander,
 ) error {
+	if err := cmd.Expand(expander); err != nil {
+		return fmt.Errorf("expand RUN mounts: %w", err)
+	}
 	uid, gid, homeDir, err := ResolveUser(st.cfg.Config.User, st.rootfs)
 	if err != nil {
 		return fmt.Errorf("resolve USER %q for RUN: %w", st.cfg.Config.User, err)
@@ -772,17 +1000,25 @@ func (s *buildSession) applyRunCommand(
 	if err != nil {
 		return err
 	}
+	runMounts, err := s.prepareRunMounts(ctx, st, cmd)
+	if err != nil {
+		restore()
+		return err
+	}
+	maps.Copy(excludeUnchanged, runMounts.exclude)
 
 	runCmd := resolveCmdLine(st.shellCmd, cmd.ShellDependantCmdLine)
 	spec := PRootExecSpec{
-		PRootBin: s.exec.opts.PRootBin,
-		Rootfs:   st.rootfs,
-		UID:      uid,
-		GID:      gid,
-		WorkDir:  workDir,
-		Command:  runCmd,
-		Stdout:   s.exec.opts.Stdout,
-		Stderr:   s.exec.opts.Stderr,
+		PRootBin:   s.exec.opts.PRootBin,
+		Rootfs:     st.rootfs,
+		UID:        uid,
+		GID:        gid,
+		WorkDir:    workDir,
+		Command:    runCmd,
+		ExtraBinds: runMounts.binds,
+		ExtraEnv:   runMounts.env,
+		Stdout:     s.exec.opts.Stdout,
+		Stderr:     s.exec.opts.Stderr,
 	}
 	runErr := executePRootWithFallback(
 		ctx,
@@ -795,6 +1031,7 @@ func (s *buildSession) applyRunCommand(
 		&s.stickyNoSeccomp,
 		s.exec.opts.Logger,
 	)
+	runMounts.cleanup()
 	restore()
 	if runErr != nil {
 		return fmt.Errorf("RUN %s: %w", strings.Join(runCmd, " "), runErr)
