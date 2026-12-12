@@ -52,6 +52,7 @@ type RegistryAutoProvisionReconciler struct {
 	Selector           labels.Selector
 	OperatorNamespace  string
 	ReservedNamespaces []string
+	DefaultPushSecret  v1.PushSecretMode
 	ShardIndex         int
 	ShardTotal         int
 }
@@ -107,6 +108,10 @@ func (r *RegistryAutoProvisionReconciler) Reconcile(ctx context.Context, req ctr
 		return ctrl.Result{}, err
 	}
 
+	pushMode := r.DefaultPushSecret
+	if pushMode == "" {
+		pushMode = v1.PushSecretBuildNamespace
+	}
 	ir := &v1.ImageRegistry{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      naming.SingletonImageRegistryName,
@@ -117,7 +122,7 @@ func (r *RegistryAutoProvisionReconciler) Reconcile(ctx context.Context, req ctr
 			},
 		},
 		Spec: v1.ImageRegistrySpec{
-			PushSecret:     v1.PushSecretBuildNamespace,
+			PushSecret:     pushMode,
 			DeletionPolicy: v1.DeletionRetain,
 		},
 	}

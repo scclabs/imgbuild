@@ -68,12 +68,13 @@ const (
 	registryPhaseError    = "Error"
 	registryPhaseDisabled = "Disabled"
 
-	reasonDisabled            = "Disabled"
-	reasonProvisioned         = "Provisioned"
-	reasonReservedNamespace   = "ReservedNamespace"
-	reasonReservedProjectName = "ReservedProjectName"
-	reasonProjectConflict     = "ProjectConflict"
-	reasonRegistryError       = "RegistryError"
+	reasonDisabled                  = "Disabled"
+	reasonProvisioned               = "Provisioned"
+	reasonReservedNamespace         = "ReservedNamespace"
+	reasonReservedProjectName       = "ReservedProjectName"
+	reasonProjectConflict           = "ProjectConflict"
+	reasonRegistryError             = "RegistryError"
+	reasonSameNamespacePushDisabled = "SameNamespacePushDisabled"
 )
 
 var reservedHarborProjects = map[string]struct{}{
@@ -99,6 +100,7 @@ type ImageRegistryReconciler struct {
 	OperatorNamespace       string
 	ReservedNamespaces      []string
 	ReservedProjects        []string
+	AllowSameNamespacePush  bool
 	MaxConcurrentReconciles int
 	ShardIndex              int
 	ShardTotal              int
@@ -194,8 +196,8 @@ func (r *ImageRegistryReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		ir.Status.Phase = registryPhaseConflict
 		ir.Status.Message = fmt.Sprintf("namespace %s is reserved by the platform", ns)
 		setReadyCondition(&ir.Status.Conditions, ir.Generation, metav1.ConditionFalse, reasonReservedNamespace, ir.Status.Message)
-		if conditionReason(orig.Status.Conditions, v1.ConditionReady) != reasonReservedNamespace {
-			r.recordEventf(ir, corev1.EventTypeWarning, reasonReservedNamespace, "Validate",
+		if readyConditionReason(orig.Status.Conditions) != reasonReservedNamespace {
+			r.recordWarningf(ir, reasonReservedNamespace, "Validate",
 				"Namespace %s is reserved by the platform", ns)
 		}
 		return ctrl.Result{}, r.patchStatusIfChanged(ctx, ir, orig)
@@ -213,7 +215,7 @@ func (r *ImageRegistryReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 
 	if ir.Spec.Enabled != nil && !*ir.Spec.Enabled {
-		if err := r.cleanupSecrets(ctx, ir, ns); err != nil {
+		if err := r.cleanupSecrets(ctx, ns); err != nil {
 			setReadyCondition(&ir.Status.Conditions, ir.Generation, metav1.ConditionFalse, "RevokeFailed", err.Error())
 			_ = r.patchStatusIfChanged(ctx, ir, orig)
 			return ctrl.Result{}, fmt.Errorf("revoke registry credentials: %w", err)
@@ -259,11 +261,11 @@ func (r *ImageRegistryReconciler) patchStatusIfChanged(ctx context.Context, ir, 
 	return client.IgnoreNotFound(r.Status().Patch(ctx, ir, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})))
 }
 
-func (r *ImageRegistryReconciler) recordEventf(obj client.Object, eventType, reason, action, msgFmt string, args ...any) {
+func (r *ImageRegistryReconciler) recordWarningf(obj client.Object, reason, action, msgFmt string, args ...any) {
 	if r.Recorder == nil {
 		return
 	}
-	r.Recorder.Eventf(obj, nil, eventType, reason, action, msgFmt, args...)
+	r.Recorder.Eventf(obj, nil, corev1.EventTypeWarning, reason, action, msgFmt, args...)
 }
 
 func effectivePushSecretMode(ir *v1.ImageRegistry) v1.PushSecretMode {
@@ -289,10 +291,20 @@ func (r *ImageRegistryReconciler) reconcileHarbor(
 		ir.Status.Message = msg
 		setReadyCondition(&ir.Status.Conditions, ir.Generation, metav1.ConditionFalse, reason, msg)
 		if !prevConflict {
-			r.recordEventf(ir, corev1.EventTypeWarning, reasonProjectConflict, "ProvisionRegistry",
+			r.recordWarningf(ir, reasonProjectConflict, "ProvisionRegistry",
 				"Registry project %q rejected: %s", projectName, msg)
 		}
 		return registryConflictRetry, nil
+	}
+	if effectivePushSecretMode(ir) == v1.PushSecretSameNamespace && !r.AllowSameNamespacePush {
+		msg := "spec.pushSecret=SameNamespace requires --registry-allow-same-namespace-push=true"
+		ir.Status.Phase = registryPhaseError
+		ir.Status.Message = msg
+		setReadyCondition(&ir.Status.Conditions, ir.Generation, metav1.ConditionFalse, reasonSameNamespacePushDisabled, msg)
+		if readyConditionReason(orig.Status.Conditions) != reasonSameNamespacePushDisabled {
+			r.recordWarningf(ir, reasonSameNamespacePushDisabled, "Validate", "%s", msg)
+		}
+		return 0, nil
 	}
 
 	quotaBytes := cfg.StorageQuotaBytes
@@ -326,7 +338,7 @@ func (r *ImageRegistryReconciler) reconcileHarbor(
 			ir.Status.Message = err.Error()
 			setReadyCondition(&ir.Status.Conditions, ir.Generation, metav1.ConditionFalse, reasonProjectConflict, err.Error())
 			if !prevConflict {
-				r.recordEventf(ir, corev1.EventTypeWarning, reasonProjectConflict, "ProvisionRegistry",
+				r.recordWarningf(ir, reasonProjectConflict, "ProvisionRegistry",
 					"Registry project %q conflict: %s", projectName, err.Error())
 			}
 			return registryConflictRetry, nil
@@ -357,7 +369,7 @@ func (r *ImageRegistryReconciler) reconcileHarbor(
 		naming.LabelManagedBy: naming.ManagedBy,
 	}
 
-	pullRequeue, pullDockerCfg, err := reconcileHarborRobotSecret(
+	pullRes, err := reconcileHarborRobotSecret(
 		ctx, r.Client, reader, r.Harbor, now, ownerDesc,
 		ns, naming.DefaultPullSecretName, robotBase+"-pull", tenantLabels,
 		harborPullPermissions(proj.Name, cfg.PublicProject),
@@ -366,6 +378,7 @@ func (r *ImageRegistryReconciler) reconcileHarbor(
 		setReadyCondition(&ir.Status.Conditions, ir.Generation, metav1.ConditionFalse, "PullSecretFailed", err.Error())
 		return 0, fmt.Errorf("reconcile pull robot secret: %w", err)
 	}
+	pullRequeue, pullDockerCfg := pullRes.requeue, pullRes.dockerCfg
 
 	var saRequeue time.Duration
 	attachDefault := ir.Spec.AttachToDefaultSA == nil || *ir.Spec.AttachToDefaultSA
@@ -426,13 +439,14 @@ func (r *ImageRegistryReconciler) reconcilePushSecret(
 		naming.LabelSourceNamespace: ns,
 	}
 
-	switch effectivePushSecretMode(ir) {
-	case v1.PushSecretBuildNamespace:
+	mode := effectivePushSecretMode(ir)
+	switch mode {
+	case v1.PushSecretBuildNamespace, v1.PushSecretSameNamespace:
 		if err := ensureManagedBuildNamespace(ctx, r.Client, r.NetworkPolicy, ns, bns); err != nil {
 			setReadyCondition(&ir.Status.Conditions, ir.Generation, metav1.ConditionFalse, "BuildNamespaceFailed", err.Error())
 			return 0, "", fmt.Errorf("ensure build namespace %s: %w", bns, err)
 		}
-		pushRequeue, _, err := reconcileHarborRobotSecret(
+		pushRes, err := reconcileHarborRobotSecret(
 			ctx, r.Client, reader, r.Harbor, now, ownerDesc,
 			bns, naming.DefaultPushSecretName, robotBase+"-push", buildLabels,
 			harborPushPermissions(projectName),
@@ -452,22 +466,25 @@ func (r *ImageRegistryReconciler) reconcilePushSecret(
 			setReadyCondition(&ir.Status.Conditions, ir.Generation, metav1.ConditionFalse, "BuildPullSecretFailed", err.Error())
 			return 0, "", fmt.Errorf("mirror pull secret to build namespace %s: %w", bns, err)
 		}
-		return pushRequeue, naming.DefaultPushSecretName, nil
-
-	case v1.PushSecretSameNamespace:
-		pushRequeue, _, err := reconcileHarborRobotSecret(
-			ctx, r.Client, reader, r.Harbor, now, ownerDesc,
-			ns, naming.DefaultPushSecretName, robotBase+"-push", tenantLabels,
-			harborPushPermissions(projectName),
-		)
-		if err != nil {
-			setReadyCondition(&ir.Status.Conditions, ir.Generation, metav1.ConditionFalse, "PushSecretFailed", err.Error())
-			return 0, "", fmt.Errorf("reconcile push robot secret: %w", err)
+		if mode == v1.PushSecretSameNamespace {
+			if err := syncManagedDockerConfigSecret(
+				ctx, r.Client, reader, ns, naming.DefaultPushSecretName, tenantLabels, pushRes.mirrorAnnotations, pushRes.dockerCfg,
+			); err != nil {
+				setReadyCondition(&ir.Status.Conditions, ir.Generation, metav1.ConditionFalse, "PushSecretFailed", err.Error())
+				return 0, "", fmt.Errorf("mirror push secret to tenant namespace %s: %w", ns, err)
+			}
+		} else if r.AllowSameNamespacePush {
+			if err := revokeHarborRobotSecret(
+				ctx, r.Client, reader, r.Harbor, ownerDesc,
+				types.NamespacedName{Namespace: ns, Name: naming.DefaultPushSecretName}, tenantLabels,
+			); err != nil {
+				return 0, "", err
+			}
 		}
-		return pushRequeue, naming.DefaultPushSecretName, nil
+		return pushRes.requeue, naming.DefaultPushSecretName, nil
 
 	default:
-		// PushSecretNone: clean up any previously managed push Secret in <ns>-build and mirrored pull Secret.
+		// PushSecretNone: clean up any previously managed push Secret and mirrored pull Secret.
 		if err := revokeHarborRobotSecret(
 			ctx, r.Client, reader, r.Harbor, ownerDesc,
 			types.NamespacedName{Namespace: bns, Name: naming.DefaultPushSecretName}, buildLabels,
@@ -476,6 +493,14 @@ func (r *ImageRegistryReconciler) reconcilePushSecret(
 		}
 		if err := deleteManagedSecret(ctx, r.Client, reader, types.NamespacedName{Namespace: bns, Name: naming.DefaultPullSecretName}, buildLabels); err != nil {
 			return 0, "", err
+		}
+		if r.AllowSameNamespacePush {
+			if err := revokeHarborRobotSecret(
+				ctx, r.Client, reader, r.Harbor, ownerDesc,
+				types.NamespacedName{Namespace: ns, Name: naming.DefaultPushSecretName}, tenantLabels,
+			); err != nil {
+				return 0, "", err
+			}
 		}
 		return 0, "", nil
 	}
@@ -506,7 +531,7 @@ func (r *ImageRegistryReconciler) holdsRobotFor(ctx context.Context, ns, project
 	return false, nil
 }
 
-func (r *ImageRegistryReconciler) cleanupSecrets(ctx context.Context, ir *v1.ImageRegistry, ns string) error {
+func (r *ImageRegistryReconciler) cleanupSecrets(ctx context.Context, ns string) error {
 	r.clearOIDCGroup(ns)
 	ownerDesc := "ns/" + ns
 	reader := r.reader()
@@ -527,18 +552,16 @@ func (r *ImageRegistryReconciler) cleanupSecrets(ctx context.Context, ir *v1.Ima
 		return err
 	}
 
-	switch effectivePushSecretMode(ir) {
-	case v1.PushSecretBuildNamespace:
-		if err := revokeHarborRobotSecret(
-			ctx, r.Client, reader, r.Harbor, ownerDesc,
-			types.NamespacedName{Namespace: bns, Name: naming.DefaultPushSecretName}, buildLabels,
-		); err != nil {
-			return err
-		}
-		if err := deleteManagedSecret(ctx, r.Client, reader, types.NamespacedName{Namespace: bns, Name: naming.DefaultPullSecretName}, buildLabels); err != nil {
-			return err
-		}
-	case v1.PushSecretSameNamespace:
+	if err := revokeHarborRobotSecret(
+		ctx, r.Client, reader, r.Harbor, ownerDesc,
+		types.NamespacedName{Namespace: bns, Name: naming.DefaultPushSecretName}, buildLabels,
+	); err != nil {
+		return err
+	}
+	if err := deleteManagedSecret(ctx, r.Client, reader, types.NamespacedName{Namespace: bns, Name: naming.DefaultPullSecretName}, buildLabels); err != nil {
+		return err
+	}
+	if r.AllowSameNamespacePush {
 		if err := revokeHarborRobotSecret(
 			ctx, r.Client, reader, r.Harbor, ownerDesc,
 			types.NamespacedName{Namespace: ns, Name: naming.DefaultPushSecretName}, tenantLabels,
@@ -552,7 +575,7 @@ func (r *ImageRegistryReconciler) cleanupSecrets(ctx context.Context, ir *v1.Ima
 func (r *ImageRegistryReconciler) finalize(ctx context.Context, ir *v1.ImageRegistry, ns string) error {
 	log := logf.FromContext(ctx)
 	if !r.isReservedNamespace(ns) {
-		if err := r.cleanupSecrets(ctx, ir, ns); err != nil {
+		if err := r.cleanupSecrets(ctx, ns); err != nil {
 			return err
 		}
 	}
@@ -742,6 +765,26 @@ func nextRobotRotateDelay(now, exp time.Time, cfg registry.Config) time.Duration
 	return delay
 }
 
+type robotSecretResult struct {
+	requeue           time.Duration
+	dockerCfg         []byte
+	mirrorAnnotations map[string]string
+}
+
+func mirrorRobotAnnotations(slot, name, expiresAt string) map[string]string {
+	ann := map[string]string{}
+	if slot != "" {
+		ann[naming.AnnotationRobotSlot] = slot
+	}
+	if name != "" {
+		ann[naming.AnnotationRobotName] = name
+	}
+	if expiresAt != "" {
+		ann[naming.AnnotationRobotExpiresAt] = expiresAt
+	}
+	return ann
+}
+
 func reconcileHarborRobotSecret(
 	ctx context.Context,
 	c client.Client,
@@ -752,7 +795,7 @@ func reconcileHarborRobotSecret(
 	ns, secretName, robotPrefix string,
 	labels map[string]string,
 	perms []registry.Permission,
-) (time.Duration, []byte, error) {
+) (robotSecretResult, error) {
 	log := logf.FromContext(ctx)
 	cfg := hc.Config()
 	if reader == nil {
@@ -767,11 +810,11 @@ func reconcileHarborRobotSecret(
 		exists = false
 		cur = nil
 	} else if err != nil {
-		return 0, nil, err
+		return robotSecretResult{}, err
 	}
 
 	if exists && !registrySecretOwned(cur, labels) {
-		return 0, nil, fmt.Errorf("registry Secret %s/%s already exists and is not managed by %s", ns, secretName, ownerDesc)
+		return robotSecretResult{}, fmt.Errorf("registry Secret %s/%s already exists and is not managed by %s", ns, secretName, ownerDesc)
 	}
 
 	var requeue time.Duration
@@ -781,12 +824,12 @@ func reconcileHarborRobotSecret(
 			if !now.Before(retireAt) {
 				if err := hc.DeleteRobot(ctx, prevID); err != nil {
 					metrics.IncRegistryRotationFailure(ns, secretName)
-					return 0, nil, fmt.Errorf("retire previous harbor robot %d: %w", prevID, err)
+					return robotSecretResult{}, fmt.Errorf("retire previous harbor robot %d: %w", prevID, err)
 				}
 				log.Info("Retired previous Harbor robot slot", "owner", ownerDesc, "secret", secretName, "robotID", prevID)
 				if err := clearSecretRetirementAnnotations(ctx, c, cur); err != nil {
 					metrics.IncRegistryRotationFailure(ns, secretName)
-					return 0, nil, err
+					return robotSecretResult{}, err
 				}
 			} else {
 				requeue = retireAt.Sub(now)
@@ -798,10 +841,11 @@ func reconcileHarborRobotSecret(
 	var curSlot string
 	var curID int64
 	var curExp time.Time
+	var curRobotName string
 	if !needsProvision {
 		curSlot = cur.Annotations[naming.AnnotationRobotSlot]
 		curID, _ = strconv.ParseInt(cur.Annotations[naming.AnnotationRobotID], 10, 64)
-		curRobotName := cur.Annotations[naming.AnnotationRobotName]
+		curRobotName = cur.Annotations[naming.AnnotationRobotName]
 		exp, parseErr := time.Parse(time.RFC3339, cur.Annotations[naming.AnnotationRobotExpiresAt])
 		if parseErr != nil {
 			needsProvision = true
@@ -820,7 +864,11 @@ func reconcileHarborRobotSecret(
 	if !needsProvision {
 		metrics.ObserveRegistryRobotExpiryAt(ns, secretName, curExp)
 		requeue = minPositiveDuration(requeue, nextRobotRotateDelay(now, curExp, cfg))
-		return requeue, cur.Data[corev1.DockerConfigJsonKey], nil
+		return robotSecretResult{
+			requeue:           requeue,
+			dockerCfg:         cur.Data[corev1.DockerConfigJsonKey],
+			mirrorAnnotations: mirrorRobotAnnotations(curSlot, curRobotName, cur.Annotations[naming.AnnotationRobotExpiresAt]),
+		}, nil
 	}
 
 	nextSlot := robotSlotA
@@ -836,20 +884,21 @@ func reconcileHarborRobotSecret(
 	})
 	if err != nil {
 		metrics.IncRegistryRotationFailure(ns, secretName)
-		return 0, nil, err
+		return robotSecretResult{}, err
 	}
 
 	dockerCfg, err := registry.DockerConfigJSON(hc.RegistryHost(), robot.Name, robot.Secret)
 	if err != nil {
 		metrics.IncRegistryRotationFailure(ns, secretName)
-		return 0, nil, err
+		return robotSecretResult{}, err
 	}
 
+	expiresAt := robot.ExpiresAt.UTC().Format(time.RFC3339)
 	annotations := map[string]string{
 		naming.AnnotationRobotSlot:      nextSlot,
 		naming.AnnotationRobotName:      robot.Name,
 		naming.AnnotationRobotID:        strconv.FormatInt(robot.ID, 10),
-		naming.AnnotationRobotExpiresAt: robot.ExpiresAt.UTC().Format(time.RFC3339),
+		naming.AnnotationRobotExpiresAt: expiresAt,
 	}
 	if curID > 0 && curID != robot.ID {
 		retireAt := now.Add(cfg.RotationGracePeriod)
@@ -860,13 +909,17 @@ func reconcileHarborRobotSecret(
 
 	if err := syncManagedDockerConfigSecret(ctx, c, reader, ns, secretName, labels, annotations, dockerCfg); err != nil {
 		metrics.IncRegistryRotationFailure(ns, secretName)
-		return 0, nil, err
+		return robotSecretResult{}, err
 	}
 	metrics.ObserveRegistryRobotExpiryAt(ns, secretName, robot.ExpiresAt)
 	requeue = minPositiveDuration(requeue, nextRobotRotateDelay(now, robot.ExpiresAt, cfg))
 	log.Info("Provisioned Harbor robot Secret",
 		"owner", ownerDesc, "namespace", ns, "secret", secretName, "slot", nextSlot, "robot", robot.Name)
-	return requeue, dockerCfg, nil
+	return robotSecretResult{
+		requeue:           requeue,
+		dockerCfg:         dockerCfg,
+		mirrorAnnotations: mirrorRobotAnnotations(nextSlot, robot.Name, expiresAt),
+	}, nil
 }
 
 func syncManagedDockerConfigSecret(
@@ -1067,8 +1120,8 @@ func setReadyCondition(conds *[]metav1.Condition, gen int64, status metav1.Condi
 	})
 }
 
-func conditionReason(conds []metav1.Condition, condType string) string {
-	c := meta.FindStatusCondition(conds, condType)
+func readyConditionReason(conds []metav1.Condition) string {
+	c := meta.FindStatusCondition(conds, v1.ConditionReady)
 	if c == nil {
 		return ""
 	}
