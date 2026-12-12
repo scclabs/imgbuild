@@ -202,3 +202,259 @@ spec:
     storage: true
     subresources:
       status: {}
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.22.0
+  name: imageregistries.imgbuild.scclabs.dev
+spec:
+  group: imgbuild.scclabs.dev
+  names:
+    kind: ImageRegistry
+    listKind: ImageRegistryList
+    plural: imageregistries
+    shortNames:
+    - imr
+    singular: imageregistry
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .status.project
+      name: Project
+      type: string
+    - jsonPath: .status.ociPrefix
+      name: OCI
+      type: string
+    - jsonPath: .status.conditions[?(@.type=="Ready")].status
+      name: Ready
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          ImageRegistry provisions a Harbor project and dual-slot rotating pull/push
+          robot credentials for a tenant Namespace.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              ImageRegistrySpec configures Harbor project and credential provisioning for
+              the Namespace containing this singleton resource (metadata.name == "default").
+            properties:
+              allowAdopt:
+                description: |-
+                  allowAdopt permits binding to an existing Harbor project that does not carry
+                  this namespace's ownership label.
+                type: boolean
+              attachToDefaultSA:
+                description: |-
+                  attachToDefaultSA appends the managed pull Secret to the Namespace's default
+                  ServiceAccount imagePullSecrets (defaults to true when omitted).
+                type: boolean
+              deletionPolicy:
+                default: Retain
+                description: |-
+                  deletionPolicy controls whether deleting this resource deletes the Harbor project
+                  when empty and owned by this Namespace. Defaults to Retain.
+                enum:
+                - Retain
+                - Delete
+                type: string
+              enabled:
+                description: |-
+                  enabled toggles Harbor project and credential provisioning for this namespace.
+                  Defaults to true when omitted.
+                type: boolean
+              oidcAdminGroup:
+                description: |-
+                  oidcAdminGroup optionally names a Harbor OIDC user group to grant ProjectAdmin
+                  access on this Harbor project.
+                maxLength: 255
+                type: string
+              project:
+                description: |-
+                  project optionally overrides the Harbor project name.
+                  Empty defaults to the operator projectPrefix + metadata.namespace.
+                  Immutable once set or left empty.
+                maxLength: 255
+                minLength: 2
+                pattern: ^[a-z0-9]([-a-z0-9._]*[a-z0-9])?$
+                type: string
+                x-kubernetes-validations:
+                - message: spec.project must not use the reserved name library
+                  rule: self != 'library'
+              pushSecret:
+                default: BuildNamespace
+                description: |-
+                  pushSecret controls whether a push robot Secret is provisioned and where it is placed.
+                  Defaults to BuildNamespace.
+                enum:
+                - BuildNamespace
+                - None
+                - SameNamespace
+                type: string
+              storageQuota:
+                anyOf:
+                - type: integer
+                - type: string
+                description: |-
+                  storageQuota optionally caps Harbor project storage usage (e.g. "200Gi").
+                  Empty uses the operator default (--harbor-storage-quota-bytes).
+                pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                x-kubernetes-int-or-string: true
+            type: object
+            x-kubernetes-validations:
+            - message: spec.project is immutable
+              rule: has(oldSelf.project) == has(self.project) && (!has(self.project)
+                || oldSelf.project == self.project)
+          status:
+            description: ImageRegistryStatus defines the observed state of ImageRegistry.
+            properties:
+              conditions:
+                description: conditions represent the latest available observations
+                  of the ImageRegistry state.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              message:
+                description: message explains conflict, disabled, or error states.
+                type: string
+              observedGeneration:
+                description: observedGeneration is the most recent spec generation
+                  observed by the controller.
+                format: int64
+                type: integer
+              ociPrefix:
+                description: ociPrefix is the full OCI image prefix for this namespace
+                  (e.g. "registry.example.com/team-a").
+                type: string
+              phase:
+                description: phase is Ready | Conflict | Error | Disabled.
+                type: string
+              project:
+                description: project is the Harbor project name backing this namespace.
+                type: string
+              projectID:
+                description: projectID is Harbor's numeric project identifier.
+                format: int64
+                type: integer
+              projectURL:
+                description: projectURL is the direct Harbor Web UI URL for this project.
+                type: string
+              publicOciPrefix:
+                description: publicOciPrefix is the OCI image prefix for shared platform
+                  public images.
+                type: string
+              pullSecret:
+                description: pullSecret is the pull Secret name provisioned in the
+                  tenant namespace.
+                type: string
+              pushSecret:
+                description: pushSecret is the push Secret name provisioned (in <ns>-build
+                  or <ns>).
+                type: string
+              storageQuota:
+                anyOf:
+                - type: integer
+                - type: string
+                description: storageQuota is the effective Harbor project storage
+                  quota.
+                pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                x-kubernetes-int-or-string: true
+              storageUsed:
+                anyOf:
+                - type: integer
+                - type: string
+                description: storageUsed is the observed Harbor project storage usage,
+                  when reported by Harbor.
+                pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                x-kubernetes-int-or-string: true
+            type: object
+        type: object
+        x-kubernetes-validations:
+        - message: ImageRegistry is a per-namespace singleton whose metadata.name
+            must be 'default'
+          rule: self.metadata.name == 'default'
+    served: true
+    storage: true
+    subresources:
+      status: {}

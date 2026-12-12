@@ -122,7 +122,14 @@ EOF
 | `config.jobTTL` | `1h` | 失败 Job 的保留时长；成功 Job 在写入结果后立即删除 |
 | `config.buildCacheClaimName` | `""` | 可选基础镜像层缓存 PVC |
 | `config.buildNetworkPolicy.enabled` / `.allowedNamespaces` / `.deniedCIDRs` | `false` / `[]` / link-local | 构建命名空间 NetworkPolicy |
+| `registry.enabled` | `false` | 启用可选 Harbor `ImageRegistry` 控制器与按需 `registry-rbac.yaml` |
+| `registry.harbor.*` | — | Harbor 地址、凭据 Secret（注入 `HARBOR_USERNAME`/`HARBOR_PASSWORD`）、配额与机器人轮转参数 |
+| `registry.autoProvision.selector` | `""` | 自动创建 `ImageRegistry/default` 的命名空间标签选择器（如 `workspace.scclabs.dev/name`） |
+| `registry.reservedNamespaces` / `registry.reservedProjects` | `[]` / `[]` | 禁止 `ImageRegistry` 编排的额外保留命名空间与 Harbor 项目名 |
+| `registry.allowSameNamespacePush` | `false` | 允许 `spec.pushSecret=SameNamespace` 在业务命名空间写入推送 Secret |
+| `registry.admissionPolicy.*` | `enabled: false` | 可选 `ValidatingAdmissionPolicy`，限制普通租户修改特权字段 |
 | `rbac.aggregateToDefaultRoles` | `true` | 是否把 `imgbuild-edit`、`imgbuild-view` 聚合到内置角色 |
+| `rbac.aggregateToWorkspaceRoles` / `rbac.aggregateToExternalRunner` | `true` / `false` | 是否聚合到 `workspace.scclabs.dev` 成员角色（及可选 external-runner 角色） |
 | `resources` | requests `50m`/`128Mi`，limits `512Mi` | 算子资源 |
 | `imagePullSecrets`、`nodeSelector`、`tolerations`、`affinity`、`podAnnotations`、`podLabels` | 空 | 算子 Pod 调度与元数据 |
 | `nameOverride` / `fullnameOverride` | `""` | 资源命名 |
@@ -157,5 +164,20 @@ EOF
 | `--metrics-bind-address` | `0` | 指标服务地址 |
 | `--metrics-secure` | `true` | 指标走 HTTPS |
 | `--enable-http2` | `false` | 是否为指标服务启用 HTTP/2 |
+| `--enable-registry-controller` | `false` | 启用可选的 `ImageRegistry` 控制器与自动创建控制器 |
+| `--harbor-url` | `""` | Harbor 基础地址（启用仓库控制器时必填；凭据通过 `HARBOR_USERNAME`/`HARBOR_PASSWORD` 环境变量传入） |
+| `--harbor-insecure` | `false` | 跳过 Harbor API TLS 证书校验 |
+| `--harbor-allow-insecure-http` | `false` | 允许纯 `http://` Harbor 地址（仅本地测试） |
+| `--harbor-cluster-name` | `""` | 写入 Harbor 项目归属标签与机器人名的集群标识 |
+| `--harbor-project-prefix` | `""` | 推导默认 Harbor 项目名时的可选前缀 |
+| `--harbor-public-project` | `public` | 授予拉取机器人只读权限的公共 Harbor 项目 |
+| `--harbor-storage-quota-bytes` | `0` | 默认 Harbor 项目存储配额字节数（`0` 使用 Harbor 默认值，`-1` 不限） |
+| `--harbor-robot-ttl` | `720h` | Harbor 机器人凭据有效期 |
+| `--harbor-rotation-grace-period` | `10m` | 双槽位轮转后旧机器人回收宽限期 |
+| `--harbor-rotation-threshold` | `0.2` | 触发主动轮转的剩余有效期比例 |
+| `--registry-auto-provision-selector` | `""` | 自动创建 `ImageRegistry/default` 的命名空间标签选择器 |
+| `--registry-reserved-namespace` | — | 可重复，禁止 `ImageRegistry` 编排的额外保留命名空间 |
+| `--registry-reserved-project` | — | 可重复，禁止 `ImageRegistry` 使用的额外保留 Harbor 项目名 |
+| `--registry-allow-same-namespace-push` | `false` | 允许 `spec.pushSecret=SameNamespace` 在业务命名空间写入推送 Secret |
 
 `cmd/main_test.go` 中的 `TestHelmValuesAndCLIFlagsParity` 检查三处是否一致：每个构建参数都由 Chart 渲染、都在本文档中出现，Chart 也不渲染未知参数。

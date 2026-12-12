@@ -47,6 +47,20 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            {{- $reg := .Values.registry | default dict }}
+            {{- $harbor := $reg.harbor | default dict }}
+            {{- if and $reg.enabled $harbor.existingSecret }}
+            - name: HARBOR_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $harbor.existingSecret }}
+                  key: {{ $harbor.usernameKey | default "username" }}
+            - name: HARBOR_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $harbor.existingSecret }}
+                  key: {{ $harbor.passwordKey | default "password" }}
+            {{- end }}
           args:
             - --metrics-bind-address=0
             - --health-probe-bind-address=:8081
@@ -96,6 +110,50 @@ spec:
             {{- end }}
             {{- range .Values.config.buildNetworkPolicy.deniedCIDRs }}
             - --build-denied-cidr={{ . }}
+            {{- end }}
+            {{- end }}
+            {{- $reg := .Values.registry | default dict }}
+            {{- if $reg.enabled }}
+            {{- $harbor := $reg.harbor | default dict }}
+            {{- $autoProv := $reg.autoProvision | default dict }}
+            - --enable-registry-controller=true
+            - --harbor-url={{ $harbor.url }}
+            - --harbor-insecure={{ $harbor.insecure | default false }}
+            {{- if $harbor.allowInsecureHTTP }}
+            - --harbor-allow-insecure-http=true
+            {{- end }}
+            {{- with $harbor.clusterName }}
+            - --harbor-cluster-name={{ . }}
+            {{- end }}
+            {{- with $harbor.projectPrefix }}
+            - --harbor-project-prefix={{ . }}
+            {{- end }}
+            {{- with $harbor.publicProject }}
+            - --harbor-public-project={{ . }}
+            {{- end }}
+            {{- if and $harbor.storageQuotaBytes (ne (int64 $harbor.storageQuotaBytes) 0) }}
+            - --harbor-storage-quota-bytes={{ $harbor.storageQuotaBytes }}
+            {{- end }}
+            {{- with $harbor.robotTTL }}
+            - --harbor-robot-ttl={{ . }}
+            {{- end }}
+            {{- with $harbor.rotationGracePeriod }}
+            - --harbor-rotation-grace-period={{ . }}
+            {{- end }}
+            {{- if $harbor.rotationThreshold }}
+            - --harbor-rotation-threshold={{ $harbor.rotationThreshold }}
+            {{- end }}
+            {{- with $autoProv.selector }}
+            - --registry-auto-provision-selector={{ . }}
+            {{- end }}
+            {{- range $reg.reservedNamespaces }}
+            - --registry-reserved-namespace={{ . }}
+            {{- end }}
+            {{- range $reg.reservedProjects }}
+            - --registry-reserved-project={{ . }}
+            {{- end }}
+            {{- if $reg.allowSameNamespacePush }}
+            - --registry-allow-same-namespace-push=true
             {{- end }}
             {{- end }}
             {{- with .Values.extraArgs }}

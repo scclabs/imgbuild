@@ -1,6 +1,6 @@
 # ImgBuild（`imgbuild`）— 开发与 Agent 指南
 
-`imgbuild` 是在 Kubernetes 集群内构建镜像并推送到 OCI 仓库的算子（`imgbuild.scclabs.dev/v1alpha1`：`ImageBuild`）。构建由零特权用户态执行器 `imgbuild-executor` 分 clone、build、push 三阶段完成，不需要 setuid、userns 或自定义 seccomp；可选 `RuntimeClassName` 沙箱（如 `gvisor` / `kata`）。完整架构、配置与运维说明见 [README.md](./README.md) 及 [docs/](./docs/)。
+`imgbuild` 是在 Kubernetes 集群内构建镜像并推送到 OCI 仓库的算子（`imgbuild.scclabs.dev/v1alpha1`：`ImageBuild`，以及可选的 Harbor 集成 `ImageRegistry`）。构建由零特权用户态执行器 `imgbuild-executor` 分 clone、build、push 三阶段完成，不需要 setuid、userns 或自定义 seccomp；可选 `RuntimeClassName` 沙箱（如 `gvisor` / `kata`）。完整架构、配置与运维说明见 [README.md](./README.md) 及 [docs/](./docs/)。
 
 ## 硬性规则
 
@@ -9,10 +9,11 @@
   - 构建 Job 必须运行在 `<ns>-build` 隔离命名空间内，该命名空间强制 Pod Security `restricted`：非 root UID `1000`、`readOnlyRootFilesystem: true`、`allowPrivilegeEscalation: false`、`capabilities.drop: [ALL]`、`seccompProfile: RuntimeDefault`。
   - 推送 Secret 只能挂载到不运行用户代码的 `push` 容器；`clone` 不挂载任何凭据；`build`（执行 `RUN`）只读挂载拉取凭据。
   - 推送 Secret 放在 `<ns>-build`，不得暴露给仅拥有业务命名空间 `pods/exec` 权限的普通成员。
-  - 算子不复制凭据，对 Secret 只有 get/list 权限。
-  - 算子的所有写操作必须经过 `guardedClient`，只能写 `*-build` 命名空间和 `ImageBuild`。
+  - **两层写守卫与最小 RBAC**：
+    - `ImageBuildReconciler` 与 `BuildNamespaceGCReconciler` 的所有写操作必须经过严格的 `guardedClient`，只能写 `*-build` 命名空间和 `ImageBuild`；默认 `clusterrole.yaml` 对 Secret 保持只读（`get`/`list`）。
+    - 可选的 `ImageRegistryReconciler` 与 `RegistryAutoProvisionReconciler` 仅在 `--enable-registry-controller=true` 时注册，其所有写操作必须经过 `registryGuardedClient`：只允许写 `ImageRegistry`、`*-build` 命名空间及其 `imgbuild-build` NetworkPolicy 和 `imgbuild-registry`/`imgbuild-registry-pull` Secret，以及非受保护业务命名空间中的 `imgbuild-registry-pull` Secret 与 `ServiceAccount/default`（仅 `Patch`）。
+    - 严禁在 `ImageRegistryReconciler` 上添加 `secrets`/`serviceaccounts` 写权限的 `+kubebuilder:rbac` 标记；相关 RBAC 仅通过 `charts/imgbuild/templates/registry-rbac.yaml` 在 `registry.enabled=true` 时按需渲染。
   - 执行器的所有出站连接必须经过 `pkg/netguard` 的 IP 层校验。
-- **不耦合 Harbor API**：`imgbuild` 只负责 `ImageBuild` CRD 编排与构建 Job 执行，不新增 Harbor REST 客户端或公共镜像 CRD。
 - **Kubernetes 日志规范**：日志首字母大写、结尾不加句号、明确资源类型、键值对成对平衡。
 
 ## 校验命令
