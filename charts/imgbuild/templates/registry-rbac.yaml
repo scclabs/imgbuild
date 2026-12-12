@@ -1,0 +1,72 @@
+{{- $reg := .Values.registry | default dict }}
+{{- if $reg.enabled }}
+# Additional RBAC granted only when the optional ImageRegistry controller is enabled.
+# When registry.enabled=false, the default manager ClusterRole stays read-only on Secrets.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "imgbuild.fullname" . }}-registry
+  labels:
+    {{- include "imgbuild.labels" . | nindent 4 }}
+rules:
+- apiGroups:
+  - imgbuild.scclabs.dev
+  resources:
+  - imageregistries
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - imgbuild.scclabs.dev
+  resources:
+  - imageregistries/status
+  verbs:
+  - get
+  - patch
+  - update
+- apiGroups:
+  - imgbuild.scclabs.dev
+  resources:
+  - imageregistries/finalizers
+  verbs:
+  - update
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - serviceaccounts
+  verbs:
+  - get
+  - patch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "imgbuild.fullname" . }}-registry
+  labels:
+    {{- include "imgbuild.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "imgbuild.fullname" . }}-registry
+subjects:
+- kind: ServiceAccount
+  name: {{ include "imgbuild.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+{{- end }}

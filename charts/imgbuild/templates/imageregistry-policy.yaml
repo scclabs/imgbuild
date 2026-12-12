@@ -1,0 +1,61 @@
+{{- $reg := .Values.registry | default dict }}
+{{- $adm := $reg.admissionPolicy | default dict }}
+{{- if and $reg.enabled $adm.enabled }}
+{{- $policyName := printf "%s-imageregistry-policy" (include "imgbuild.fullname" .) }}
+{{- $trustedGroups := $adm.trustedGroups | default (list "system:masters") }}
+{{- $trustedPrefixes := $adm.trustedUserPrefixes | default (list (printf "system:serviceaccount:%s:" .Release.Namespace)) }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $policyName }}
+  labels:
+    {{- include "imgbuild.labels" . | nindent 4 }}
+spec:
+  failurePolicy: {{ $adm.failurePolicy | default "Fail" }}
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["imgbuild.scclabs.dev"]
+      apiVersions: ["v1alpha1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["imageregistries"]
+  matchConditions:
+  - name: not-deleting
+    expression: "!has(object.metadata.deletionTimestamp)"
+  - name: not-privileged-caller
+    expression: >-
+      !request.userInfo.groups.exists(g, g in [{{- range $i, $g := $trustedGroups }}{{ if $i }}, {{ end }}'{{ $g }}'{{- end }}]) &&
+      ![{{- range $i, $p := $trustedPrefixes }}{{ if $i }}, {{ end }}'{{ $p }}'{{- end }}].exists(p, request.userInfo.username.startsWith(p))
+  validations:
+  - expression: >-
+      request.operation == 'CREATE'
+        ? (!has(object.spec.project) || object.spec.project == '')
+        : (object.spec.?project.orValue('') == oldObject.spec.?project.orValue(''))
+    message: "Only cluster administrators may set or mutate spec.project on ImageRegistry"
+  - expression: >-
+      request.operation == 'CREATE'
+        ? !has(object.spec.storageQuota)
+        : (has(object.spec.storageQuota) == has(oldObject.spec.storageQuota) &&
+           (!has(object.spec.storageQuota) || object.spec.storageQuota == oldObject.spec.storageQuota))
+    message: "Only cluster administrators may set or mutate spec.storageQuota on ImageRegistry"
+  - expression: >-
+      request.operation == 'CREATE'
+        ? (!has(object.spec.allowAdopt) || !object.spec.allowAdopt)
+        : (object.spec.?allowAdopt.orValue(false) == oldObject.spec.?allowAdopt.orValue(false))
+    message: "Only cluster administrators may set or mutate spec.allowAdopt on ImageRegistry"
+  - expression: >-
+      request.operation == 'CREATE'
+        ? (!has(object.spec.oidcAdminGroup) || object.spec.oidcAdminGroup == '')
+        : (object.spec.?oidcAdminGroup.orValue('') == oldObject.spec.?oidcAdminGroup.orValue(''))
+    message: "Only cluster administrators may set or mutate spec.oidcAdminGroup on ImageRegistry"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $policyName }}
+  labels:
+    {{- include "imgbuild.labels" . | nindent 4 }}
+spec:
+  policyName: {{ $policyName }}
+  validationActions:
+  - Deny
+{{- end }}

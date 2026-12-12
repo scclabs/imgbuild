@@ -103,8 +103,53 @@ config:
       - 169.254.0.0/16
       - fe80::/10
 
-# RBAC for the users of ImageBuild.
+# Optional Harbor-backed ImageRegistry controller and auto-provisioning.
+# Disabled by default so clusters without Harbor keep read-only Secret RBAC.
+registry:
+  enabled: false
+  harbor:
+    # Harbor base URL (e.g. https://harbor.example.com). Required when registry.enabled=true.
+    url: ""
+    # Existing Secret in the release namespace holding Harbor credentials.
+    existingSecret: ""
+    usernameKey: username
+    passwordKey: password
+    insecure: false
+    allowInsecureHTTP: false
+    clusterName: ""
+    projectPrefix: ""
+    publicProject: public
+    # Default Harbor storage quota in bytes (0 = Harbor default, -1 = unlimited).
+    storageQuotaBytes: 0
+    robotTTL: 720h
+    rotationGracePeriod: 10m
+    rotationThreshold: 0.2
+  autoProvision:
+    # Optional Kubernetes label selector for namespaces to auto-provision ImageRegistry/default
+    # (e.g. "workspace.scclabs.dev/name"). Namespaces labelled imgbuild.scclabs.dev/registry=enabled
+    # are always auto-provisioned; imgbuild.scclabs.dev/registry=disabled opts out.
+    selector: ""
+  # Additional namespaces where ImageRegistry will refuse to provision.
+  reservedNamespaces: []
+  # Additional Harbor project names reserved from ImageRegistry provisioning.
+  reservedProjects: []
+  # Permit spec.pushSecret=SameNamespace to write the push Secret into tenant namespaces.
+  allowSameNamespacePush: false
+  # Optional ValidatingAdmissionPolicy restricting tenant callers from setting/mutating
+  # privileged ImageRegistry fields (project, storageQuota, allowAdopt, oidcAdminGroup).
+  admissionPolicy:
+    enabled: false
+    failurePolicy: Fail
+    trustedGroups:
+      - system:masters
+    trustedUserPrefixes: []
+
+# RBAC for the users of ImageBuild (and optional ImageRegistry).
 rbac:
   # Aggregate ImageBuild access into the built-in edit and view ClusterRoles,
   # so whoever can edit or view a namespace can manage or read its ImageBuilds.
   aggregateToDefaultRoles: true
+  # Aggregate imgbuild-edit/imgbuild-view into workspace.scclabs.dev member roles.
+  aggregateToWorkspaceRoles: true
+  # Optionally aggregate imgbuild-edit into workspace.scclabs.dev/aggregate-to-external-runner.
+  aggregateToExternalRunner: false

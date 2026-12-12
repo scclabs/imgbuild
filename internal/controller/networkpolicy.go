@@ -114,12 +114,20 @@ func (c NetworkPolicyConfig) NetworkPolicy(source, bns string) *networkingv1.Net
 
 // ensureNetworkPolicy creates or corrects the NetworkPolicy of a build namespace.
 func (r *ImageBuildReconciler) ensureNetworkPolicy(ctx context.Context, source, bns string) error {
-	want := r.NetworkPolicy.NetworkPolicy(source, bns)
+	return ensureBuildNetworkPolicy(ctx, r.Client, r.NetworkPolicy, source, bns)
+}
+
+// ensureBuildNetworkPolicy creates or corrects the imgbuild-build NetworkPolicy in bns.
+func ensureBuildNetworkPolicy(ctx context.Context, c client.Client, cfg *NetworkPolicyConfig, source, bns string) error {
+	if cfg == nil {
+		return nil
+	}
+	want := cfg.NetworkPolicy(source, bns)
 	have := &networkingv1.NetworkPolicy{}
-	err := r.Get(ctx, types.NamespacedName{Namespace: bns, Name: NetworkPolicyName}, have)
+	err := c.Get(ctx, types.NamespacedName{Namespace: bns, Name: NetworkPolicyName}, have)
 	switch {
 	case apierrors.IsNotFound(err):
-		if err := r.Create(ctx, want); err != nil && !apierrors.IsAlreadyExists(err) {
+		if err := c.Create(ctx, want); err != nil && !apierrors.IsAlreadyExists(err) {
 			return err
 		}
 		return nil
@@ -136,5 +144,5 @@ func (r *ImageBuildReconciler) ensureNetworkPolicy(ctx context.Context, source, 
 		have.Labels = map[string]string{}
 	}
 	maps.Copy(have.Labels, want.Labels)
-	return r.Patch(ctx, have, client.MergeFrom(base))
+	return c.Patch(ctx, have, client.MergeFrom(base))
 }

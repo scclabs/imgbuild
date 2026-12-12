@@ -304,17 +304,21 @@ func (r *ImageBuildReconciler) pullSecretNames(ctx context.Context, bns, pushNam
 // not created by imgbuild are never tagged as managed-by imgbuild so GC will
 // never delete them when the source namespace is removed.
 func (r *ImageBuildReconciler) ensureBuildNamespace(ctx context.Context, source, bns string) error {
+	return ensureManagedBuildNamespace(ctx, r.Client, r.NetworkPolicy, source, bns)
+}
+
+func ensureManagedBuildNamespace(ctx context.Context, c client.Client, netpol *NetworkPolicyConfig, source, bns string) error {
 	managedLabels := map[string]string{
 		naming.LabelManagedBy:       naming.ManagedBy,
 		naming.LabelSourceNamespace: source,
 		podSecurityEnforce:          imagebuild.PodSecurityLevel,
 	}
 	existing := namespaceMeta()
-	err := r.Get(ctx, types.NamespacedName{Name: bns}, existing)
+	err := c.Get(ctx, types.NamespacedName{Name: bns}, existing)
 	switch {
 	case apierrors.IsNotFound(err):
 		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: bns, Labels: managedLabels}}
-		if err := r.Create(ctx, ns); err != nil && !apierrors.IsAlreadyExists(err) {
+		if err := c.Create(ctx, ns); err != nil && !apierrors.IsAlreadyExists(err) {
 			return err
 		}
 	case err != nil:
@@ -340,13 +344,13 @@ func (r *ImageBuildReconciler) ensureBuildNamespace(ctx context.Context, source,
 		if missing {
 			ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: bns}}
 			patch := client.RawPatch(types.MergePatchType, labelsPatch(want))
-			if err := r.Patch(ctx, ns, patch); err != nil {
+			if err := c.Patch(ctx, ns, patch); err != nil {
 				return err
 			}
 		}
 	}
-	if r.NetworkPolicy != nil {
-		return r.ensureNetworkPolicy(ctx, source, bns)
+	if netpol != nil {
+		return ensureBuildNetworkPolicy(ctx, c, netpol, source, bns)
 	}
 	return nil
 }

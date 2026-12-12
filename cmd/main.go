@@ -31,6 +31,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -42,6 +43,7 @@ import (
 
 	imgbuildv1alpha1 "github.com/scclabs/imgbuild/api/v1alpha1"
 	"github.com/scclabs/imgbuild/internal/controller"
+	"github.com/scclabs/imgbuild/pkg/harbor"
 	"github.com/scclabs/imgbuild/pkg/imagebuild"
 	"github.com/scclabs/imgbuild/pkg/netguard"
 	// +kubebuilder:scaffold:imports
@@ -86,6 +88,21 @@ type managerFlags struct {
 	shardTotal                                                  int
 	qps                                                         float64
 	burst                                                       int
+	enableRegistryController                                    bool
+	harborURL                                                   string
+	harborInsecure                                              bool
+	harborAllowInsecureHTTP                                     bool
+	harborClusterName                                           string
+	harborProjectPrefix                                         string
+	harborPublicProject                                         string
+	harborStorageQuotaBytes                                     int64
+	harborRobotTTL                                              time.Duration
+	harborRotationGracePeriod                                   time.Duration
+	harborRotationThreshold                                     float64
+	registryAutoProvisionSelector                               string
+	registryReservedNamespaces                                  stringList
+	registryReservedProjects                                    stringList
+	registryAllowSameNamespacePush                              bool
 }
 
 func bindManagerFlags(fs *flag.FlagSet, f *managerFlags) {
@@ -135,6 +152,37 @@ func bindManagerFlags(fs *flag.FlagSet, f *managerFlags) {
 		"Total number of horizontal shards (<=1 disables sharding).")
 	fs.Float64Var(&f.qps, "kube-api-qps", 200, "The queries per second to the Kubernetes API.")
 	fs.IntVar(&f.burst, "kube-api-burst", 400, "The burst of queries to the Kubernetes API.")
+
+	fs.BoolVar(&f.enableRegistryController, "enable-registry-controller", false,
+		"Enable the ImageRegistry controller and optional namespace auto-provisioning.")
+	fs.StringVar(&f.harborURL, "harbor-url", "",
+		"Harbor base URL (e.g. https://harbor.example.com). Required when --enable-registry-controller=true.")
+	fs.BoolVar(&f.harborInsecure, "harbor-insecure", false,
+		"Skip TLS certificate verification for Harbor API calls.")
+	fs.BoolVar(&f.harborAllowInsecureHTTP, "harbor-allow-insecure-http", false,
+		"Permit plain http:// Harbor URLs (intended for local tests only).")
+	fs.StringVar(&f.harborClusterName, "harbor-cluster-name", "",
+		"Cluster identifier recorded in Harbor project ownership labels and robot names.")
+	fs.StringVar(&f.harborProjectPrefix, "harbor-project-prefix", harbor.DefaultProjectPrefix,
+		"Optional prefix prepended to namespace names when deriving Harbor project names.")
+	fs.StringVar(&f.harborPublicProject, "harbor-public-project", harbor.DefaultPublicProject,
+		"Shared public Harbor project granted pull access to managed pull robots.")
+	fs.Int64Var(&f.harborStorageQuotaBytes, "harbor-storage-quota-bytes", 0,
+		"Default Harbor project storage quota in bytes (-1 for unlimited, 0 for Harbor default).")
+	fs.DurationVar(&f.harborRobotTTL, "harbor-robot-ttl", harbor.DefaultRobotTTL,
+		"Lifetime of provisioned Harbor robot accounts.")
+	fs.DurationVar(&f.harborRotationGracePeriod, "harbor-rotation-grace-period", harbor.DefaultRotationGracePeriod,
+		"Grace period before retiring the previous Harbor robot slot after rotation.")
+	fs.Float64Var(&f.harborRotationThreshold, "harbor-rotation-threshold", harbor.DefaultRotationThreshold,
+		"Remaining TTL fraction that triggers proactive Harbor robot rotation.")
+	fs.StringVar(&f.registryAutoProvisionSelector, "registry-auto-provision-selector", "",
+		"Optional label selector for namespaces to auto-provision ImageRegistry/default (e.g. workspace.scclabs.dev/name).")
+	fs.Var(&f.registryReservedNamespaces, "registry-reserved-namespace",
+		"Additional namespace reserved from ImageRegistry provisioning. Can be repeated.")
+	fs.Var(&f.registryReservedProjects, "registry-reserved-project",
+		"Additional Harbor project name reserved from ImageRegistry provisioning. Can be repeated.")
+	fs.BoolVar(&f.registryAllowSameNamespacePush, "registry-allow-same-namespace-push", false,
+		"Permit spec.pushSecret=SameNamespace to write the push Secret into tenant namespaces.")
 }
 
 func parseQuantity(flagName, v string) (resource.Quantity, error) {
@@ -348,9 +396,10 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Every write of the operator goes through the guard, so it can only
-	// change build namespaces and ImageBuilds.
-	guarded := controller.NewGuardedClient(mgr.GetClient(), os.Getenv("POD_NAMESPACE"))
+	// Every write of the build controllers goes through the strict build guard,
+	// so they can only change build namespaces and ImageBuilds.
+	operatorNS := os.Getenv("POD_NAMESPACE")
+	guarded := controller.NewGuardedClient(mgr.GetClient(), operatorNS)
 	if err := (&controller.ImageBuildReconciler{
 		Client:                  guarded,
 		APIReader:               mgr.GetAPIReader(),
@@ -370,6 +419,67 @@ func main() {
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "imgbuild-namespace-gc")
 		os.Exit(1)
+	}
+	if mf.enableRegistryController {
+		harborClient, err := harbor.NewClient(harbor.Config{
+			URL:                 mf.harborURL,
+			Username:            os.Getenv("HARBOR_USERNAME"),
+			Password:            os.Getenv("HARBOR_PASSWORD"),
+			Insecure:            mf.harborInsecure,
+			AllowInsecureHTTP:   mf.harborAllowInsecureHTTP,
+			ClusterName:         mf.harborClusterName,
+			ProjectPrefix:       mf.harborProjectPrefix,
+			PublicProject:       mf.harborPublicProject,
+			StorageQuotaBytes:   mf.harborStorageQuotaBytes,
+			RobotTTL:            mf.harborRobotTTL,
+			RotationGracePeriod: mf.harborRotationGracePeriod,
+			RotationThreshold:   mf.harborRotationThreshold,
+		})
+		if err != nil {
+			setupLog.Error(err, "Invalid Harbor configuration")
+			os.Exit(1)
+		}
+		var autoSel labels.Selector
+		if sel := strings.TrimSpace(mf.registryAutoProvisionSelector); sel != "" {
+			parsed, err := labels.Parse(sel)
+			if err != nil {
+				setupLog.Error(err, "Invalid flag", "flag", "registry-auto-provision-selector")
+				os.Exit(1)
+			}
+			autoSel = parsed
+		}
+		registryGuarded := controller.NewRegistryGuardedClient(mgr.GetClient(), controller.RegistryGuardConfig{
+			OperatorNamespace:      operatorNS,
+			ReservedNamespaces:     []string(mf.registryReservedNamespaces),
+			AllowSameNamespacePush: mf.registryAllowSameNamespacePush,
+		})
+		if err := (&controller.ImageRegistryReconciler{
+			Client:                  registryGuarded,
+			APIReader:               mgr.GetAPIReader(),
+			Harbor:                  harborClient,
+			Recorder:                mgr.GetEventRecorder("imageregistry"),
+			NetworkPolicy:           netpol,
+			OperatorNamespace:       operatorNS,
+			ReservedNamespaces:      []string(mf.registryReservedNamespaces),
+			ReservedProjects:        []string(mf.registryReservedProjects),
+			MaxConcurrentReconciles: mf.maxConcurrentReconciles,
+			ShardIndex:              mf.shardIndex,
+			ShardTotal:              mf.shardTotal,
+		}).SetupWithManager(mgr); err != nil {
+			setupLog.Error(err, "Failed to create controller", "controller", "imageregistry")
+			os.Exit(1)
+		}
+		if err := (&controller.RegistryAutoProvisionReconciler{
+			Client:             registryGuarded,
+			Selector:           autoSel,
+			OperatorNamespace:  operatorNS,
+			ReservedNamespaces: []string(mf.registryReservedNamespaces),
+			ShardIndex:         mf.shardIndex,
+			ShardTotal:         mf.shardTotal,
+		}).SetupWithManager(mgr); err != nil {
+			setupLog.Error(err, "Failed to create controller", "controller", "imageregistry-autoprovision")
+			os.Exit(1)
+		}
 	}
 	// +kubebuilder:scaffold:builder
 

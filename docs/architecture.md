@@ -1,6 +1,6 @@
 # 架构与安全边界
 
-`imgbuild` 只负责 `ImageBuild` CRD 编排与构建 Job 执行，不调用 Harbor 等仓库的管理 API。
+`imgbuild` 负责 `ImageBuild` CRD 编排与构建 Job 执行，并可选启用基于 Harbor v2 API 的 `ImageRegistry` 控制器（`--enable-registry-controller=true`），按命名空间自动编排 Harbor 项目与双槽位轮转的拉取/推送机器人凭据。
 
 ## 构建流程
 
@@ -57,7 +57,13 @@
 
 ## 控制面
 
-- **写操作守卫**：算子的所有写操作都经过 `guardedClient`。只允许写入名称以 `-build` 结尾的命名空间及其中的对象，以及 `ImageBuild` 本身。`kube-system`、`default`、算子所在命名空间等受保护命名空间一律拒绝。
+- **两层写操作守卫**：
+  - **构建层（`guardedClient`）**：`ImageBuildReconciler` 与 `BuildNamespaceGCReconciler` 的所有写操作都经过 `guardedClient`，只允许写入名称以 `-build` 结尾的命名空间及其中的对象，以及 `ImageBuild` 本身。`kube-system`、`default`、算子所在命名空间等受保护命名空间一律拒绝。
+  - **仓库层（`registryGuardedClient`）**：当 `--enable-registry-controller=true` 时，`ImageRegistryReconciler` 与 `RegistryAutoProvisionReconciler` 的所有写操作经过独立的 `registryGuardedClient`，仅允许写入 `ImageRegistry` 对象、`*-build` 命名空间及其 `imgbuild-build` NetworkPolicy 和 `imgbuild-registry`/`imgbuild-registry-pull` Secret，以及非受保护业务命名空间中的 `imgbuild-registry-pull` Secret 与 `ServiceAccount/default`（仅 `Patch` `imagePullSecrets`）。其余所有写操作一律拒绝。
+- **可选 Harbor 仓库编排（`ImageRegistry`）**：
+  - 每个业务命名空间单例（`metadata.name == "default"`），自动创建 Harbor 项目、双槽位轮转拉取/推送机器人、并在默认 `pushSecret=BuildNamespace` 模式下准备 `<ns>-build`、写入推送 Secret `imgbuild-registry` 与带 `imgbuild.scclabs.dev/pull-secret=true` 标签的拉取 Secret `imgbuild-registry-pull`。
+  - 可选自动创建控制器 `RegistryAutoProvisionReconciler` 监听匹配 `--registry-auto-provision-selector` 或带 `imgbuild.scclabs.dev/registry=enabled` 标签的命名空间（排除受保护命名空间、`*-build` 及显式 `imgbuild.scclabs.dev/registry=disabled` 的命名空间），自动创建 `ImageRegistry/default`。
+  - 导出 Prometheus 指标 `imgbuild_registry_robot_expiry_timestamp_seconds` 与 `imgbuild_registry_rotation_failures_total`。
 - **跨命名空间清理**：OwnerReference 不能跨命名空间，所以由 finalizer `imgbuild.scclabs.dev/finalizer` 在删除 `ImageBuild` 时清理 `<ns>-build` 中的 Job。
 - **命名空间回收**：`imgbuild-namespace-gc` 控制器监听命名空间元数据。业务命名空间被删除时，它删除由算子创建且标签匹配的 `<ns>-build`；删除前会先确认业务命名空间确实已不存在。
 - **规模**：
@@ -68,7 +74,7 @@
 
 ## RBAC 角色
 
-- `<fullname>`：算子自身的权限，由 `config/rbac/role.yaml` 生成。
+- `<fullname>`：算子自身的默认权限，由 `config/rbac/role.yaml` 生成（`registry.enabled=false` 时对 Secret 保持只读）。
   - `namespaces`：get、list、watch、create、patch、delete。
   - `jobs`：get、list、watch、create、delete。
   - `pods`：只读。
@@ -76,7 +82,8 @@
   - `networkpolicies`：get、list、watch、create、patch。
   - `imagebuilds` 及其 status：读写。
   - `events`：写。
-- `imgbuild-edit` / `imgbuild-view`：`ImageBuild` 的读写和只读权限，默认聚合到内置 `admin`/`edit`/`view` 角色（`rbac.aggregateToDefaultRoles`）。
+- `<fullname>-registry`：仅当 Helm `registry.enabled=true` 时由 `templates/registry-rbac.yaml` 渲染，授予 `imageregistries`、`secrets`（CRUD）与 `serviceaccounts`（`get`、`patch`）。
+- `imgbuild-edit` / `imgbuild-view`：`ImageBuild`（及 `registry.enabled=true` 时的 `ImageRegistry`）的读写和只读权限，默认聚合到内置 `admin`/`edit`/`view` 角色（`rbac.aggregateToDefaultRoles`）以及 `workspace.scclabs.dev` 成员角色（`rbac.aggregateToWorkspaceRoles`）。
 - `imgbuild-build-view`：在 `<ns>-build` 中绑定给需要查看构建日志的用户，只读 `jobs`、`pods` 与 `pods/log`，不含 Secret。
 
 ## 相关文档

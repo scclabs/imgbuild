@@ -20,6 +20,11 @@ const (
 	// namespace whose credentials are mounted read-only into the build and push
 	// containers so builds can pull private base images (value = "true").
 	LabelPullSecret = "imgbuild.scclabs.dev/pull-secret"
+	// LabelRegistry opts a namespace into ("enabled") or out of ("disabled")
+	// automatic ImageRegistry provisioning.
+	LabelRegistry = "imgbuild.scclabs.dev/registry"
+	// LabelAutoCreated marks an ImageRegistry created by RegistryAutoProvisionReconciler.
+	LabelAutoCreated = "imgbuild.scclabs.dev/auto-created"
 
 	// AnnotationRetainJob on an ImageBuild keeps its Job and pods after a
 	// successful build for debugging (value = "true"). The Job TTL still applies.
@@ -29,12 +34,27 @@ const (
 	// ConfigMap has to be created and garbage collected.
 	AnnotationDockerfile = "imgbuild.scclabs.dev/dockerfile"
 
+	// Robot rotation metadata annotations stored on managed registry Secrets.
+	AnnotationRobotSlot         = "imgbuild.scclabs.dev/robot-slot"
+	AnnotationRobotName         = "imgbuild.scclabs.dev/robot-name"
+	AnnotationRobotID           = "imgbuild.scclabs.dev/robot-id"
+	AnnotationRobotExpiresAt    = "imgbuild.scclabs.dev/robot-expires-at"
+	AnnotationRobotPrevID       = "imgbuild.scclabs.dev/robot-prev-id"
+	AnnotationRobotPrevRetireAt = "imgbuild.scclabs.dev/robot-prev-retire-at"
+
 	// FinalizerImageBuild keeps an ImageBuild until its Job in the build
 	// namespace is deleted, since owner references cannot cross namespaces.
 	FinalizerImageBuild = "imgbuild.scclabs.dev/finalizer"
+	// FinalizerImageRegistry keeps an ImageRegistry until its Harbor robots,
+	// Secrets, and optional project cleanup complete.
+	FinalizerImageRegistry = "imgbuild.scclabs.dev/registry-finalizer"
 
 	// DefaultPushSecretName is the push Secret used when an ImageBuild names none.
 	DefaultPushSecretName = "imgbuild-registry"
+	// DefaultPullSecretName is the pull Secret managed by ImageRegistryReconciler.
+	DefaultPullSecretName = "imgbuild-registry-pull"
+	// SingletonImageRegistryName is the required metadata.name of ImageRegistry.
+	SingletonImageRegistryName = "default"
 
 	// BuildViewRole is the ClusterRole that grants read access to the Jobs, pods
 	// and logs of the builds in a build namespace, without registry credentials.
@@ -55,4 +75,24 @@ func SourceOfBuildNamespace(buildNamespace string) string {
 // IsBuildNamespace reports whether ns is named like a build namespace.
 func IsBuildNamespace(ns string) bool {
 	return strings.HasSuffix(ns, BuildNamespaceSuffix) && len(ns) > len(BuildNamespaceSuffix)
+}
+
+// SanitizeName converts an arbitrary identifier into a lowercase alphanumeric-and-hyphen slug.
+func SanitizeName(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	prevDash := false
+	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
+			b.WriteRune(r)
+			prevDash = false
+		default:
+			if !prevDash && b.Len() > 0 {
+				b.WriteByte('-')
+				prevDash = true
+			}
+		}
+	}
+	return strings.TrimRight(b.String(), "-")
 }
