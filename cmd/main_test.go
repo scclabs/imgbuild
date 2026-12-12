@@ -24,6 +24,8 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+
+	v1 "github.com/scclabs/imgbuild/api/v1alpha1"
 )
 
 // TestHelmValuesAndCLIFlagsParity keeps the chart, the manager flags and the
@@ -110,5 +112,23 @@ func TestBuildConfigFromFlags(t *testing.T) {
 		if _, err := mf.buildConfig(); err == nil {
 			t.Errorf("buildConfig(%v) = nil error", bad)
 		}
+	}
+}
+
+func TestParseAutoProvisionPushSecret(t *testing.T) {
+	if got, err := parseAutoProvisionPushSecret("", false); err != nil || got != v1.PushSecretBuildNamespace {
+		t.Fatalf("empty = (%q, %v), want BuildNamespace", got, err)
+	}
+	if got, err := parseAutoProvisionPushSecret("None", false); err != nil || got != v1.PushSecretNone {
+		t.Fatalf("None = (%q, %v), want None", got, err)
+	}
+	if _, err := parseAutoProvisionPushSecret("SameNamespace", false); err == nil {
+		t.Fatalf("SameNamespace without AllowSameNamespacePush = nil, want error")
+	}
+	if got, err := parseAutoProvisionPushSecret("SameNamespace", true); err != nil || got != v1.PushSecretSameNamespace {
+		t.Fatalf("SameNamespace with AllowSameNamespacePush = (%q, %v), want SameNamespace", got, err)
+	}
+	if _, err := parseAutoProvisionPushSecret("InvalidMode", true); err == nil {
+		t.Fatalf("InvalidMode = nil, want error")
 	}
 }

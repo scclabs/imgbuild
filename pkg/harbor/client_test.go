@@ -448,3 +448,19 @@ func TestDeleteRobotByNamePaginationAndExactMatch(t *testing.T) {
 		t.Fatalf("expected ONLY exact system robot ID 202 deleted, got %v", deletedIDs)
 	}
 }
+
+func TestNewClientAllowsEmptyPublicProject(t *testing.T) {
+	c, err := NewClientWithOptions(Config{
+		URL:           "https://harbor.example.com",
+		PublicProject: "",
+	}, Options{})
+	if err != nil {
+		t.Fatalf("NewClientWithOptions: %v", err)
+	}
+	if got := c.Config().PublicProject; got != "" {
+		t.Fatalf("PublicProject = %q, want empty", got)
+	}
+	if got := c.PublicOCIPrefix(); got != "" {
+		t.Fatalf("PublicOCIPrefix = %q, want empty", got)
+	}
+}

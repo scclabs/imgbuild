@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -525,7 +526,7 @@ func TestImageRegistryReconcilerConflictsAndModes(t *testing.T) {
 	}
 	ksIR := &v1.ImageRegistry{}
 	_ = base.Get(ctx, types.NamespacedName{Namespace: "kube-system", Name: "default"}, ksIR)
-	if ksIR.Status.Phase != registryPhaseConflict || conditionReason(ksIR.Status.Conditions, v1.ConditionReady) != reasonReservedNamespace {
+	if ksIR.Status.Phase != registryPhaseConflict || readyConditionReason(ksIR.Status.Conditions) != reasonReservedNamespace {
 		t.Fatalf("expected ReservedNamespace conflict, got %+v", ksIR.Status)
 	}
 
@@ -622,5 +623,152 @@ func TestRegistryAutoProvisionReconciler(t *testing.T) {
 		if !apierrors.IsNotFound(err) {
 			t.Fatalf("expected no ImageRegistry in %s, got err=%v", wantSkipped, err)
 		}
+	}
+
+	// Verify DefaultPushSecret override propagates to newly auto-provisioned ImageRegistry.
+	sameNSBase := fake.NewClientBuilder().WithScheme(s).WithObjects(
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+			Name:   "ws-beta",
+			Labels: map[string]string{"workspace.scclabs.dev/name": "beta"},
+		}},
+	).Build()
+	sameNSR := &RegistryAutoProvisionReconciler{
+		Client:            NewRegistryGuardedClient(sameNSBase, RegistryGuardConfig{OperatorNamespace: "imgbuild-system", AllowSameNamespacePush: true}),
+		Selector:          sel,
+		OperatorNamespace: "imgbuild-system",
+		DefaultPushSecret: v1.PushSecretSameNamespace,
+	}
+	if _, err := sameNSR.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "ws-beta"}}); err != nil {
+		t.Fatalf("Reconcile(ws-beta): %v", err)
+	}
+	gotBeta := &v1.ImageRegistry{}
+	if err := sameNSBase.Get(ctx, types.NamespacedName{Namespace: "ws-beta", Name: naming.SingletonImageRegistryName}, gotBeta); err != nil {
+		t.Fatalf("expected ImageRegistry/default in ws-beta: %v", err)
+	}
+	if gotBeta.Spec.PushSecret != v1.PushSecretSameNamespace {
+		t.Fatalf("ws-beta pushSecret = %q, want %q", gotBeta.Spec.PushSecret, v1.PushSecretSameNamespace)
+	}
+}
+
+func TestImageRegistryReconcilerSameNamespaceSharedPushSecret(t *testing.T) {
+	ctx := context.Background()
+	s := testRegistryScheme(t)
+	now := time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	fh := newFakeRegistryProvider(clock)
+
+	nsObj := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team-a", UID: "uid-team-a"}}
+	saObj := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "default", Namespace: "team-a"}}
+	irObj := &v1.ImageRegistry{
+		ObjectMeta: metav1.ObjectMeta{Name: naming.SingletonImageRegistryName, Namespace: "team-a"},
+		Spec: v1.ImageRegistrySpec{
+			PushSecret: v1.PushSecretSameNamespace,
+		},
+	}
+
+	base := fake.NewClientBuilder().WithScheme(s).
+		WithStatusSubresource(&v1.ImageRegistry{}).
+		WithObjects(nsObj, saObj, irObj).
+		Build()
+
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "team-a", Name: naming.SingletonImageRegistryName}}
+
+	// 1. When AllowSameNamespacePush is false, controller rejects clearly without provisioning Harbor.
+	rDisabled := &ImageRegistryReconciler{
+		Client:            NewRegistryGuardedClient(base, RegistryGuardConfig{OperatorNamespace: "imgbuild-system"}),
+		APIReader:         base,
+		Harbor:            fh,
+		OperatorNamespace: "imgbuild-system",
+		Now:               clock,
+	}
+	if _, err := rDisabled.Reconcile(ctx, req); err != nil {
+		t.Fatalf("Reconcile(disabled): %v", err)
+	}
+	gotIR := &v1.ImageRegistry{}
+	_ = base.Get(ctx, req.NamespacedName, gotIR)
+	if gotIR.Status.Phase != registryPhaseError || readyConditionReason(gotIR.Status.Conditions) != reasonSameNamespacePushDisabled {
+		t.Fatalf("expected SameNamespacePushDisabled error status, got %+v", gotIR.Status)
+	}
+	if len(fh.robots) != 0 {
+		t.Fatalf("expected 0 robots created when disabled, got %d", len(fh.robots))
+	}
+
+	// 2. When AllowSameNamespacePush is true, SameNamespace mirrors the single push robot Secret to both <ns>-build and <ns>.
+	r := &ImageRegistryReconciler{
+		Client:                 NewRegistryGuardedClient(base, RegistryGuardConfig{OperatorNamespace: "imgbuild-system", AllowSameNamespacePush: true}),
+		APIReader:              base,
+		Harbor:                 fh,
+		OperatorNamespace:      "imgbuild-system",
+		AllowSameNamespacePush: true,
+		Now:                    clock,
+	}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("Reconcile(enabled): %v", err)
+	}
+
+	buildPush := &corev1.Secret{}
+	if err := base.Get(ctx, types.NamespacedName{Namespace: "team-a-build", Name: naming.DefaultPushSecretName}, buildPush); err != nil {
+		t.Fatalf("expected push Secret in team-a-build: %v", err)
+	}
+	tenantPush := &corev1.Secret{}
+	if err := base.Get(ctx, types.NamespacedName{Namespace: "team-a", Name: naming.DefaultPushSecretName}, tenantPush); err != nil {
+		t.Fatalf("expected mirrored push Secret in team-a: %v", err)
+	}
+	if !bytes.Equal(buildPush.Data[corev1.DockerConfigJsonKey], tenantPush.Data[corev1.DockerConfigJsonKey]) {
+		t.Fatalf("expected identical dockerconfigjson in build and tenant push Secrets")
+	}
+	if tenantPush.Annotations[naming.AnnotationRobotExpiresAt] == "" ||
+		tenantPush.Annotations[naming.AnnotationRobotSlot] != robotSlotA ||
+		tenantPush.Annotations[naming.AnnotationRobotID] != "" {
+		t.Fatalf("unexpected mirrored push Secret annotations: %+v", tenantPush.Annotations)
+	}
+	if len(fh.robots) != 2 {
+		t.Fatalf("expected exactly 2 Harbor robots (1 pull + 1 shared push), got %d", len(fh.robots))
+	}
+	buildPull := &corev1.Secret{}
+	if err := base.Get(ctx, types.NamespacedName{Namespace: "team-a-build", Name: naming.DefaultPullSecretName}, buildPull); err != nil {
+		t.Fatalf("expected mirrored pull Secret in team-a-build: %v", err)
+	}
+
+	// 3. Rotation updates both <ns>-build/imgbuild-registry and mirrored <ns>/imgbuild-registry together.
+	now = now.Add(25 * 24 * time.Hour)
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("Reconcile(rotate): %v", err)
+	}
+	_ = base.Get(ctx, types.NamespacedName{Namespace: "team-a-build", Name: naming.DefaultPushSecretName}, buildPush)
+	_ = base.Get(ctx, types.NamespacedName{Namespace: "team-a", Name: naming.DefaultPushSecretName}, tenantPush)
+	if buildPush.Annotations[naming.AnnotationRobotSlot] != robotSlotB ||
+		tenantPush.Annotations[naming.AnnotationRobotSlot] != robotSlotB ||
+		!bytes.Equal(buildPush.Data[corev1.DockerConfigJsonKey], tenantPush.Data[corev1.DockerConfigJsonKey]) {
+		t.Fatalf("expected rotated push Secret to mirror slot b to tenant ns; build=%+v tenant=%+v", buildPush.Annotations, tenantPush.Annotations)
+	}
+
+	// 4. Switching back to BuildNamespace deletes the tenant mirror without revoking the active build push robot.
+	_ = base.Get(ctx, req.NamespacedName, gotIR)
+	gotIR.Spec.PushSecret = v1.PushSecretBuildNamespace
+	if err := base.Update(ctx, gotIR); err != nil {
+		t.Fatalf("Update PushSecret=BuildNamespace: %v", err)
+	}
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatalf("Reconcile(switch to BuildNamespace): %v", err)
+	}
+	if err := base.Get(ctx, types.NamespacedName{Namespace: "team-a", Name: naming.DefaultPushSecretName}, &corev1.Secret{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected tenant push Secret deleted after switching to BuildNamespace, got err=%v", err)
+	}
+	if err := base.Get(ctx, types.NamespacedName{Namespace: "team-a-build", Name: naming.DefaultPushSecretName}, buildPush); err != nil {
+		t.Fatalf("expected build push Secret retained: %v", err)
+	}
+	activePushID := buildPush.Annotations[naming.AnnotationRobotID]
+	if activePushID == "" {
+		t.Fatalf("expected active push robot ID annotation")
+	}
+	var stillActive bool
+	for id := range fh.robots {
+		if fmt.Sprintf("%d", id) == activePushID {
+			stillActive = true
+		}
+	}
+	if !stillActive {
+		t.Fatalf("active build push robot %s was unexpectedly revoked when deleting tenant mirror", activePushID)
 	}
 }

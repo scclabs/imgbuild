@@ -128,8 +128,8 @@ spec:
             {{- with $harbor.projectPrefix }}
             - --harbor-project-prefix={{ . }}
             {{- end }}
-            {{- with $harbor.publicProject }}
-            - --harbor-public-project={{ . }}
+            {{- if hasKey $harbor "publicProject" }}
+            - --harbor-public-project={{ $harbor.publicProject }}
             {{- end }}
             {{- if and $harbor.storageQuotaBytes (ne (int64 $harbor.storageQuotaBytes) 0) }}
             - --harbor-storage-quota-bytes={{ $harbor.storageQuotaBytes }}
@@ -145,6 +145,9 @@ spec:
             {{- end }}
             {{- with $autoProv.selector }}
             - --registry-auto-provision-selector={{ . }}
+            {{- end }}
+            {{- with $autoProv.pushSecret }}
+            - --registry-auto-provision-push-secret={{ . }}
             {{- end }}
             {{- range $reg.reservedNamespaces }}
             - --registry-reserved-namespace={{ . }}

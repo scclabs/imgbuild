@@ -100,6 +100,7 @@ type managerFlags struct {
 	harborRotationGracePeriod                                   time.Duration
 	harborRotationThreshold                                     float64
 	registryAutoProvisionSelector                               string
+	registryAutoProvisionPushSecret                             string
 	registryReservedNamespaces                                  stringList
 	registryReservedProjects                                    stringList
 	registryAllowSameNamespacePush                              bool
@@ -177,12 +178,36 @@ func bindManagerFlags(fs *flag.FlagSet, f *managerFlags) {
 		"Remaining TTL fraction that triggers proactive Harbor robot rotation.")
 	fs.StringVar(&f.registryAutoProvisionSelector, "registry-auto-provision-selector", "",
 		"Optional label selector for namespaces to auto-provision ImageRegistry/default (e.g. workspace.scclabs.dev/name).")
+	fs.StringVar(&f.registryAutoProvisionPushSecret, "registry-auto-provision-push-secret",
+		string(imgbuildv1alpha1.PushSecretBuildNamespace),
+		"Default spec.pushSecret mode for auto-provisioned ImageRegistry resources (BuildNamespace, SameNamespace, None).")
 	fs.Var(&f.registryReservedNamespaces, "registry-reserved-namespace",
 		"Additional namespace reserved from ImageRegistry provisioning. Can be repeated.")
 	fs.Var(&f.registryReservedProjects, "registry-reserved-project",
 		"Additional Harbor project name reserved from ImageRegistry provisioning. Can be repeated.")
 	fs.BoolVar(&f.registryAllowSameNamespacePush, "registry-allow-same-namespace-push", false,
 		"Permit spec.pushSecret=SameNamespace to write the push Secret into tenant namespaces.")
+}
+
+func parseAutoProvisionPushSecret(raw string, allowSameNamespacePush bool) (imgbuildv1alpha1.PushSecretMode, error) {
+	switch mode := imgbuildv1alpha1.PushSecretMode(strings.TrimSpace(raw)); mode {
+	case "", imgbuildv1alpha1.PushSecretBuildNamespace:
+		return imgbuildv1alpha1.PushSecretBuildNamespace, nil
+	case imgbuildv1alpha1.PushSecretNone:
+		return imgbuildv1alpha1.PushSecretNone, nil
+	case imgbuildv1alpha1.PushSecretSameNamespace:
+		if !allowSameNamespacePush {
+			return "", fmt.Errorf(
+				"--registry-auto-provision-push-secret=SameNamespace requires --registry-allow-same-namespace-push=true",
+			)
+		}
+		return imgbuildv1alpha1.PushSecretSameNamespace, nil
+	default:
+		return "", fmt.Errorf(
+			"--registry-auto-provision-push-secret=%q must be one of BuildNamespace, SameNamespace, None",
+			raw,
+		)
+	}
 }
 
 func parseQuantity(flagName, v string) (resource.Quantity, error) {
@@ -448,6 +473,13 @@ func main() {
 			}
 			autoSel = parsed
 		}
+		autoPushMode, err := parseAutoProvisionPushSecret(
+			mf.registryAutoProvisionPushSecret, mf.registryAllowSameNamespacePush,
+		)
+		if err != nil {
+			setupLog.Error(err, "Invalid flag", "flag", "registry-auto-provision-push-secret")
+			os.Exit(1)
+		}
 		registryGuarded := controller.NewRegistryGuardedClient(mgr.GetClient(), controller.RegistryGuardConfig{
 			OperatorNamespace:      operatorNS,
 			ReservedNamespaces:     []string(mf.registryReservedNamespaces),
@@ -462,6 +494,7 @@ func main() {
 			OperatorNamespace:       operatorNS,
 			ReservedNamespaces:      []string(mf.registryReservedNamespaces),
 			ReservedProjects:        []string(mf.registryReservedProjects),
+			AllowSameNamespacePush:  mf.registryAllowSameNamespacePush,
 			MaxConcurrentReconciles: mf.maxConcurrentReconciles,
 			ShardIndex:              mf.shardIndex,
 			ShardTotal:              mf.shardTotal,
@@ -474,6 +507,7 @@ func main() {
 			Selector:           autoSel,
 			OperatorNamespace:  operatorNS,
 			ReservedNamespaces: []string(mf.registryReservedNamespaces),
+			DefaultPushSecret:  autoPushMode,
 			ShardIndex:         mf.shardIndex,
 			ShardTotal:         mf.shardTotal,
 		}).SetupWithManager(mgr); err != nil {

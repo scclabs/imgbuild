@@ -125,8 +125,9 @@ EOF
 | `registry.enabled` | `false` | 启用可选 Harbor `ImageRegistry` 控制器与按需 `registry-rbac.yaml` |
 | `registry.harbor.*` | — | Harbor 地址、凭据 Secret（注入 `HARBOR_USERNAME`/`HARBOR_PASSWORD`）、配额与机器人轮转参数 |
 | `registry.autoProvision.selector` | `""` | 自动创建 `ImageRegistry/default` 的命名空间标签选择器（如 `workspace.scclabs.dev/name`） |
+| `registry.autoProvision.pushSecret` | `BuildNamespace` | 自动创建 `ImageRegistry/default` 时使用的默认 `spec.pushSecret` 模式（`BuildNamespace`/`SameNamespace`/`None`）；设为 `SameNamespace` 时需同步开启 `registry.allowSameNamespacePush` |
 | `registry.reservedNamespaces` / `registry.reservedProjects` | `[]` / `[]` | 禁止 `ImageRegistry` 编排的额外保留命名空间与 Harbor 项目名 |
-| `registry.allowSameNamespacePush` | `false` | 允许 `spec.pushSecret=SameNamespace` 在业务命名空间写入推送 Secret |
+| `registry.allowSameNamespacePush` | `false` | 允许 `spec.pushSecret=SameNamespace` 在保留 `<ns>-build` 推送 Secret 的同时，将同一推送机器人凭据镜像到业务命名空间 |
 | `registry.admissionPolicy.*` | `enabled: false` | 可选 `ValidatingAdmissionPolicy`，限制普通租户修改特权字段 |
 | `rbac.aggregateToDefaultRoles` | `true` | 是否把 `imgbuild-edit`、`imgbuild-view` 聚合到内置角色 |
 | `rbac.aggregateToWorkspaceRoles` / `rbac.aggregateToExternalRunner` | `true` / `false` | 是否聚合到 `workspace.scclabs.dev` 成员角色（及可选 external-runner 角色） |
@@ -176,8 +177,9 @@ EOF
 | `--harbor-rotation-grace-period` | `10m` | 双槽位轮转后旧机器人回收宽限期 |
 | `--harbor-rotation-threshold` | `0.2` | 触发主动轮转的剩余有效期比例 |
 | `--registry-auto-provision-selector` | `""` | 自动创建 `ImageRegistry/default` 的命名空间标签选择器 |
+| `--registry-auto-provision-push-secret` | `BuildNamespace` | 自动创建 `ImageRegistry/default` 时的默认 `spec.pushSecret` 模式（`BuildNamespace`/`SameNamespace`/`None`） |
 | `--registry-reserved-namespace` | — | 可重复，禁止 `ImageRegistry` 编排的额外保留命名空间 |
 | `--registry-reserved-project` | — | 可重复，禁止 `ImageRegistry` 使用的额外保留 Harbor 项目名 |
-| `--registry-allow-same-namespace-push` | `false` | 允许 `spec.pushSecret=SameNamespace` 在业务命名空间写入推送 Secret |
+| `--registry-allow-same-namespace-push` | `false` | 允许 `spec.pushSecret=SameNamespace` 在保留 `<ns>-build` 推送 Secret 的同时，将同一推送机器人凭据镜像到业务命名空间 |
 
 `cmd/main_test.go` 中的 `TestHelmValuesAndCLIFlagsParity` 检查三处是否一致：每个构建参数都由 Chart 渲染、都在本文档中出现，Chart 也不渲染未知参数。

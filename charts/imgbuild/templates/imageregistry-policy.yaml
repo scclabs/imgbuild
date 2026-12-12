@@ -47,6 +47,13 @@ spec:
         ? (!has(object.spec.oidcAdminGroup) || object.spec.oidcAdminGroup == '')
         : (object.spec.?oidcAdminGroup.orValue('') == oldObject.spec.?oidcAdminGroup.orValue(''))
     message: "Only cluster administrators may set or mutate spec.oidcAdminGroup on ImageRegistry"
+  {{- if $adm.lockPushSecretMode }}
+  - expression: >-
+      request.operation == 'CREATE'
+        ? (!has(object.spec.pushSecret) || object.spec.pushSecret == '' || object.spec.pushSecret == 'BuildNamespace')
+        : (object.spec.?pushSecret.orValue('BuildNamespace') == oldObject.spec.?pushSecret.orValue('BuildNamespace'))
+    message: "Only cluster administrators may set or mutate spec.pushSecret on ImageRegistry"
+  {{- end }}
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

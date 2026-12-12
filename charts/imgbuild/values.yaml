@@ -129,6 +129,9 @@ registry:
     # (e.g. "workspace.scclabs.dev/name"). Namespaces labelled imgbuild.scclabs.dev/registry=enabled
     # are always auto-provisioned; imgbuild.scclabs.dev/registry=disabled opts out.
     selector: ""
+    # Default spec.pushSecret mode for auto-provisioned ImageRegistry resources
+    # (BuildNamespace, SameNamespace, or None). SameNamespace requires allowSameNamespacePush=true.
+    pushSecret: BuildNamespace
   # Additional namespaces where ImageRegistry will refuse to provision.
   reservedNamespaces: []
   # Additional Harbor project names reserved from ImageRegistry provisioning.
@@ -140,6 +143,8 @@ registry:
   admissionPolicy:
     enabled: false
     failurePolicy: Fail
+    # Optionally prevent non-admin callers from setting or mutating spec.pushSecret.
+    lockPushSecretMode: false
     trustedGroups:
       - system:masters
     trustedUserPrefixes: []

@@ -119,9 +119,7 @@ func NewClientWithOptions(cfg Config, opts Options) (*Client, error) {
 		return nil, fmt.Errorf("harbor URL %q must use https:// scheme", base)
 	}
 	cfg.AllowInsecureHTTP = allowHTTP
-	if cfg.PublicProject == "" {
-		cfg.PublicProject = DefaultPublicProject
-	}
+	cfg.PublicProject = strings.TrimSpace(cfg.PublicProject)
 	if cfg.RobotTTL <= 0 {
 		cfg.RobotTTL = DefaultRobotTTL
 	}
