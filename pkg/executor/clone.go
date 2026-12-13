@@ -20,6 +20,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -28,6 +29,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -152,7 +154,7 @@ func resolveHTTPSURL(ctx context.Context, rawURL string, policy *netguard.Policy
 	if err := policy.CheckHost(host); err != nil {
 		return nil, fmt.Errorf("git url %q is not reachable under the network policy: %w", rawURL, err)
 	}
-	if proxyURL, useProxy, perr := resolveProxyForURL(policy, u); perr != nil {
+	if proxyURL, useProxy, perr := resolveProxyForURL(ctx, policy, u); perr != nil {
 		return nil, perr
 	} else if useProxy {
 		return &cloneTarget{url: u, host: host, port: port, proxyURL: proxyURL}, nil
@@ -164,7 +166,7 @@ func resolveHTTPSURL(ctx context.Context, rawURL string, policy *netguard.Policy
 	return &cloneTarget{url: u, host: host, port: port, ip: ip}, nil
 }
 
-func resolveProxyForURL(policy *netguard.Policy, u *url.URL) (string, bool, error) {
+func resolveProxyForURL(ctx context.Context, policy *netguard.Policy, u *url.URL) (string, bool, error) {
 	if strings.TrimSpace(policy.HTTPProxy) == "" && strings.TrimSpace(policy.HTTPSProxy) == "" {
 		return "", false, nil
 	}
@@ -172,7 +174,7 @@ func resolveProxyForURL(policy *netguard.Policy, u *url.URL) (string, bool, erro
 	if tr.Proxy == nil {
 		return "", false, nil
 	}
-	req := &http.Request{URL: u}
+	req := (&http.Request{URL: u}).WithContext(ctx)
 	pu, err := tr.Proxy(req)
 	if err != nil {
 		return "", false, err
@@ -256,8 +258,18 @@ func ReadGitCredentials(authDir string) (username, secret string, err error) {
 	return user, pass, nil
 }
 
+// GitAuthHostEnv restricts RunGitAskPass to only emit credentials for the
+// primary repository host, preventing credential leaks to third-party submodules.
+const GitAuthHostEnv = "IMGBUILD_GIT_AUTH_HOST"
+
 // RunGitAskPass answers git's GIT_ASKPASS prompt by reading credentials from IMGBUILD_GIT_AUTH_DIR.
 func RunGitAskPass(prompt string, out io.Writer) error {
+	if expectedHost := strings.TrimSpace(os.Getenv(GitAuthHostEnv)); expectedHost != "" {
+		if promptHost := extractHostFromAskPassPrompt(prompt); promptHost != "" &&
+			!strings.EqualFold(promptHost, expectedHost) {
+			return fmt.Errorf("refusing git credentials for host %q (expected %q)", promptHost, expectedHost)
+		}
+	}
 	authDir := os.Getenv(GitAuthDirEnv)
 	user, secret, err := ReadGitCredentials(authDir)
 	if err != nil {
@@ -269,6 +281,24 @@ func RunGitAskPass(prompt string, out io.Writer) error {
 	}
 	_, err = fmt.Fprintln(out, secret)
 	return err
+}
+
+func extractHostFromAskPassPrompt(prompt string) string {
+	// Git prompts look like: `Username for 'https://github.com': ` or `Password for 'https://user@host:443/repo': `
+	for _, quote := range []string{"'", "\""} {
+		_, rest, ok := strings.Cut(prompt, quote)
+		if !ok {
+			continue
+		}
+		rawURL, _, ok := strings.Cut(rest, quote)
+		if !ok {
+			continue
+		}
+		if u, err := url.Parse(rawURL); err == nil && u.Hostname() != "" {
+			return u.Hostname()
+		}
+	}
+	return ""
 }
 
 func prepareGitAskPass(home, selfBin string) (scriptPath string, cleanup func(), err error) {
@@ -307,19 +337,40 @@ func prepareGitAskPass(home, selfBin string) (scriptPath string, cleanup func(),
 
 type redactingWriter struct {
 	w      io.Writer
-	secret string
+	secret []byte
+	tail   []byte
+}
+
+func newRedactingWriter(w io.Writer, secret string) *redactingWriter {
+	return &redactingWriter{w: w, secret: []byte(secret)}
 }
 
 func (r *redactingWriter) Write(p []byte) (int, error) {
-	if r.secret == "" || !bytes.Contains(p, []byte(r.secret)) {
+	if len(r.secret) == 0 {
 		return r.w.Write(p)
 	}
-	redacted := bytes.ReplaceAll(p, []byte(r.secret), []byte("[REDACTED]"))
-	_, err := r.w.Write(redacted)
-	if err != nil {
-		return 0, err
+	buf := make([]byte, 0, len(r.tail)+len(p))
+	buf = append(buf, r.tail...)
+	buf = append(buf, p...)
+	buf = bytes.ReplaceAll(buf, r.secret, []byte("[REDACTED]"))
+	keep := min(len(r.secret)-1, len(buf))
+	emit := buf[:len(buf)-keep]
+	r.tail = append(r.tail[:0], buf[len(buf)-keep:]...)
+	if len(emit) > 0 {
+		if _, err := r.w.Write(emit); err != nil {
+			return 0, err
+		}
 	}
 	return len(p), nil
+}
+
+func (r *redactingWriter) Flush() {
+	if len(r.tail) == 0 {
+		return
+	}
+	redacted := bytes.ReplaceAll(r.tail, r.secret, []byte("[REDACTED]"))
+	_, _ = r.w.Write(redacted)
+	r.tail = nil
 }
 
 func redactSecret(err error, secret string) error {
@@ -385,9 +436,17 @@ func Clone(ctx context.Context, o CloneOptions) error {
 			return perr
 		}
 		defer cleanup()
-		env = append(env, "GIT_ASKPASS="+askPassPath, GitAuthDirEnv+"="+o.AuthDir)
-		stdout = &redactingWriter{w: o.Stdout, secret: secretVal}
-		stderr = &redactingWriter{w: o.Stderr, secret: secretVal}
+		env = append(env,
+			"GIT_ASKPASS="+askPassPath,
+			GitAuthDirEnv+"="+o.AuthDir,
+			GitAuthHostEnv+"="+target.host,
+		)
+		rwOut := newRedactingWriter(o.Stdout, secretVal)
+		rwErr := newRedactingWriter(o.Stderr, secretVal)
+		defer rwOut.Flush()
+		defer rwErr.Flush()
+		stdout = rwOut
+		stderr = rwErr
 	}
 
 	cfg := target.gitConfigArgs(o.CAFile)
@@ -447,7 +506,7 @@ func Clone(ctx context.Context, o CloneOptions) error {
 	}
 
 	if o.Submodules {
-		if err := checkoutSubmodules(ctx, o, run); err != nil {
+		if err := checkoutSubmodules(ctx, gitBin, o, env, o.Dest, 0, run); err != nil {
 			return redactSecret(err, secretVal)
 		}
 	}
@@ -460,37 +519,39 @@ func Clone(ctx context.Context, o CloneOptions) error {
 	return nil
 }
 
+const maxSubmoduleDepth = 8
+
 func checkoutSubmodules(
 	ctx context.Context,
+	gitBin string,
 	o CloneOptions,
+	env []string,
+	repoDir string,
+	depth int,
 	run func(name string, extraCfg []string, args ...string) error,
 ) error {
-	gitmodulesPath := filepath.Join(o.Dest, ".gitmodules")
-	f, err := os.Open(gitmodulesPath)
-	if os.IsNotExist(err) {
+	if depth > maxSubmoduleDepth {
+		return fmt.Errorf("submodule nesting exceeds maximum depth (%d)", maxSubmoduleDepth)
+	}
+	gitmodulesPath := filepath.Join(repoDir, ".gitmodules")
+	if _, err := os.Stat(gitmodulesPath); os.IsNotExist(err) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("stat .gitmodules: %w", err)
+	}
+
+	// Use git config to parse .gitmodules accurately (handles quoting, continuations, etc.).
+	urlsOut, err := gitConfigRegexp(ctx, gitBin, gitmodulesPath, env, `^submodule\..*\.url$`)
+	if err != nil {
+		return err
+	}
+	if len(urlsOut) == 0 {
 		return nil
 	}
-	if err != nil {
-		return fmt.Errorf("read .gitmodules: %w", err)
-	}
-	defer func() { _ = f.Close() }()
 
 	policy := o.policy()
 	var extraCfg []string
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if !strings.HasPrefix(strings.ToLower(line), "url") {
-			continue
-		}
-		k, v, ok := strings.Cut(line, "=")
-		if !ok || strings.ToLower(strings.TrimSpace(k)) != "url" {
-			continue
-		}
-		subURL := strings.TrimSpace(v)
-		if subURL == "" {
-			continue
-		}
+	for _, subURL := range urlsOut {
 		subTarget, rerr := resolveHTTPSURL(ctx, subURL, policy)
 		if rerr != nil {
 			return fmt.Errorf("submodule url %q rejected: %w", subURL, rerr)
@@ -499,18 +560,69 @@ func checkoutSubmodules(
 			extraCfg = append(extraCfg, "-c", "http.curloptResolve="+subTarget.curlResolve())
 		}
 	}
-	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("scan .gitmodules: %w", err)
-	}
-	args := []string{"-C", o.Dest, "submodule", "update", "--init", "--recursive"}
+
+	// Never pass --recursive: update only this level, then validate nested .gitmodules
+	// at each child submodule before recursing so nested submodules cannot bypass netguard.
+	args := []string{"-C", repoDir, "submodule", "update", "--init"}
 	if !o.FullHistory {
-		depth := o.Depth
-		if depth <= 0 {
-			depth = 1
+		d := o.Depth
+		if d <= 0 {
+			d = 1
 		}
-		args = append(args, "--depth", strconv.Itoa(depth))
+		args = append(args, "--depth", strconv.Itoa(d))
 	}
-	return run("submodule", extraCfg, args...)
+	if err := run("submodule", extraCfg, args...); err != nil {
+		return err
+	}
+
+	pathsOut, err := gitConfigRegexp(ctx, gitBin, gitmodulesPath, env, `^submodule\..*\.path$`)
+	if err != nil {
+		return err
+	}
+	for _, subPath := range pathsOut {
+		cleanSub := path.Clean("/" + strings.ReplaceAll(subPath, "\\", "/"))
+		cleanSub = strings.TrimPrefix(cleanSub, "/")
+		if cleanSub == "" || cleanSub == "." {
+			continue
+		}
+		childDir := filepath.Join(repoDir, filepath.FromSlash(cleanSub))
+		if !isWithinRoot(repoDir, childDir) {
+			return fmt.Errorf("submodule path %q escapes repository root", subPath)
+		}
+		if err := checkoutSubmodules(ctx, gitBin, o, env, childDir, depth+1, run); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func gitConfigRegexp(ctx context.Context, gitBin, file string, env []string, pattern string) ([]string, error) {
+	cmd := exec.CommandContext(ctx, gitBin, "config", "--file", file, "--get-regexp", pattern)
+	cmd.Env = env
+	out, err := cmd.Output()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("parse .gitmodules (%s): %w", pattern, err)
+	}
+	var vals []string
+	scanner := bufio.NewScanner(bytes.NewReader(out))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		_, val, ok := strings.Cut(line, " ")
+		if !ok {
+			continue
+		}
+		if v := strings.TrimSpace(val); v != "" {
+			vals = append(vals, v)
+		}
+	}
+	return vals, scanner.Err()
 }
 
 func writeCloneMetadata(ctx context.Context, gitBin, dest, repoURL, metaDir, termLog string, env []string) error {

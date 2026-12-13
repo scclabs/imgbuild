@@ -36,7 +36,9 @@ kubectl -n team-a-build create secret docker-registry imgbuild-registry \
   --docker-server=harbor.example.com --docker-username=robot --docker-password='***'
 ```
 
-- **推送 Secret**：默认名为 `imgbuild-registry`，也可用 `spec.destination.credentialsSecretRef` 指定其他名称。类型须为 `kubernetes.io/dockerconfigjson`。它只挂载到 `push` 容器，执行不可信 `RUN` 的 `build` 容器读不到。缺少该 Secret 时，构建保持 `Pending` 并提示所缺的 Secret，每 10 秒重试一次。
+- **推送 Secret**：默认名为 `imgbuild-registry`，也可用 `spec.destination.credentialsSecretRef` 指定其他名称。类型须为 `kubernetes.io/dockerconfigjson`。它只挂载到 `push` / `index` 容器，执行不可信 `RUN` 的 `build` 容器读不到。缺少该 Secret 时，构建保持 `Pending` 并提示所缺的 Secret，采用指数退避重试（`10s` 起步，最高 `5m`）。
+- **源凭据 Secret**：`<ns>-build` 中带 `imgbuild.scclabs.dev/source-secret=true` 标签的 Secret，用于私有 Git 或 HTTPS 归档拉取，仅向 `clone` 容器投影 `username`/`password`/`token` 白名单键。
+- **构建密钥 Secret**：`<ns>-build` 中带 `imgbuild.scclabs.dev/build-secret=true` 标签的 Secret，通过 `spec.build.secrets` 与 `RUN --mount=type=secret` 只读挂载到 `build` 容器。
 - **拉取 Secret**：`<ns>-build` 中带 `imgbuild.scclabs.dev/pull-secret=true` 标签的 `dockerconfigjson` Secret，会以只读方式挂载到 `build` 与 `push` 容器，用于拉取私有基础镜像。
 - 算子只按名称引用这些 Secret，从不复制或合并凭据，因此不需要 Secret 写权限。
 - 仅拥有 `<ns>` 中 `pods/exec` 等权限的普通成员无法接触 `<ns>-build` 中的凭据。如需让他们查看构建日志，可在 `<ns>-build` 中绑定 `imgbuild-build-view`。该角色不含 Secret 读权限。
@@ -130,16 +132,16 @@ EOF
 | `config.buildCacheClaimName` / `.buildCacheMaxBytes` | `""` / `0` | 可选基础镜像层缓存 PVC 及其 LRU 容量上限（字节） |
 | `metrics.enabled` / `.secure` / `.port` / `.serviceMonitor.*` | `false` / `false` / `8080` | 暴露 Prometheus `/metrics` Service 与可选 `ServiceMonitor` |
 | `podDisruptionBudget.*` / `topologySpreadConstraints` / `operatorNetworkPolicy.enabled` | `false` / `[]` / `false` | 算子高可用 PDB、拓扑分布与自身 NetworkPolicy |
-| `config.buildNetworkPolicy.enabled` / `.allowedNamespaces` / `.deniedCIDRs` | `false` / `[]` / link-local | 构建命名空间 NetworkPolicy |
+| `config.buildNetworkPolicy.enabled` / `.allowedNamespaces` / `.deniedCIDRs` | `false` / `[]` / link-local + RFC1918 + CGNAT + ULA | 构建命名空间 NetworkPolicy |
 | `registry.enabled` | `false` | 启用可选 Harbor `ImageRegistry` 控制器与按需 `registry-rbac.yaml` |
 | `registry.harbor.*` | — | Harbor 地址、凭据 Secret（注入 `HARBOR_USERNAME`/`HARBOR_PASSWORD`）、配额与机器人轮转参数 |
-| `registry.autoProvision.selector` | `""` | 自动创建 `ImageRegistry/default` 的命名空间标签选择器（如 `workspace.scclabs.dev/name`） |
+| `registry.autoProvision.selector` | `""` | 自动创建 `ImageRegistry/default` 的命名空间标签选择器（如 `team.example.com/registry=enabled`） |
 | `registry.autoProvision.pushSecret` | `BuildNamespace` | 自动创建 `ImageRegistry/default` 时使用的默认 `spec.pushSecret` 模式（`BuildNamespace`/`SameNamespace`/`None`）；设为 `SameNamespace` 时需同步开启 `registry.allowSameNamespacePush` |
 | `registry.reservedNamespaces` / `registry.reservedProjects` | `[]` / `[]` | 禁止 `ImageRegistry` 编排的额外保留命名空间与 Harbor 项目名 |
 | `registry.allowSameNamespacePush` | `false` | 允许 `spec.pushSecret=SameNamespace` 在保留 `<ns>-build` 推送 Secret 的同时，将同一推送机器人凭据镜像到业务命名空间 |
 | `registry.admissionPolicy.*` | `enabled: false` | 可选 `ValidatingAdmissionPolicy`，限制普通租户修改特权字段 |
 | `rbac.aggregateToDefaultRoles` | `true` | 是否把 `imgbuild-edit`、`imgbuild-view` 聚合到内置角色 |
-| `rbac.aggregateToWorkspaceRoles` / `rbac.aggregateToExternalRunner` | `true` / `false` | 是否聚合到 `workspace.scclabs.dev` 成员角色（及可选 external-runner 角色） |
+| `rbac.extraEditAggregationLabels` / `rbac.extraViewAggregationLabels` | `{}` / `{}` | 可选附加到 `imgbuild-edit` / `imgbuild-view` 的自定义聚合标签映射 |
 | `resources` | requests `50m`/`128Mi`，limits `512Mi` | 算子资源 |
 | `imagePullSecrets`、`nodeSelector`、`tolerations`、`affinity`、`podAnnotations`、`podLabels` | 空 | 算子 Pod 调度与元数据 |
 | `nameOverride` / `fullnameOverride` | `""` | 资源命名 |

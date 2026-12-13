@@ -26,6 +26,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -46,7 +47,7 @@ import (
 
 const cliUsage = `Usage: kubectl imgbuild <logs|cancel|retry> [flags] <imagebuild-name>
 
-  logs    Stream clone, build, and push container logs from <namespace>-build
+  logs    Stream clone, build, push, and index container logs from <namespace>-build
   cancel  Gracefully cancel a pending or running ImageBuild via annotation
   retry   Clone an existing ImageBuild spec into a new ImageBuild run
 `
@@ -146,34 +147,41 @@ func streamBuildLogs(
 	if len(pods.Items) == 0 {
 		return fmt.Errorf("no build pods found for ImageBuild %s/%s in namespace %s", namespace, name, bns)
 	}
-	pod := &pods.Items[0]
-	for i := range pods.Items {
-		if pods.Items[i].CreationTimestamp.After(pod.CreationTimestamp.Time) {
-			pod = &pods.Items[i]
+	// Sort pods oldest-first so multi-arch platform pods and the index pod stream in order.
+	slices.SortFunc(pods.Items, func(a, b corev1.Pod) int {
+		if a.CreationTimestamp.Before(&b.CreationTimestamp) {
+			return -1
 		}
-	}
+		if b.CreationTimestamp.Before(&a.CreationTimestamp) {
+			return 1
+		}
+		return strings.Compare(a.Name, b.Name)
+	})
 	containers := []string{
 		imagebuild.ContainerClone,
 		imagebuild.ContainerBuild,
 		imagebuild.ContainerPush,
 		imagebuild.ContainerIndex,
 	}
-	for _, cName := range containers {
-		if !podHasContainer(pod, cName) {
-			continue
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		for _, cName := range containers {
+			if !podHasContainer(pod, cName) {
+				continue
+			}
+			_, _ = fmt.Fprintf(out, "=== [%s/%s] container: %s ===\n", bns, pod.Name, cName)
+			req := cs.CoreV1().Pods(bns).GetLogs(pod.Name, &corev1.PodLogOptions{
+				Container: cName,
+				Follow:    follow,
+			})
+			rc, lerr := req.Stream(ctx)
+			if lerr != nil {
+				_, _ = fmt.Fprintf(out, "(unavailable: %v)\n", lerr)
+				continue
+			}
+			_, _ = io.Copy(out, rc)
+			_ = rc.Close()
 		}
-		_, _ = fmt.Fprintf(out, "=== [%s/%s] container: %s ===\n", bns, pod.Name, cName)
-		req := cs.CoreV1().Pods(bns).GetLogs(pod.Name, &corev1.PodLogOptions{
-			Container: cName,
-			Follow:    follow,
-		})
-		rc, lerr := req.Stream(ctx)
-		if lerr != nil {
-			_, _ = fmt.Fprintf(out, "(unavailable: %v)\n", lerr)
-			continue
-		}
-		_, _ = io.Copy(out, rc)
-		_ = rc.Close()
 	}
 	return nil
 }

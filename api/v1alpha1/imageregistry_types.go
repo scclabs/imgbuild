@@ -135,6 +135,7 @@ type ImageRegistryStatus struct {
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 	// phase is Ready | Conflict | Error | Disabled.
 	// +optional
+	// +kubebuilder:validation:Enum=Ready;Conflict;Error;Disabled
 	Phase string `json:"phase,omitempty"`
 	// project is the Harbor project name backing this namespace.
 	// +optional
@@ -178,7 +179,7 @@ type ImageRegistryStatus struct {
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
-// +kubebuilder:resource:scope=Namespaced,shortName=imr
+// +kubebuilder:resource:scope=Namespaced,shortName=imr,categories=imgbuild
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="Project",type=string,JSONPath=`.status.project`
 // +kubebuilder:printcolumn:name="OCI",type=string,JSONPath=`.status.ociPrefix`

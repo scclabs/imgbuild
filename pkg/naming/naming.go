@@ -23,6 +23,9 @@ const (
 	// LabelBuildSecret marks a Secret in a build namespace explicitly allowed
 	// to be mounted read-only into the build container via spec.build.secrets (value = "true").
 	LabelBuildSecret = "imgbuild.scclabs.dev/build-secret"
+	// LabelSourceSecret marks a Secret in a build namespace explicitly allowed
+	// to be mounted read-only into the clone container for Git or archive auth (value = "true").
+	LabelSourceSecret = "imgbuild.scclabs.dev/source-secret"
 	// LabelPlatform records the target platform slug on multi-arch platform sub-Jobs.
 	LabelPlatform = "imgbuild.scclabs.dev/platform"
 	// LabelJobRole distinguishes build jobs ("build", "platform", "index").
@@ -90,6 +93,19 @@ func SourceOfBuildNamespace(buildNamespace string) string {
 // IsBuildNamespace reports whether ns is named like a build namespace.
 func IsBuildNamespace(ns string) bool {
 	return strings.HasSuffix(ns, BuildNamespaceSuffix) && len(ns) > len(BuildNamespaceSuffix)
+}
+
+// IsProtectedNamespace reports whether ns is a system or reserved namespace
+// that imgbuild must never mutate as a tenant namespace.
+func IsProtectedNamespace(ns string) bool {
+	if ns == "" || strings.HasPrefix(ns, "kube-") || IsBuildNamespace(ns) {
+		return true
+	}
+	switch ns {
+	case "default", "kube-system", "kube-public", "kube-node-lease", "imgbuild-system":
+		return true
+	}
+	return false
 }
 
 // SanitizeName converts an arbitrary identifier into a lowercase alphanumeric-and-hyphen slug.

@@ -216,6 +216,8 @@ type buildSession struct {
 	extMeta         map[string]*MetaStore
 	remoteCache     map[string]CachedStageRecord
 	cacheRecords    map[string]CachedStageRecord
+	contextHashDone bool
+	contextHash     string
 	stickyNoSeccomp bool
 	now             time.Time
 }
@@ -244,9 +246,7 @@ func (s *buildSession) runStage(ctx context.Context, ps PlannedStage) (v1.Image,
 		return nil, err
 	}
 	cacheKey := s.stageCacheKey(ps, baseImg)
-	if cachedImg, hit, cerr := s.tryStageCacheHit(ctx, ps, cacheKey); cerr != nil {
-		return nil, cerr
-	} else if hit {
+	if cachedImg, hit := s.tryStageCacheHit(ctx, ps, cacheKey); hit {
 		return cachedImg, nil
 	}
 
@@ -324,7 +324,11 @@ func (s *buildSession) runStage(ctx context.Context, ps PlannedStage) (v1.Image,
 	}
 	st.img = finalImg
 
-	s.recordStageCache(cacheKey, st.img)
+	// Only record cache metadata for the final stage whose layers are actually
+	// pushed to cacheTo; intermediate stage layers are not published in cacheTo.
+	if ps.Index == len(s.plan.Stages)-1 {
+		s.recordStageCache(cacheKey, st.img)
+	}
 
 	if s.plan.NeedCopyFrom[ps.Index] {
 		if st.mode == ModeFast {
@@ -356,9 +360,29 @@ func (s *buildSession) stageCacheKey(ps PlannedStage, baseImg v1.Image) string {
 			baseDigest = d.String()
 		}
 	}
+	upstreamDigests := make(map[int]string, len(s.stageImages))
+	for idx, img := range s.stageImages {
+		if d, err := img.Digest(); err == nil {
+			upstreamDigests[idx] = d.String()
+		}
+	}
+	getCtxHash := func() (string, error) {
+		if s.contextHashDone {
+			return s.contextHash, nil
+		}
+		h, err := computeContextDirHash(s.exec.opts.ContextDir, s.plan)
+		if err != nil {
+			return "", err
+		}
+		s.contextHash = h
+		s.contextHashDone = true
+		return h, nil
+	}
 	key, err := computeStageCacheKey(
 		baseDigest, s.exec.opts.Platform, ps,
-		s.plan.GlobalArgs, s.plan.BuildArgs, s.exec.opts.ContextDir, s.plan,
+		s.plan.GlobalArgs, s.plan.BuildArgs,
+		upstreamDigests, s.exec.opts.Labels, s.exec.opts.Annotations, s.exec.opts.SecretFiles,
+		getCtxHash,
 	)
 	if err != nil {
 		return ""
@@ -366,32 +390,35 @@ func (s *buildSession) stageCacheKey(ps PlannedStage, baseImg v1.Image) string {
 	return key
 }
 
-func (s *buildSession) tryStageCacheHit(ctx context.Context, ps PlannedStage, cacheKey string) (v1.Image, bool, error) {
+func (s *buildSession) tryStageCacheHit(ctx context.Context, ps PlannedStage, cacheKey string) (v1.Image, bool) {
 	if cacheKey == "" || len(s.remoteCache) == 0 {
-		return nil, false, nil
+		return nil, false
 	}
 	rec, ok := s.remoteCache[cacheKey]
 	if !ok {
-		return nil, false, nil
+		return nil, false
 	}
 	cachedImg, err := reconstructCachedImage(ctx, s.exec.reg, rec)
 	if err != nil {
-		return nil, false, nil
-	}
-	s.exec.opts.Logger("Stage cache hit stage=%d key=%s", ps.Index, cacheKey[:12])
-	if s.exec.opts.WriteCacheMetadata {
-		s.cacheRecords[cacheKey] = rec
+		return nil, false
 	}
 	if s.plan.NeedCopyFrom[ps.Index] {
 		rootfs := filepath.Join(s.exec.opts.WorkDir, "stages", strconv.Itoa(ps.Index), "rootfs")
 		ms := NewMetaStore()
 		if uerr := UnpackImageToDir(cachedImg, rootfs, ms, s.exec.opts.Limits); uerr != nil {
-			return nil, false, fmt.Errorf("materialize cached stage %d for COPY --from: %w", ps.Index, uerr)
+			// Clean up partial unpack and fall back to cache miss instead of failing the build.
+			_ = os.RemoveAll(rootfs)
+			s.exec.opts.Logger("Stage cache unpack failed, falling back to miss stage=%d err=%v", ps.Index, uerr)
+			return nil, false
 		}
 		s.stageRootfs[ps.Index] = rootfs
 		s.stageMeta[ps.Index] = ms
 	}
-	return cachedImg, true, nil
+	s.exec.opts.Logger("Stage cache hit stage=%d key=%s", ps.Index, cacheKey[:12])
+	if s.exec.opts.WriteCacheMetadata && ps.Index == len(s.plan.Stages)-1 {
+		s.cacheRecords[cacheKey] = rec
+	}
+	return cachedImg, true
 }
 
 func (s *buildSession) recordStageCache(cacheKey string, img v1.Image) {
@@ -931,6 +958,10 @@ func (s *buildSession) applyAddLocal(
 		if explicitOwner {
 			uPtr, gPtr = &uid, &gid
 		}
+		destForSingle := cmd.DestPath
+		if len(matches) > 1 && !strings.HasSuffix(destForSingle, "/") {
+			destForSingle += "/"
+		}
 		for _, m := range matches {
 			if isArchive(m) {
 				err := extractArchiveToRootfs(
@@ -943,7 +974,7 @@ func (s *buildSession) applyAddLocal(
 				continue
 			}
 			if err := copySourcesToSink(
-				[]string{m.relPath}, cmd.DestPath, st.cfg.Config.WorkingDir,
+				[]string{m.relPath}, destForSingle, st.cfg.Config.WorkingDir,
 				s.exec.opts.ContextDir, nil, s.plan, true,
 				sink, uid, gid, explicitOwner, chmodMode,
 			); err != nil {
@@ -1183,6 +1214,11 @@ func (s *buildSession) resolveCopyFromSource(
 
 	if rootfs, ok := s.extRootfs[fromSpec]; ok {
 		return rootfs, s.extMeta[fromSpec], nil
+	}
+
+	if len(s.exec.opts.AllowedBaseImagePrefixes) > 0 &&
+		!matchesAllowedBaseImage(fromSpec, s.exec.opts.AllowedBaseImagePrefixes) {
+		return "", nil, fmt.Errorf("COPY --from=%q is not allowed by allowed-base-image-prefix policy", fromSpec)
 	}
 
 	extImg, err := s.exec.reg.Pull(ctx, fromSpec)

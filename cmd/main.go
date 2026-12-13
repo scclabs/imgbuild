@@ -215,7 +215,8 @@ func bindManagerFlags(fs *flag.FlagSet, f *managerFlags) {
 	fs.Float64Var(&f.harborRotationThreshold, "harbor-rotation-threshold", harbor.DefaultRotationThreshold,
 		"Remaining TTL fraction that triggers proactive Harbor robot rotation.")
 	fs.StringVar(&f.registryAutoProvisionSelector, "registry-auto-provision-selector", "",
-		"Optional label selector for namespaces to auto-provision ImageRegistry/default (e.g. workspace.scclabs.dev/name).")
+		"Optional label selector for namespaces to auto-provision ImageRegistry/default "+
+			"(e.g. team.example.com/registry=enabled).")
 	fs.StringVar(&f.registryAutoProvisionPushSecret, "registry-auto-provision-push-secret",
 		string(imgbuildv1alpha1.PushSecretBuildNamespace),
 		"Default spec.pushSecret mode for auto-provisioned ImageRegistry resources (BuildNamespace, SameNamespace, None).")
@@ -396,6 +397,10 @@ func main() {
 			DeniedCIDRs:       denied,
 			AllowedNamespaces: []string(mf.allowedNamespaces),
 		}
+		if err := netpol.Validate(); err != nil {
+			setupLog.Error(err, "Invalid build network policy configuration")
+			os.Exit(1)
+		}
 	}
 	if mf.shardTotal < 0 || (mf.shardTotal > 1 && (mf.shardIndex < 0 || mf.shardIndex >= mf.shardTotal)) {
 		setupLog.Error(
@@ -497,8 +502,10 @@ func main() {
 		os.Exit(1)
 	}
 	if err := (&controller.BuildNamespaceGCReconciler{
-		Client:    guarded,
-		APIReader: mgr.GetAPIReader(),
+		Client:     guarded,
+		APIReader:  mgr.GetAPIReader(),
+		ShardIndex: mf.shardIndex,
+		ShardTotal: mf.shardTotal,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "imgbuild-namespace-gc")
 		os.Exit(1)

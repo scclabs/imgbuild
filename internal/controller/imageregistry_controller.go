@@ -80,7 +80,7 @@ const (
 var reservedHarborProjects = map[string]struct{}{
 	"library":                 {},
 	defaultServiceAccountName: {},
-	"kube-system":             {},
+	kubeSystemNamespace:       {},
 	"kube-public":             {},
 	"kube-node-lease":         {},
 }
@@ -318,10 +318,6 @@ func (r *ImageRegistryReconciler) reconcileHarbor(
 	if ir.Status.Project == projectName {
 		knownID = ir.Status.ProjectID
 	}
-	claimUnlabeled, err := r.holdsRobotFor(ctx, ns, projectName, robotBase)
-	if err != nil {
-		return 0, fmt.Errorf("inspect existing registry secret: %w", err)
-	}
 	owner := formatRegistryOwner(cfg.ClusterName, string(curNS.UID))
 	proj, err := r.Harbor.EnsureProject(ctx, registry.EnsureProjectRequest{
 		Name:              projectName,
@@ -329,7 +325,7 @@ func (r *ImageRegistryReconciler) reconcileHarbor(
 		Owner:             owner,
 		AllowAdopt:        ir.Spec.AllowAdopt,
 		KnownProjectID:    knownID,
-		ClaimUnlabeled:    claimUnlabeled,
+		ClaimUnlabeled:    false,
 	})
 	if err != nil {
 		if errors.Is(err, registry.ErrProjectConflict) {
@@ -350,20 +346,22 @@ func (r *ImageRegistryReconciler) reconcileHarbor(
 		return 0, fmt.Errorf("ensure harbor project %s: %w", projectName, err)
 	}
 
-	if oidcGroup != "" {
-		if prevGroup, ok := r.getOIDCGroup(ns); !ok || prevGroup != oidcGroup || orig.Status.ObservedGeneration != ir.Generation {
-			if err := r.Harbor.EnsureOIDCGroupMember(ctx, proj.Name, oidcGroup); err != nil {
-				setReadyCondition(&ir.Status.Conditions, ir.Generation, metav1.ConditionFalse, "OIDCGroupBindFailed", err.Error())
-				return 0, fmt.Errorf("bind harbor OIDC group %s: %w", oidcGroup, err)
+	if proj.Owner == owner {
+		if oidcGroup != "" {
+			if prevGroup, ok := r.getOIDCGroup(ns); !ok || prevGroup != oidcGroup || orig.Status.ObservedGeneration != ir.Generation {
+				if err := r.Harbor.EnsureOIDCGroupMember(ctx, proj.Name, oidcGroup); err != nil {
+					setReadyCondition(&ir.Status.Conditions, ir.Generation, metav1.ConditionFalse, "OIDCGroupBindFailed", err.Error())
+					return 0, fmt.Errorf("bind harbor OIDC group %s: %w", oidcGroup, err)
+				}
+				r.setOIDCGroup(ns, oidcGroup)
 			}
-			r.setOIDCGroup(ns, oidcGroup)
+		} else {
+			r.clearOIDCGroup(ns)
 		}
-	} else {
-		r.clearOIDCGroup(ns)
-	}
 
-	if err := r.syncHarborProjectPolicies(ctx, ir, proj); err != nil {
-		return 0, err
+		if err := r.syncHarborProjectPolicies(ctx, ir, proj); err != nil {
+			return 0, err
+		}
 	}
 
 	rotateNonce := strings.TrimSpace(ir.Annotations[naming.AnnotationRotateAt])
@@ -546,31 +544,6 @@ func (r *ImageRegistryReconciler) reconcilePushSecret(
 	}
 }
 
-func (r *ImageRegistryReconciler) holdsRobotFor(ctx context.Context, ns, project, robotBase string) (bool, error) {
-	sec := &corev1.Secret{}
-	err := r.reader().Get(ctx, types.NamespacedName{Namespace: ns, Name: naming.DefaultPullSecretName}, sec)
-	if apierrors.IsNotFound(err) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if !registrySecretOwned(sec, map[string]string{naming.LabelManagedBy: naming.ManagedBy}) {
-		return false, nil
-	}
-	name := sec.Annotations[naming.AnnotationRobotName]
-	slot := sec.Annotations[naming.AnnotationRobotSlot]
-	if name == "" || slot == "" {
-		return false, nil
-	}
-	for _, base := range []string{robotBase, project} {
-		if strings.HasSuffix(name, "$"+base+"-pull-"+slot) {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
 func (r *ImageRegistryReconciler) cleanupSecrets(ctx context.Context, ns string) error {
 	r.clearOIDCGroup(ns)
 	ownerDesc := "ns/" + ns
@@ -601,13 +574,13 @@ func (r *ImageRegistryReconciler) cleanupSecrets(ctx context.Context, ns string)
 	if err := deleteManagedSecret(ctx, r.Client, reader, types.NamespacedName{Namespace: bns, Name: naming.DefaultPullSecretName}, buildLabels); err != nil {
 		return err
 	}
-	if r.AllowSameNamespacePush {
-		if err := revokeHarborRobotSecret(
-			ctx, r.Client, reader, r.Harbor, ownerDesc,
-			types.NamespacedName{Namespace: ns, Name: naming.DefaultPushSecretName}, tenantLabels,
-		); err != nil {
-			return err
-		}
+	// Always attempt to revoke any legacy tenant-namespace push Secret even if
+	// AllowSameNamespacePush was subsequently disabled.
+	if err := revokeHarborRobotSecret(
+		ctx, r.Client, reader, r.Harbor, ownerDesc,
+		types.NamespacedName{Namespace: ns, Name: naming.DefaultPushSecretName}, tenantLabels,
+	); err != nil {
+		return err
 	}
 	return nil
 }
@@ -951,7 +924,14 @@ func reconcileHarborRobotSecret(
 		requeue = minPositiveDuration(requeue, cfg.RotationGracePeriod)
 	}
 
+	// If a previous robot slot is still pending retirement during a double
+	// rotation within RotationGracePeriod, retire it now so it is never orphaned.
+	if exists {
+		retireSupersededPreviousRobot(ctx, hc, cur, curID, robot.ID, ownerDesc, ns, secretName)
+	}
+
 	if err := syncManagedDockerConfigSecret(ctx, c, reader, ns, secretName, labels, annotations, dockerCfg); err != nil {
+		rollbackProvisionedRobot(ctx, hc, robot.ID, ownerDesc, ns, secretName)
 		metrics.IncRegistryRotationFailure(ns, secretName)
 		return robotSecretResult{}, err
 	}
@@ -1021,9 +1001,15 @@ func syncManagedDockerConfigSecret(
 		updated.Labels = map[string]string{}
 	}
 	maps.Copy(updated.Labels, labels)
-	if len(annotations) > 0 {
-		if updated.Annotations == nil {
-			updated.Annotations = map[string]string{}
+	if updated.Annotations == nil && len(annotations) > 0 {
+		updated.Annotations = map[string]string{}
+	}
+	if updated.Annotations != nil {
+		// Clear stale retirement annotations if not present in the new annotation set.
+		for _, k := range []string{naming.AnnotationRobotPrevID, naming.AnnotationRobotPrevRetireAt} {
+			if _, keep := annotations[k]; !keep {
+				delete(updated.Annotations, k)
+			}
 		}
 		maps.Copy(updated.Annotations, annotations)
 	}
@@ -1033,6 +1019,35 @@ func syncManagedDockerConfigSecret(
 	}
 	updated.Data[corev1.DockerConfigJsonKey] = dockerCfg
 	return c.Update(ctx, updated)
+}
+
+func retireSupersededPreviousRobot(
+	ctx context.Context,
+	hc registry.Provider,
+	cur *corev1.Secret,
+	curID, newID int64,
+	ownerDesc, ns, secretName string,
+) {
+	prevID, _ := parsePendingRetirement(cur.Annotations)
+	if prevID <= 0 || prevID == curID || prevID == newID {
+		return
+	}
+	if derr := hc.DeleteRobot(ctx, prevID); derr != nil {
+		logf.FromContext(ctx).Error(derr, "Failed to retire superseded previous Harbor robot",
+			"owner", ownerDesc, "namespace", ns, "secret", secretName, "robotID", prevID)
+	}
+}
+
+func rollbackProvisionedRobot(
+	ctx context.Context,
+	hc registry.Provider,
+	robotID int64,
+	ownerDesc, ns, secretName string,
+) {
+	if derr := hc.DeleteRobot(ctx, robotID); derr != nil {
+		logf.FromContext(ctx).Error(derr, "Failed to roll back Harbor robot after Secret sync error",
+			"owner", ownerDesc, "namespace", ns, "secret", secretName, "robotID", robotID)
+	}
 }
 
 func clearSecretRetirementAnnotations(ctx context.Context, c client.Client, cur *corev1.Secret) error {

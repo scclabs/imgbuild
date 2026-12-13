@@ -1,4 +1,4 @@
-# Default values for imagebuild.
+# Default values for imgbuild.
 
 image:
   repository: ghcr.io/scclabs/imgbuild
@@ -148,6 +148,11 @@ config:
     deniedCIDRs:
       - 169.254.0.0/16
       - fe80::/10
+      - 10.0.0.0/8
+      - 172.16.0.0/12
+      - 192.168.0.0/16
+      - 100.64.0.0/10
+      - fc00::/7
 
 # Optional Harbor-backed ImageRegistry controller and auto-provisioning.
 # Disabled by default so clusters without Harbor keep read-only Secret RBAC.
@@ -175,7 +180,7 @@ registry:
     rotationThreshold: 0.2
   autoProvision:
     # Optional Kubernetes label selector for namespaces to auto-provision ImageRegistry/default
-    # (e.g. "workspace.scclabs.dev/name"). Namespaces labelled imgbuild.scclabs.dev/registry=enabled
+    # (e.g. "team.example.com/registry=enabled"). Namespaces labelled imgbuild.scclabs.dev/registry=enabled
     # are always auto-provisioned; imgbuild.scclabs.dev/registry=disabled opts out.
     selector: ""
     # Default spec.pushSecret mode for auto-provisioned ImageRegistry resources
@@ -203,7 +208,7 @@ rbac:
   # Aggregate ImageBuild access into the built-in edit and view ClusterRoles,
   # so whoever can edit or view a namespace can manage or read its ImageBuilds.
   aggregateToDefaultRoles: true
-  # Aggregate imgbuild-edit/imgbuild-view into workspace.scclabs.dev member roles.
-  aggregateToWorkspaceRoles: true
-  # Optionally aggregate imgbuild-edit into workspace.scclabs.dev/aggregate-to-external-runner.
-  aggregateToExternalRunner: false
+  # Optional extra aggregation labels added to imgbuild-edit (e.g. for custom multi-tenant roles).
+  extraEditAggregationLabels: {}
+  # Optional extra aggregation labels added to imgbuild-view.
+  extraViewAggregationLabels: {}

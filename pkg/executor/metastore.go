@@ -308,7 +308,12 @@ func UnpackLayerTar(r io.Reader, rootfs string, ms *MetaStore) error {
 // (ADD archives) .wh. entries are extracted as ordinary files.
 func unpackLayerTar(r io.Reader, rootfs string, ms *MetaStore, lim Limits, whiteouts bool) error {
 	lim = lim.withDefaults()
-	tr := tar.NewReader(r)
+	// Bound the total uncompressed stream bytes so non-regular entries or
+	// trailing padding cannot trigger tar/gzip bomb CPU exhaustion.
+	const tarHeaderOverheadPerEntry = 1024
+	streamLimit := max(lim.MaxLayerBytes+int64(lim.MaxLayerEntries)*tarHeaderOverheadPerEntry, lim.MaxLayerBytes)
+	lr := &io.LimitedReader{R: r, N: streamLimit + 1}
+	tr := tar.NewReader(lr)
 	var entries int
 	var total int64
 	for {
@@ -319,13 +324,15 @@ func unpackLayerTar(r io.Reader, rootfs string, ms *MetaStore, lim Limits, white
 		if err != nil {
 			return fmt.Errorf("read tar header: %w", err)
 		}
-		if hdr.Typeflag == tar.TypeXHeader || hdr.Typeflag == tar.TypeXGlobalHeader ||
-			hdr.Typeflag == tar.TypeGNULongName || hdr.Typeflag == tar.TypeGNULongLink {
-			continue
+		if lr.N <= 0 {
+			return fmt.Errorf("%w: layer stream exceeds %d bytes", ErrLimitExceeded, lim.MaxLayerBytes)
 		}
 		entries++
 		if entries > lim.MaxLayerEntries {
 			return fmt.Errorf("%w: more than %d entries", ErrLimitExceeded, lim.MaxLayerEntries)
+		}
+		if hdr.Typeflag == tar.TypeXGlobalHeader {
+			continue
 		}
 		if hdr.Size < 0 || hdr.Size > lim.MaxFileBytes {
 			return fmt.Errorf("%w: entry %q has %d bytes, limit %d", ErrLimitExceeded, hdr.Name, hdr.Size, lim.MaxFileBytes)
@@ -358,10 +365,11 @@ func unpackLayerTar(r io.Reader, rootfs string, ms *MetaStore, lim Limits, white
 			continue
 		}
 		if targetName, ok := strings.CutPrefix(base, whiteoutPrefix); whiteouts && ok {
-			if targetName != "" {
-				if err := applyEntryWhiteout(rootfs, parent, targetName, ms); err != nil {
-					return err
-				}
+			if targetName == "" || targetName == "." || targetName == ".." || strings.ContainsAny(targetName, "/\\") {
+				return fmt.Errorf("invalid whiteout entry %q", hdr.Name)
+			}
+			if err := applyEntryWhiteout(rootfs, parent, targetName, ms); err != nil {
+				return err
 			}
 			continue
 		}
@@ -398,6 +406,9 @@ func applyOpaqueWhiteout(rootfs, parent string, ms *MetaStore) error {
 }
 
 func applyEntryWhiteout(rootfs, parent, targetName string, ms *MetaStore) error {
+	if targetName == "" || targetName == "." || targetName == ".." || strings.ContainsAny(targetName, "/\\") {
+		return fmt.Errorf("invalid whiteout target %q", targetName)
+	}
 	resolvedParent, parentHost, err := ResolveInRootfs(rootfs, parent, true)
 	if err != nil {
 		return err
@@ -407,6 +418,9 @@ func applyEntryWhiteout(rootfs, parent, targetName string, ms *MetaStore) error 
 		targetRel = resolvedParent + "/" + targetName
 	}
 	targetHost := filepath.Join(parentHost, targetName)
+	if !isWithinRoot(rootfs, targetHost) || filepath.Clean(targetHost) == filepath.Clean(rootfs) {
+		return fmt.Errorf("whiteout target %q escapes rootfs", targetRel)
+	}
 	if err := os.RemoveAll(targetHost); err != nil {
 		return fmt.Errorf("remove %q for whiteout: %w", targetRel, err)
 	}
@@ -792,8 +806,8 @@ func BuildDiffLayer(
 			continue
 		}
 
-		// Skip existing directories whose permission bits did not change (only mtime bumped by child edits).
-		if cur.IsDir && existed && cur.Mode.Perm() == prev.Mode.Perm() {
+		// Skip existing directories whose file type and full mode bits did not change (only mtime bumped by child edits).
+		if cur.IsDir && existed && prev.IsDir && fullModeFromFS(cur.Mode) == fullModeFromFS(prev.Mode) {
 			continue
 		}
 
@@ -828,16 +842,10 @@ func collectDeletedPaths(pre, post map[string]SnapshotEntry, excluded map[string
 	slices.Sort(raw)
 	kept := make([]string, 0, len(raw))
 	for _, candidate := range raw {
-		covered := false
-		for _, parent := range kept {
-			if strings.HasPrefix(candidate, parent+"/") {
-				covered = true
-				break
-			}
+		if n := len(kept); n > 0 && strings.HasPrefix(candidate, kept[n-1]+"/") {
+			continue
 		}
-		if !covered {
-			kept = append(kept, candidate)
-		}
+		kept = append(kept, candidate)
 	}
 	return kept
 }
@@ -849,18 +857,28 @@ func mergeSnapshotMeta(
 	ms *MetaStore,
 	defaultUID, defaultGID int,
 ) FileMeta {
+	sameType := existed &&
+		cur.IsDir == prev.IsDir &&
+		cur.IsSymlink == prev.IsSymlink &&
+		cur.IsFifo == prev.IsFifo
+
 	oldMeta, hasOld := ms.Get(relPath)
 	uid, gid := defaultUID, defaultGID
-	if existed && hasOld {
+	if sameType && hasOld {
 		uid, gid = oldMeta.UID, oldMeta.GID
 	}
 
 	mode := fullModeFromFS(cur.Mode)
-	if existed && hasOld {
-		if cur.Mode.Perm() == prev.Mode.Perm() {
+	if sameType && hasOld {
+		if fullModeFromFS(cur.Mode) == fullModeFromFS(prev.Mode) {
 			mode = oldMeta.Mode
 		} else {
-			mode = (oldMeta.Mode &^ 0o777) | int64(cur.Mode.Perm())
+			// Preserve special mode bits only if cur did not change them.
+			special := cur.Mode & (os.ModeSetuid | os.ModeSetgid | os.ModeSticky)
+			prevSpecial := prev.Mode & (os.ModeSetuid | os.ModeSetgid | os.ModeSticky)
+			if special == prevSpecial {
+				mode = (oldMeta.Mode &^ 0o777) | int64(cur.Mode.Perm())
+			}
 		}
 	}
 

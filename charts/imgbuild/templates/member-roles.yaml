@@ -1,7 +1,7 @@
 # Users of ImageBuild (and optional ImageRegistry). With
 # rbac.aggregateToDefaultRoles the rules are added to the built-in edit/admin
-# and view ClusterRoles; with rbac.aggregateToWorkspaceRoles they are also
-# aggregated into workspace.scclabs.dev member roles.
+# and view ClusterRoles; additional custom aggregation labels can be supplied
+# via rbac.extraEditAggregationLabels / rbac.extraViewAggregationLabels.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -12,12 +12,8 @@ metadata:
     rbac.authorization.k8s.io/aggregate-to-admin: "true"
     rbac.authorization.k8s.io/aggregate-to-edit: "true"
     {{- end }}
-    {{- if .Values.rbac.aggregateToWorkspaceRoles }}
-    workspace.scclabs.dev/aggregate-to-admin: "true"
-    workspace.scclabs.dev/aggregate-to-edit: "true"
-    {{- if .Values.rbac.aggregateToExternalRunner }}
-    workspace.scclabs.dev/aggregate-to-external-runner: "true"
-    {{- end }}
+    {{- with .Values.rbac.extraEditAggregationLabels }}
+    {{- toYaml . | nindent 4 }}
     {{- end }}
 rules:
 - apiGroups:
@@ -71,8 +67,8 @@ metadata:
     {{- if .Values.rbac.aggregateToDefaultRoles }}
     rbac.authorization.k8s.io/aggregate-to-view: "true"
     {{- end }}
-    {{- if .Values.rbac.aggregateToWorkspaceRoles }}
-    workspace.scclabs.dev/aggregate-to-view: "true"
+    {{- with .Values.rbac.extraViewAggregationLabels }}
+    {{- toYaml . | nindent 4 }}
     {{- end }}
 rules:
 - apiGroups:

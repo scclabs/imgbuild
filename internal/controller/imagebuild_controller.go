@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -86,6 +87,11 @@ type ImageBuildReconciler struct {
 	// multiple operator replicas by source namespace hash. ShardTotal <= 1 disables sharding.
 	ShardIndex int
 	ShardTotal int
+
+	// concurrencyMu guards activeBuilds for O(1), race-free concurrency accounting.
+	concurrencyMu sync.Mutex
+	activeBuilds  map[string]string
+	activeSeeded  bool
 }
 
 // +kubebuilder:rbac:groups=imgbuild.scclabs.dev,resources=imagebuilds,verbs=get;list;watch;create;patch;delete
@@ -107,6 +113,7 @@ func (r *ImageBuildReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	bns := naming.BuildNamespace(b.Namespace)
 
 	if !b.DeletionTimestamp.IsZero() {
+		r.releaseConcurrencySlot(bns, b.Name)
 		if !controllerutil.ContainsFinalizer(b, naming.FinalizerImageBuild) {
 			return ctrl.Result{}, nil
 		}
@@ -175,6 +182,7 @@ func (r *ImageBuildReconciler) cancelBuild(ctx context.Context, b *v1.ImageBuild
 }
 
 func (r *ImageBuildReconciler) reconcileTerminal(ctx context.Context, b *v1.ImageBuild, bns string) (ctrl.Result, error) {
+	r.releaseConcurrencySlot(bns, b.Name)
 	jobRes, err := r.collectJob(ctx, b, bns)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -312,6 +320,28 @@ func (r *ImageBuildReconciler) prepareBuildPrerequisites(
 	b *v1.ImageBuild,
 	bns string,
 ) (pushName string, pulls []string, waitRes *ctrl.Result, err error) {
+	// Check concurrency slot BEFORE hitting APIReader for Secrets so queued builds
+	// do not generate uncached Secret GET storms against the API server.
+	if blocked, msg, cerr := r.tryAcquireConcurrencySlot(ctx, bns, b.Name); cerr != nil {
+		return "", nil, nil, cerr
+	} else if blocked {
+		setBuildCondition(&b.Status.Conditions, b.Generation, v1.ConditionQueued,
+			metav1.ConditionTrue, "ConcurrencyLimitReached", msg)
+		b.Status.Phase = v1.ImageBuildPending
+		b.Status.Message = msg
+		res := ctrl.Result{RequeueAfter: waitInterval}
+		return "", nil, &res, nil
+	}
+	setBuildCondition(&b.Status.Conditions, b.Generation, v1.ConditionQueued,
+		metav1.ConditionFalse, "Scheduled", "build slot acquired")
+
+	releaseOnReturn := true
+	defer func() {
+		if releaseOnReturn {
+			r.releaseConcurrencySlot(bns, b.Name)
+		}
+	}()
+
 	if err := r.ensureBuildNamespace(ctx, b.Namespace, bns); err != nil {
 		return "", nil, nil, err
 	}
@@ -332,16 +362,19 @@ func (r *ImageBuildReconciler) prepareBuildPrerequisites(
 		return "", nil, &res, nil
 	}
 	if srcSec := sourceCredentialsSecretRef(b.Spec.Source); srcSec != "" {
-		ok, serr := r.sourceSecretReady(ctx, bns, srcSec)
+		waitMsg, failMsg, serr := r.checkSourceSecret(ctx, bns, pushName, srcSec)
 		if serr != nil {
 			return "", nil, nil, serr
 		}
-		if !ok {
-			msg := "waiting for the source credentials Secret " + srcSec +
-				" (with password or token key) in namespace " + bns
+		if failMsg != "" {
+			failBuildWithReason(b, "InvalidSourceSecret", failMsg)
+			res := ctrl.Result{}
+			return "", nil, &res, nil
+		}
+		if waitMsg != "" {
 			setBuildCondition(&b.Status.Conditions, b.Generation, v1.ConditionCredentialsReady,
-				metav1.ConditionFalse, "MissingSourceSecret", msg)
-			res := waitBuild(b, msg)
+				metav1.ConditionFalse, "MissingSourceSecret", waitMsg)
+			res := waitBuild(b, waitMsg)
 			return "", nil, &res, nil
 		}
 	}
@@ -365,23 +398,11 @@ func (r *ImageBuildReconciler) prepareBuildPrerequisites(
 	setBuildCondition(&b.Status.Conditions, b.Generation, v1.ConditionCredentialsReady,
 		metav1.ConditionTrue, "Ready", "all required credentials are ready")
 
-	if blocked, msg, cerr := r.concurrencyLimitReached(ctx, bns, b.Name); cerr != nil {
-		return "", nil, nil, cerr
-	} else if blocked {
-		setBuildCondition(&b.Status.Conditions, b.Generation, v1.ConditionQueued,
-			metav1.ConditionTrue, "ConcurrencyLimitReached", msg)
-		b.Status.Phase = v1.ImageBuildPending
-		b.Status.Message = msg
-		res := ctrl.Result{RequeueAfter: waitInterval}
-		return "", nil, &res, nil
-	}
-	setBuildCondition(&b.Status.Conditions, b.Generation, v1.ConditionQueued,
-		metav1.ConditionFalse, "Scheduled", "build slot acquired")
-
 	pulls, err = r.pullSecretNames(ctx, bns, pushName)
 	if err != nil {
 		return "", nil, nil, err
 	}
+	releaseOnReturn = false
 	return pushName, pulls, nil, nil
 }
 
@@ -399,10 +420,12 @@ func (r *ImageBuildReconciler) startBuild(ctx context.Context, b *v1.ImageBuild,
 	opts.PullSecretNames = pulls
 	job, err := imagebuild.Job(opts)
 	if err != nil {
+		r.releaseConcurrencySlot(bns, b.Name)
 		failBuildWithReason(b, "RenderFailed", err.Error())
 		return ctrl.Result{}, nil
 	}
 	if err := r.Create(ctx, job); err != nil && !apierrors.IsAlreadyExists(err) {
+		r.releaseConcurrencySlot(bns, b.Name)
 		return ctrl.Result{}, err
 	}
 	b.Status.Phase = v1.ImageBuildPending
@@ -436,16 +459,27 @@ func (r *ImageBuildReconciler) pushSecretReady(ctx context.Context, bns, name st
 	return s.Type == corev1.SecretTypeDockerConfigJson && len(s.Data[corev1.DockerConfigJsonKey]) > 0, nil
 }
 
-func (r *ImageBuildReconciler) sourceSecretReady(ctx context.Context, bns, name string) (bool, error) {
+func (r *ImageBuildReconciler) checkSourceSecret(ctx context.Context, bns, pushName, name string) (waitMsg, failMsg string, err error) {
+	if name == pushName || name == naming.DefaultPushSecretName {
+		return "", fmt.Sprintf("source credentials Secret %q cannot reference the push Secret", name), nil
+	}
 	s := &corev1.Secret{}
-	err := r.APIReader.Get(ctx, types.NamespacedName{Namespace: bns, Name: name}, s)
-	if apierrors.IsNotFound(err) {
-		return false, nil
+	gerr := r.APIReader.Get(ctx, types.NamespacedName{Namespace: bns, Name: name}, s)
+	if apierrors.IsNotFound(gerr) {
+		return "waiting for the source credentials Secret " + name + " in namespace " + bns, "", nil
 	}
-	if err != nil {
-		return false, err
+	if gerr != nil {
+		return "", "", gerr
 	}
-	return len(s.Data["password"]) > 0 || len(s.Data["token"]) > 0, nil
+	if s.Labels[naming.LabelSourceSecret] != labelTrue {
+		return "", fmt.Sprintf("source credentials Secret %s in namespace %s must carry label %s=true",
+			name, bns, naming.LabelSourceSecret), nil
+	}
+	if len(s.Data["password"]) == 0 && len(s.Data["token"]) == 0 {
+		return "waiting for the source credentials Secret " + name +
+			" (with password or token key) in namespace " + bns, "", nil
+	}
+	return "", "", nil
 }
 
 func (r *ImageBuildReconciler) checkBuildSecrets(
@@ -480,43 +514,67 @@ func (r *ImageBuildReconciler) checkBuildSecrets(
 	return "", "", nil
 }
 
-func (r *ImageBuildReconciler) concurrencyLimitReached(ctx context.Context, bns, buildName string) (bool, string, error) {
-	if r.Config.MaxConcurrentBuilds <= 0 && r.Config.MaxConcurrentBuildsPerNamespace <= 0 {
+func (r *ImageBuildReconciler) tryAcquireConcurrencySlot(ctx context.Context, bns, buildName string) (bool, string, error) {
+	r.concurrencyMu.Lock()
+	defer r.concurrencyMu.Unlock()
+
+	if !r.activeSeeded {
+		r.activeBuilds = make(map[string]string)
+		jobs := &batchv1.JobList{}
+		if err := r.List(ctx, jobs); err != nil {
+			return false, "", err
+		}
+		for i := range jobs.Items {
+			j := &jobs.Items[i]
+			bn := j.Labels[naming.LabelImageBuild]
+			if bn == "" || !j.DeletionTimestamp.IsZero() {
+				continue
+			}
+			if jobCondition(j, batchv1.JobComplete) != nil || jobCondition(j, batchv1.JobFailed) != nil || j.Status.Succeeded > 0 {
+				continue
+			}
+			r.activeBuilds[j.Namespace+"/"+bn] = j.Namespace
+		}
+		r.activeSeeded = true
+		metrics.SetActiveBuilds(string(v1.ImageBuildRunning), len(r.activeBuilds))
+	}
+
+	key := bns + "/" + buildName
+	if _, already := r.activeBuilds[key]; already {
 		return false, "", nil
 	}
-	jobs := &batchv1.JobList{}
-	if err := r.List(ctx, jobs); err != nil {
-		return false, "", err
-	}
-	globalActive := map[string]bool{}
-	nsActive := map[string]bool{}
-	for i := range jobs.Items {
-		j := &jobs.Items[i]
-		bn := j.Labels[naming.LabelImageBuild]
-		if bn == "" || !j.DeletionTimestamp.IsZero() {
-			continue
+	if r.Config.MaxConcurrentBuildsPerNamespace > 0 {
+		nsCount := 0
+		for _, ns := range r.activeBuilds {
+			if ns == bns {
+				nsCount++
+			}
 		}
-		if jobCondition(j, batchv1.JobComplete) != nil || jobCondition(j, batchv1.JobFailed) != nil || j.Status.Succeeded > 0 {
-			continue
-		}
-		key := j.Namespace + "/" + bn
-		if j.Namespace == bns && bn == buildName {
-			continue
-		}
-		globalActive[key] = true
-		if j.Namespace == bns {
-			nsActive[bn] = true
+		if nsCount >= r.Config.MaxConcurrentBuildsPerNamespace {
+			return true, fmt.Sprintf("queued: namespace active build limit (%d) reached",
+				r.Config.MaxConcurrentBuildsPerNamespace), nil
 		}
 	}
-	if r.Config.MaxConcurrentBuildsPerNamespace > 0 && len(nsActive) >= r.Config.MaxConcurrentBuildsPerNamespace {
-		return true, fmt.Sprintf("queued: namespace active build limit (%d) reached",
-			r.Config.MaxConcurrentBuildsPerNamespace), nil
-	}
-	if r.Config.MaxConcurrentBuilds > 0 && len(globalActive) >= r.Config.MaxConcurrentBuilds {
+	if r.Config.MaxConcurrentBuilds > 0 && len(r.activeBuilds) >= r.Config.MaxConcurrentBuilds {
 		return true, fmt.Sprintf("queued: cluster active build limit (%d) reached",
 			r.Config.MaxConcurrentBuilds), nil
 	}
+	r.activeBuilds[key] = bns
+	metrics.SetActiveBuilds(string(v1.ImageBuildRunning), len(r.activeBuilds))
 	return false, "", nil
+}
+
+func (r *ImageBuildReconciler) releaseConcurrencySlot(bns, buildName string) {
+	r.concurrencyMu.Lock()
+	defer r.concurrencyMu.Unlock()
+	if r.activeBuilds == nil {
+		return
+	}
+	key := bns + "/" + buildName
+	if _, ok := r.activeBuilds[key]; ok {
+		delete(r.activeBuilds, key)
+		metrics.SetActiveBuilds(string(v1.ImageBuildRunning), len(r.activeBuilds))
+	}
 }
 
 // pullSecretNames lists, by metadata only, the pull Secrets of the build namespace.

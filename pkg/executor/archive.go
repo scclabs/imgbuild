@@ -19,7 +19,6 @@ package executor
 import (
 	"archive/tar"
 	"bufio"
-	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"crypto/x509"
@@ -35,6 +34,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/klauspost/pgzip"
 
 	"github.com/scclabs/imgbuild/pkg/netguard"
 )
@@ -214,7 +215,7 @@ func extractArchiveFile(archivePath, dest string, strip int, limits Limits) erro
 	}
 	var r io.Reader = br
 	if len(magic) == 2 && magic[0] == 0x1f && magic[1] == 0x8b {
-		gz, gerr := gzip.NewReader(br)
+		gz, gerr := pgzip.NewReader(br)
 		if gerr != nil {
 			return fmt.Errorf("open gzip stream: %w", gerr)
 		}
@@ -222,7 +223,18 @@ func extractArchiveFile(archivePath, dest string, strip int, limits Limits) erro
 		r = gz
 	}
 
-	tr := tar.NewReader(r)
+	// Hard physical bound on decompressed stream to prevent gzip/tar bomb CPU exhaustion.
+	const tarHeaderOverheadPerEntry = 1024
+	streamLimit := max(limits.MaxLayerBytes+int64(limits.MaxLayerEntries)*tarHeaderOverheadPerEntry, limits.MaxLayerBytes)
+	lr := &io.LimitedReader{R: r, N: streamLimit + 1}
+
+	root, err := os.OpenRoot(dest)
+	if err != nil {
+		return fmt.Errorf("open archive destination %q: %w", dest, err)
+	}
+	defer func() { _ = root.Close() }()
+
+	tr := tar.NewReader(lr)
 	var totalBytes int64
 	entries := 0
 	for {
@@ -233,6 +245,9 @@ func extractArchiveFile(archivePath, dest string, strip int, limits Limits) erro
 		if terr != nil {
 			return fmt.Errorf("read tar entry: %w", terr)
 		}
+		if lr.N <= 0 {
+			return fmt.Errorf("%w: archive decompressed stream exceeds limit %d", ErrLimitExceeded, limits.MaxLayerBytes)
+		}
 		entries++
 		if entries > limits.MaxLayerEntries {
 			return fmt.Errorf("archive exceeds max entries limit (%d)", limits.MaxLayerEntries)
@@ -241,57 +256,156 @@ func extractArchiveFile(archivePath, dest string, strip int, limits Limits) erro
 		if !ok {
 			continue
 		}
-		target := filepath.Join(dest, filepath.FromSlash(rel))
-		if !isWithinRoot(dest, target) {
-			return fmt.Errorf("archive entry %q escapes destination", hdr.Name)
+		if err := extractArchiveEntry(root, dest, rel, hdr, tr, limits, &totalBytes); err != nil {
+			return err
 		}
-		switch hdr.Typeflag {
-		case tar.TypeDir:
-			if err := os.MkdirAll(target, defaultDirPerm); err != nil {
-				return err
+	}
+	return nil
+}
+
+func extractArchiveEntry(
+	root *os.Root,
+	dest, rel string,
+	hdr *tar.Header,
+	tr *tar.Reader,
+	limits Limits,
+	totalBytes *int64,
+) error {
+	// Reject any path that would traverse an already-extracted symlink inside dest.
+	if err := ensureNoParentSymlinkInRoot(root, rel); err != nil {
+		return fmt.Errorf("archive entry %q: %w", hdr.Name, err)
+	}
+	switch hdr.Typeflag {
+	case tar.TypeDir:
+		return mkdirAllInRoot(root, rel, defaultDirPerm)
+	case tar.TypeReg:
+		return extractArchiveRegFile(root, rel, hdr, tr, limits, totalBytes)
+	case tar.TypeSymlink:
+		return extractArchiveSymlink(root, dest, rel, hdr)
+	}
+	return nil
+}
+
+func extractArchiveRegFile(
+	root *os.Root,
+	rel string,
+	hdr *tar.Header,
+	tr *tar.Reader,
+	limits Limits,
+	totalBytes *int64,
+) error {
+	if hdr.Size < 0 || hdr.Size > limits.MaxFileBytes {
+		return fmt.Errorf("archive file %q exceeds max file size %d", hdr.Name, limits.MaxFileBytes)
+	}
+	*totalBytes += hdr.Size
+	if *totalBytes > limits.MaxLayerBytes {
+		return fmt.Errorf("archive exceeds max extracted size %d", limits.MaxLayerBytes)
+	}
+	if parent := path.Dir(rel); parent != "." && parent != "" {
+		if err := mkdirAllInRoot(root, parent, defaultDirPerm); err != nil {
+			return err
+		}
+	}
+	mode := os.FileMode(hdr.Mode)&0o777 | 0o600
+	out, oerr := root.OpenFile(filepath.FromSlash(rel), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	if oerr != nil {
+		return oerr
+	}
+	written, cerr := io.Copy(out, io.LimitReader(tr, limits.MaxFileBytes+1))
+	if clErr := out.Close(); cerr == nil {
+		cerr = clErr
+	}
+	if cerr != nil {
+		return cerr
+	}
+	if written > limits.MaxFileBytes {
+		return fmt.Errorf("archive file %q exceeds max file size %d", hdr.Name, limits.MaxFileBytes)
+	}
+	return nil
+}
+
+func extractArchiveSymlink(root *os.Root, dest, rel string, hdr *tar.Header) error {
+	linkDest := path.Clean(strings.ReplaceAll(hdr.Linkname, "\\", "/"))
+	if strings.HasPrefix(linkDest, "/") || filepath.IsAbs(hdr.Linkname) {
+		return fmt.Errorf("archive symlink %q points to absolute path %q", hdr.Name, hdr.Linkname)
+	}
+	parentRel := path.Dir(rel)
+	if parentRel == "." {
+		parentRel = ""
+	}
+	joinedRel := path.Clean(path.Join(parentRel, linkDest))
+	if joinedRel == ".." || strings.HasPrefix(joinedRel, "../") {
+		return fmt.Errorf("archive symlink %q escapes destination", hdr.Name)
+	}
+	resolvedHost := filepath.Join(dest, filepath.FromSlash(joinedRel))
+	if !isWithinRoot(dest, resolvedHost) {
+		return fmt.Errorf("archive symlink %q escapes destination", hdr.Name)
+	}
+	if parentRel != "" {
+		if err := mkdirAllInRoot(root, parentRel, defaultDirPerm); err != nil {
+			return err
+		}
+	}
+	_ = root.Remove(filepath.FromSlash(rel))
+	return root.Symlink(hdr.Linkname, filepath.FromSlash(rel))
+}
+
+// ensureNoParentSymlinkInRoot verifies that none of the parent directory
+// components of rel inside root is a symlink, preventing chained-symlink
+// zip-slip attacks.
+func ensureNoParentSymlinkInRoot(root *os.Root, rel string) error {
+	parts := strings.Split(rel, "/")
+	cur := ""
+	for i := range len(parts) - 1 {
+		if cur == "" {
+			cur = parts[i]
+		} else {
+			cur += "/" + parts[i]
+		}
+		info, err := root.Lstat(filepath.FromSlash(cur))
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
 			}
-		case tar.TypeReg:
-			if hdr.Size > limits.MaxFileBytes {
-				return fmt.Errorf("archive file %q exceeds max file size %d", hdr.Name, limits.MaxFileBytes)
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("parent component %q is a symlink (escapes destination)", cur)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("parent component %q is not a directory", cur)
+		}
+	}
+	return nil
+}
+
+func mkdirAllInRoot(root *os.Root, rel string, perm os.FileMode) error {
+	parts := strings.Split(rel, "/")
+	cur := ""
+	for _, p := range parts {
+		if p == "" || p == "." {
+			continue
+		}
+		if cur == "" {
+			cur = p
+		} else {
+			cur += "/" + p
+		}
+		info, err := root.Lstat(filepath.FromSlash(cur))
+		if err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("path component %q is a symlink", cur)
 			}
-			totalBytes += hdr.Size
-			if totalBytes > limits.MaxLayerBytes {
-				return fmt.Errorf("archive exceeds max extracted size %d", limits.MaxLayerBytes)
+			if !info.IsDir() {
+				return fmt.Errorf("path component %q is not a directory", cur)
 			}
-			if err := os.MkdirAll(filepath.Dir(target), defaultDirPerm); err != nil {
-				return err
-			}
-			mode := os.FileMode(hdr.Mode)&0o777 | 0o600
-			out, oerr := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
-			if oerr != nil {
-				return oerr
-			}
-			written, cerr := io.Copy(out, io.LimitReader(tr, limits.MaxFileBytes+1))
-			if clErr := out.Close(); cerr == nil {
-				cerr = clErr
-			}
-			if cerr != nil {
-				return cerr
-			}
-			if written > limits.MaxFileBytes {
-				return fmt.Errorf("archive file %q exceeds max file size %d", hdr.Name, limits.MaxFileBytes)
-			}
-		case tar.TypeSymlink:
-			linkDest := filepath.Clean(hdr.Linkname)
-			if filepath.IsAbs(linkDest) {
-				return fmt.Errorf("archive symlink %q points to absolute path %q", hdr.Name, hdr.Linkname)
-			}
-			resolved := filepath.Join(filepath.Dir(target), linkDest)
-			if !isWithinRoot(dest, resolved) {
-				return fmt.Errorf("archive symlink %q escapes destination", hdr.Name)
-			}
-			if err := os.MkdirAll(filepath.Dir(target), defaultDirPerm); err != nil {
-				return err
-			}
-			_ = os.Remove(target)
-			if err := os.Symlink(hdr.Linkname, target); err != nil {
-				return err
-			}
+			continue
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if err := root.Mkdir(filepath.FromSlash(cur), perm); err != nil && !errors.Is(err, os.ErrExist) {
+			return err
 		}
 	}
 	return nil

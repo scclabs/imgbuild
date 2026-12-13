@@ -250,8 +250,19 @@ func (c *Client) EnsureProject(ctx context.Context, req EnsureProjectRequest) (*
 				return nil, fmt.Errorf("harbor project %q not found after creation", req.Name)
 			}
 			if req.Owner != "" {
-				if err := c.setProjectOwnerLabel(ctx, p.ProjectID, req.Owner); err != nil {
-					return nil, err
+				var labelErr error
+				for attempt := range 3 {
+					if labelErr = c.setProjectOwnerLabel(ctx, p.ProjectID, req.Owner); labelErr == nil {
+						break
+					}
+					select {
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					case <-time.After(time.Duration(attempt+1) * 100 * time.Millisecond):
+					}
+				}
+				if labelErr != nil {
+					return nil, labelErr
 				}
 			}
 			return &Project{ProjectID: p.ProjectID, Name: p.Name, Owner: req.Owner, Created: true}, nil
@@ -272,16 +283,17 @@ func (c *Client) EnsureProject(ctx context.Context, req EnsureProjectRequest) (*
 		return nil, err
 	}
 	if req.Owner != "" && owner != req.Owner {
-		claim := owner == "" && (req.ClaimUnlabeled || (req.KnownProjectID > 0 && req.KnownProjectID == p.ProjectID))
-		switch {
-		case claim || (owner == "" && req.AllowAdopt):
+		// Only unlabeled projects may be claimed (by KnownProjectID or explicit AllowAdopt).
+		// Projects owned by another tenant/cluster must NEVER be adopted or shared via tenant spec.
+		claim := owner == "" && (req.ClaimUnlabeled ||
+			(req.KnownProjectID > 0 && req.KnownProjectID == p.ProjectID) ||
+			req.AllowAdopt)
+		if claim {
 			if err := c.setProjectOwnerLabel(ctx, p.ProjectID, req.Owner); err != nil {
 				return nil, err
 			}
 			owner = req.Owner
-		case req.AllowAdopt:
-			// Explicitly shared with another owner: bind without relabelling.
-		default:
+		} else {
 			holder := owner
 			if holder == "" {
 				holder = "unmanaged"
@@ -341,7 +353,10 @@ func (c *Client) ProjectOwner(ctx context.Context, name string) (string, bool, e
 }
 
 func (c *Client) getProjectOwnerLabel(ctx context.Context, projectID int64) (string, error) {
-	path := fmt.Sprintf("/api/v2.0/labels?scope=p&project_id=%d&name=%s", projectID, url.QueryEscape(OwnerLabelName))
+	path := fmt.Sprintf(
+		"/api/v2.0/labels?scope=p&project_id=%d&page_size=100&name=%s",
+		projectID, url.QueryEscape(OwnerLabelName),
+	)
 	status, body, err := c.doJSON(ctx, http.MethodGet, path, nil)
 	if err != nil {
 		return "", err
@@ -609,7 +624,7 @@ func (c *Client) deleteRobotByName(ctx context.Context, shortName, level string)
 			return nil
 		}
 	}
-	return nil
+	return fmt.Errorf("harbor robot %q not found within %d pages", shortName, maxRobotListPages)
 }
 
 // DeleteRobot deletes a Harbor robot by ID. Missing robots (404) are ignored.

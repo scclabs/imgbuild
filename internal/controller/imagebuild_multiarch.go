@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
@@ -30,6 +31,7 @@ import (
 
 	v1 "github.com/scclabs/imgbuild/api/v1alpha1"
 	"github.com/scclabs/imgbuild/pkg/imagebuild"
+	"github.com/scclabs/imgbuild/pkg/naming"
 )
 
 type multiArchPrereqs struct {
@@ -114,6 +116,13 @@ func (r *ImageBuildReconciler) reconcilePlatformSubJob(
 		if b.Status.PlatformDigests[pStr] != "" {
 			return platformStepOutcome{done: true}, nil
 		}
+		if b.Status.Phase == v1.ImageBuildRunning {
+			now := metav1.Now()
+			b.Status.CompletionTime = &now
+			failBuildWithReason(b, "JobRemoved",
+				fmt.Sprintf("platform %s build job %s/%s was deleted before completion", pStr, bns, jobName))
+			return platformStepOutcome{failed: true}, nil
+		}
 		return r.createPlatformSubJob(ctx, b, bns, pStr, jobName, baseOpts, prereqs)
 	}
 	if err != nil {
@@ -184,9 +193,15 @@ func (r *ImageBuildReconciler) observePlatformSubJob(
 				msg += ", " + detail
 			}
 		}
-		_ = r.deleteAllBuildJobs(ctx, b.Name, bns)
+		// Keep failed platform Job for log inspection (matching single-arch behavior),
+		// unless retain-job is explicitly false. Cancel sibling active Jobs via collectJob/delete.
 		failBuildWithReason(b, "PlatformBuildFailed", truncate(msg, maxMessageBytes))
-		b.Status.CompletionTime = job.Status.CompletionTime
+		if job.Status.CompletionTime != nil {
+			b.Status.CompletionTime = job.Status.CompletionTime
+		} else {
+			now := metav1.Now()
+			b.Status.CompletionTime = &now
+		}
 		return platformStepOutcome{failed: true}
 	}
 	if c := jobCondition(job, batchv1.JobComplete); c != nil || job.Status.Succeeded > 0 {
@@ -226,6 +241,8 @@ func observeCompletedPlatformSubJob(
 		observePodStageMetrics(pod)
 	}
 	if b.Status.PlatformDigests[pStr] == "" {
+		now := metav1.Now()
+		b.Status.CompletionTime = &now
 		failBuildWithReason(b, "MissingPlatformDigest",
 			fmt.Sprintf("platform %s build succeeded without reporting a manifest digest", pStr))
 		return platformStepOutcome{failed: true}
@@ -243,9 +260,9 @@ func (r *ImageBuildReconciler) reconcileIndexJob(
 	err := r.Get(ctx, types.NamespacedName{Namespace: bns, Name: indexJobName}, job)
 	if apierrors.IsNotFound(err) {
 		if pushName == "" {
-			pushName = b.Spec.Destination.CredentialsSecretRef
+			pushName = strings.TrimSpace(b.Spec.Destination.CredentialsSecretRef)
 			if pushName == "" {
-				pushName = "imgbuild-registry"
+				pushName = naming.DefaultPushSecretName
 			}
 		}
 		idxJob, rerr := imagebuild.IndexJob(imagebuild.IndexJobOptions{

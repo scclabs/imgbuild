@@ -25,6 +25,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/events"
@@ -91,6 +92,7 @@ func (r *ImageBuildTemplateReconciler) Reconcile(ctx context.Context, req ctrl.R
 		spawn = true
 	}
 
+	var schedTime time.Time
 	if schedExpr := strings.TrimSpace(tpl.Spec.Schedule); schedExpr != "" {
 		sched, err := parseCronSchedule(schedExpr)
 		if err != nil {
@@ -108,6 +110,7 @@ func (r *ImageBuildTemplateReconciler) Reconcile(ctx context.Context, req ctrl.R
 				if !now.Before(nextRun) {
 					spawn = true
 					schedNow = true
+					schedTime = nextRun
 					afterNext := sched.next(now)
 					if !afterNext.IsZero() {
 						requeue = afterNext.Sub(now)
@@ -120,7 +123,11 @@ func (r *ImageBuildTemplateReconciler) Reconcile(ctx context.Context, req ctrl.R
 	}
 
 	if spawn {
-		buildName := templateBuildName(tpl.Name, now)
+		nameTS := now
+		if schedNow && !schedTime.IsZero() {
+			nameTS = schedTime
+		}
+		buildName := templateBuildName(tpl.Name, nameTS)
 		ib := &v1.ImageBuild{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      buildName,
@@ -136,7 +143,7 @@ func (r *ImageBuildTemplateReconciler) Reconcile(ctx context.Context, req ctrl.R
 				return ctrl.Result{}, err
 			}
 		}
-		if err := r.Create(ctx, ib); err != nil {
+		if err := r.Create(ctx, ib); err != nil && !apierrors.IsAlreadyExists(err) {
 			return ctrl.Result{}, err
 		}
 		log.Info("Created ImageBuild from ImageBuildTemplate",
@@ -266,12 +273,33 @@ func imageBuildTemplatePredicate() predicate.Predicate {
 // SetupWithManager registers ImageBuildTemplateReconciler with the manager.
 func (r *ImageBuildTemplateReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	preds := []predicate.Predicate{imageBuildTemplatePredicate()}
+	ownedPreds := []predicate.Predicate{ownedBuildTerminalPredicate()}
 	if r.ShardTotal > 1 {
-		preds = append(preds, shardPredicate(r.ShardIndex, r.ShardTotal))
+		sp := shardPredicate(r.ShardIndex, r.ShardTotal)
+		preds = append(preds, sp)
+		ownedPreds = append(ownedPreds, sp)
 	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&v1.ImageBuildTemplate{}, builder.WithPredicates(preds...)).
-		Owns(&v1.ImageBuild{}).
+		Owns(&v1.ImageBuild{}, builder.WithPredicates(ownedPreds...)).
 		Named("imgbuild-template").
 		Complete(r)
+}
+
+// ownedBuildTerminalPredicate enqueues the owning ImageBuildTemplate only when
+// a child ImageBuild transitions into a terminal phase (for history pruning).
+func ownedBuildTerminalPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return false },
+		DeleteFunc:  func(event.DeleteEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldB, ok1 := e.ObjectOld.(*v1.ImageBuild)
+			newB, ok2 := e.ObjectNew.(*v1.ImageBuild)
+			if !ok1 || !ok2 {
+				return false
+			}
+			return !isTerminalPhase(oldB.Status.Phase) && isTerminalPhase(newB.Status.Phase)
+		},
+	}
 }

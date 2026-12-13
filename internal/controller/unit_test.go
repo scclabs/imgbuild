@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -433,5 +434,81 @@ func TestInShardPartitionsNamespaces(t *testing.T) {
 	}
 	if seen != 1 {
 		t.Fatalf("namespace matched %d shards out of 3, want 1", seen)
+	}
+}
+
+func TestSecurity_NetworkPolicyBlocksPrivateCIDRsAndRestrictsDNS(t *testing.T) {
+	cfg := NetworkPolicyConfig{DeniedCIDRs: DefaultDeniedCIDRs}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("DefaultDeniedCIDRs must validate: %v", err)
+	}
+	if err := (NetworkPolicyConfig{DeniedCIDRs: []string{"not-a-cidr"}}).Validate(); err == nil {
+		t.Fatal("invalid CIDR must fail Validate")
+	}
+	np := cfg.NetworkPolicy("team-a", "team-a-build")
+	if len(np.Spec.Egress) != 2 {
+		t.Fatalf("egress rules = %d, want 2", len(np.Spec.Egress))
+	}
+	// Rule 0: DNS port 53 (UDP/TCP) must be allowed without `to` so NodeLocal DNSCache works on Cilium.
+	if len(np.Spec.Egress[0].Ports) != 2 || len(np.Spec.Egress[0].To) != 0 {
+		t.Fatalf("DNS egress rule unexpected: %+v", np.Spec.Egress[0])
+	}
+	// Rule 1: IPBlock 0.0.0.0/0 must exclude RFC1918 + link-local.
+	var v4Except []string
+	for _, peer := range np.Spec.Egress[1].To {
+		if peer.IPBlock != nil && peer.IPBlock.CIDR == "0.0.0.0/0" {
+			v4Except = peer.IPBlock.Except
+		}
+	}
+	for _, mustDeny := range []string{"169.254.0.0/16", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"} {
+		if !slices.Contains(v4Except, mustDeny) {
+			t.Fatalf("NetworkPolicy 0.0.0.0/0 Except %v missing %s", v4Except, mustDeny)
+		}
+	}
+}
+
+func TestBug_CronImpossibleDateAndVixieOR(t *testing.T) {
+	if _, err := parseCronSchedule("0 0 31 2 *"); err == nil {
+		t.Fatal("expected Feb 31 cron schedule to be rejected")
+	}
+	// Standard Vixie cron: when both DOM (15) and DOW (Mon=1) are restricted, EITHER matches.
+	sched, err := parseCronSchedule("0 0 15 * 1")
+	if err != nil {
+		t.Fatalf("parseCronSchedule: %v", err)
+	}
+	// 2026-01-04 is Sunday; next match must be Monday 2026-01-05 (DOW=1), NOT waiting for 15th.
+	got := sched.next(time.Date(2026, 1, 4, 12, 0, 0, 0, time.UTC))
+	want := time.Date(2026, 1, 5, 0, 0, 0, 0, time.UTC)
+	if !got.Equal(want) {
+		t.Fatalf("Vixie OR next = %v, want %v", got, want)
+	}
+}
+
+func TestBug_ConcurrencyLimiterAtomicSlots(t *testing.T) {
+	r := &ImageBuildReconciler{
+		activeSeeded: true,
+		activeBuilds: map[string]string{},
+	}
+	r.Config.MaxConcurrentBuilds = 2
+	r.Config.MaxConcurrentBuildsPerNamespace = 1
+
+	if blocked, _, err := r.tryAcquireConcurrencySlot(context.Background(), "ns-a-build", "b1"); err != nil || blocked {
+		t.Fatalf("b1 acquire: blocked=%v err=%v", blocked, err)
+	}
+	// Second build in same namespace must be blocked immediately without JobList.
+	if blocked, _, err := r.tryAcquireConcurrencySlot(context.Background(), "ns-a-build", "b2"); err != nil || !blocked {
+		t.Fatalf("b2 same-ns must be blocked: blocked=%v err=%v", blocked, err)
+	}
+	// Build in another namespace takes 2nd global slot.
+	if blocked, _, err := r.tryAcquireConcurrencySlot(context.Background(), "ns-b-build", "b3"); err != nil || blocked {
+		t.Fatalf("b3 acquire: blocked=%v err=%v", blocked, err)
+	}
+	// 3rd build hits global limit.
+	if blocked, _, err := r.tryAcquireConcurrencySlot(context.Background(), "ns-c-build", "b4"); err != nil || !blocked {
+		t.Fatalf("b4 global limit must block: blocked=%v err=%v", blocked, err)
+	}
+	r.releaseConcurrencySlot("ns-a-build", "b1")
+	if blocked, _, err := r.tryAcquireConcurrencySlot(context.Background(), "ns-a-build", "b2"); err != nil || blocked {
+		t.Fatalf("b2 after release should succeed: blocked=%v err=%v", blocked, err)
 	}
 }

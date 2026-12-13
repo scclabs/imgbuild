@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"net/netip"
 	"slices"
@@ -39,8 +40,19 @@ import (
 const NetworkPolicyName = "imgbuild-build"
 
 // DefaultDeniedCIDRs are denied to build pods by the build NetworkPolicy:
-// link-local addresses, which include cloud metadata endpoints.
-var DefaultDeniedCIDRs = []string{"169.254.0.0/16", "fe80::/10"}
+// link-local (including cloud metadata endpoints), RFC1918 private ranges,
+// CGNAT, and IPv6 ULA so untrusted RUN steps cannot laterally scan cluster
+// pods/services by IP. In-cluster registries are allowed explicitly via
+// AllowedNamespaces.
+var DefaultDeniedCIDRs = []string{
+	"169.254.0.0/16",
+	"fe80::/10",
+	"10.0.0.0/8",
+	"172.16.0.0/12",
+	"192.168.0.0/16",
+	"100.64.0.0/10",
+	"fc00::/7",
+}
 
 // NetworkPolicyConfig configures the NetworkPolicy of the build namespaces.
 // It is a network-level backstop for the executor's own address checks.
@@ -52,6 +64,16 @@ type NetworkPolicyConfig struct {
 	// When empty, in-cluster pod-to-pod egress is denied by default so untrusted
 	// RUN steps cannot laterally scan arbitrary tenant pods.
 	AllowedNamespaces []string
+}
+
+// Validate checks that every configured DeniedCIDR parses cleanly.
+func (c NetworkPolicyConfig) Validate() error {
+	for _, s := range c.DeniedCIDRs {
+		if _, err := netip.ParsePrefix(strings.TrimSpace(s)); err != nil {
+			return fmt.Errorf("invalid build-denied-cidr %q: %w", s, err)
+		}
+	}
+	return nil
 }
 
 // NetworkPolicy renders the NetworkPolicy of build namespace bns. Build pods
@@ -105,7 +127,14 @@ func (c NetworkPolicyConfig) NetworkPolicy(source, bns string) *networkingv1.Net
 			PodSelector: metav1.LabelSelector{},
 			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress, networkingv1.PolicyTypeEgress},
 			Egress: []networkingv1.NetworkPolicyEgressRule{
-				{Ports: []networkingv1.NetworkPolicyPort{{Protocol: &udp, Port: &dns}, {Protocol: &tcp, Port: &dns}}},
+				// Allow DNS (UDP/TCP 53) without a `to` peer so both in-cluster CoreDNS
+				// and host-networked NodeLocal DNSCache (e.g. Cilium reserved:host) work.
+				{
+					Ports: []networkingv1.NetworkPolicyPort{
+						{Protocol: &udp, Port: &dns},
+						{Protocol: &tcp, Port: &dns},
+					},
+				},
 				{To: peers},
 			},
 		},

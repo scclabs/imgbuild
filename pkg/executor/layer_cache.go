@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -36,6 +37,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/types"
+	"github.com/moby/buildkit/frontend/dockerfile/instructions"
 )
 
 const (
@@ -97,11 +99,14 @@ func loadRemoteCaches(ctx context.Context, reg *RegistryClient, refs []string) m
 		if perr == nil {
 			repoName = parsedRef.Context().Name()
 		}
+		if repoName == "" {
+			continue
+		}
 		for k, rec := range meta.Stages {
 			if _, exists := out[k]; !exists {
-				if rec.SourceRepo == "" {
-					rec.SourceRepo = repoName
-				}
+				// Always bind SourceRepo to the trusted --cache-from reference so a
+				// poisoned cache manifest cannot redirect layer pulls to another repo.
+				rec.SourceRepo = repoName
 				out[k] = rec
 			}
 		}
@@ -110,36 +115,80 @@ func loadRemoteCaches(ctx context.Context, reg *RegistryClient, refs []string) m
 }
 
 // computeStageCacheKey computes a deterministic SHA-256 cache key covering the
-// stage's base image digest, platform, expanded commands, build args, and context files.
+// stage's base image digest, platform, expanded commands, build args, upstream
+// stage digests, labels/annotations, secret metadata, and (when needed) context files.
 func computeStageCacheKey(
 	baseDigest string,
 	platform v1.Platform,
 	ps PlannedStage,
 	globalArgs, buildArgs map[string]string,
-	contextDir string,
-	plan *PlannedDockerfile,
+	upstreamDigests map[int]string,
+	labels, annotations, secretFiles map[string]string,
+	getContextHash func() (string, error),
 ) (string, error) {
 	h := sha256.New()
-	_, _ = io.WriteString(h, "v1\n")
+	_, _ = io.WriteString(h, "v2\n")
 	_, _ = io.WriteString(h, baseDigest+"\n")
 	_, _ = io.WriteString(h, platform.OS+"/"+platform.Architecture+"/"+platform.Variant+"\n")
-	for _, k := range sortedMapKeys(globalArgs) {
+	for _, k := range slices.Sorted(maps.Keys(globalArgs)) {
 		_, _ = io.WriteString(h, "G:"+k+"="+globalArgs[k]+"\n")
 	}
-	for _, k := range sortedMapKeys(buildArgs) {
+	for _, k := range slices.Sorted(maps.Keys(buildArgs)) {
 		_, _ = io.WriteString(h, "B:"+k+"="+buildArgs[k]+"\n")
+	}
+	for _, idx := range slices.Sorted(maps.Keys(upstreamDigests)) {
+		_, _ = fmt.Fprintf(h, "U:%d=%s\n", idx, upstreamDigests[idx])
+	}
+	for _, k := range slices.Sorted(maps.Keys(labels)) {
+		_, _ = io.WriteString(h, "L:"+k+"="+labels[k]+"\n")
+	}
+	for _, k := range slices.Sorted(maps.Keys(annotations)) {
+		_, _ = io.WriteString(h, "A:"+k+"="+annotations[k]+"\n")
+	}
+	for _, k := range slices.Sorted(maps.Keys(secretFiles)) {
+		_, _ = io.WriteString(h, "S:"+k+"="+secretFiles[k]+"\n")
 	}
 	needsContext := false
 	for _, cmd := range ps.Commands {
 		_, _ = io.WriteString(h, "CMD:"+cmd.Name()+":"+fmt.Sprint(cmd)+"\n")
-		if cmd.Name() == "copy" || cmd.Name() == "add" {
-			needsContext = true
+		switch c := cmd.(type) {
+		case *instructions.CopyCommand:
+			if strings.TrimSpace(c.From) == "" {
+				needsContext = true
+			}
+		case *instructions.AddCommand:
+			for _, src := range c.SourcePaths {
+				if !isHTTPURL(src) {
+					needsContext = true
+					break
+				}
+			}
+		case *instructions.RunCommand:
+			for _, m := range instructions.GetMounts(c) {
+				if m.Type == instructions.MountTypeBind && strings.TrimSpace(m.From) == "" {
+					needsContext = true
+					break
+				}
+			}
 		}
 	}
-	if needsContext && contextDir != "" {
-		if err := hashContextDir(h, contextDir, plan); err != nil {
+	if needsContext && getContextHash != nil {
+		ctxHash, err := getContextHash()
+		if err != nil {
 			return "", err
 		}
+		_, _ = io.WriteString(h, "CTX:"+ctxHash+"\n")
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func computeContextDirHash(contextDir string, plan *PlannedDockerfile) (string, error) {
+	if strings.TrimSpace(contextDir) == "" {
+		return "", nil
+	}
+	h := sha256.New()
+	if err := hashContextDir(h, contextDir, plan); err != nil {
+		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
@@ -202,15 +251,6 @@ func hashContextDir(h io.Writer, contextDir string, plan *PlannedDockerfile) err
 	return nil
 }
 
-func sortedMapKeys(m map[string]string) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	return keys
-}
-
 // reconstructCachedImage rebuilds a v1.Image from a CachedStageRecord using remote
 // mountable layers so push can cross-repo mount them without downloading or re-uploading.
 func reconstructCachedImage(
@@ -224,6 +264,12 @@ func reconstructCachedImage(
 	cf, err := v1.ParseConfigFile(bytes.NewReader(rec.ConfigJSON))
 	if err != nil {
 		return nil, fmt.Errorf("parse cached config: %w", err)
+	}
+	if len(rec.Layers) != len(cf.RootFS.DiffIDs) {
+		return nil, fmt.Errorf(
+			"cached layer count %d does not match config diffIDs %d",
+			len(rec.Layers), len(cf.RootFS.DiffIDs),
+		)
 	}
 	img := empty.Image
 	mt := types.OCIManifestSchema1

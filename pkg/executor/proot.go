@@ -26,7 +26,6 @@ import (
 	"maps"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"slices"
 	"strings"
 )
@@ -229,11 +228,18 @@ func IsSeccompError(err error, stderr string) bool {
 // The returned restore callback undoes any temporary placeholders after PRoot finishes.
 func PrepareBindTargets(rootfs string) (func(), map[string]bool, error) {
 	for _, dir := range []string{"dev", "proc", "sys", "etc"} {
-		if err := os.MkdirAll(filepath.Join(rootfs, dir), defaultDirPerm); err != nil {
+		_, dirHost, err := ResolveInRootfs(rootfs, dir, false)
+		if err != nil {
+			return nil, nil, fmt.Errorf("resolve rootfs bind dir %q: %w", dir, err)
+		}
+		if err := os.MkdirAll(dirHost, defaultDirPerm); err != nil {
 			return nil, nil, fmt.Errorf("create rootfs bind dir %q: %w", dir, err)
 		}
 	}
-	tmpDir := filepath.Join(rootfs, "tmp")
+	_, tmpDir, err := ResolveInRootfs(rootfs, "tmp", false)
+	if err != nil {
+		return nil, nil, fmt.Errorf("resolve rootfs /tmp: %w", err)
+	}
 	if err := os.MkdirAll(tmpDir, 0o777); err != nil {
 		return nil, nil, fmt.Errorf("create rootfs /tmp: %w", err)
 	}

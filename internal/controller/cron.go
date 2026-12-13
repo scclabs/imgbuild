@@ -25,11 +25,13 @@ import (
 
 // cronSchedule represents a parsed 5-field UTC cron expression (min hour dom month dow).
 type cronSchedule struct {
-	minute [60]bool
-	hour   [24]bool
-	dom    [32]bool
-	month  [13]bool
-	dow    [7]bool
+	minute  [60]bool
+	hour    [24]bool
+	dom     [32]bool
+	month   [13]bool
+	dow     [7]bool
+	domWild bool
+	dowWild bool
 }
 
 func parseCronSchedule(expr string) (*cronSchedule, error) {
@@ -48,7 +50,10 @@ func parseCronSchedule(expr string) (*cronSchedule, error) {
 	if len(fields) != 5 {
 		return nil, fmt.Errorf("cron schedule %q must have 5 fields", expr)
 	}
-	s := &cronSchedule{}
+	s := &cronSchedule{
+		domWild: fields[2] == "*",
+		dowWild: fields[4] == "*",
+	}
 	if err := parseCronField(fields[0], 0, 59, s.minute[:]); err != nil {
 		return nil, fmt.Errorf("cron minute %q: %w", fields[0], err)
 	}
@@ -68,6 +73,9 @@ func parseCronSchedule(expr string) (*cronSchedule, error) {
 	copy(s.dow[:], dowRaw[:7])
 	if dowRaw[7] {
 		s.dow[0] = true
+	}
+	if s.next(time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)).IsZero() {
+		return nil, fmt.Errorf("cron schedule %q has no valid matching date", expr)
 	}
 	return s, nil
 }
@@ -118,13 +126,14 @@ func parseCronField(field string, minVal, maxVal int, dst []bool) error {
 // next returns the first UTC minute strictly after after that matches the schedule.
 func (s *cronSchedule) next(after time.Time) time.Time {
 	t := after.UTC().Truncate(time.Minute).Add(time.Minute)
-	limit := t.Add(366 * 24 * time.Hour)
+	// Cover a full 4-year leap-year cycle so Feb 29 schedules match.
+	limit := t.Add(1462 * 24 * time.Hour)
 	for !t.After(limit) {
 		if !s.month[t.Month()] {
 			t = time.Date(t.Year(), t.Month()+1, 1, 0, 0, 0, 0, time.UTC)
 			continue
 		}
-		if !s.dom[t.Day()] || !s.dow[t.Weekday()] {
+		if !s.dayMatches(t) {
 			t = time.Date(t.Year(), t.Month(), t.Day()+1, 0, 0, 0, 0, time.UTC)
 			continue
 		}
@@ -139,4 +148,15 @@ func (s *cronSchedule) next(after time.Time) time.Time {
 		return t
 	}
 	return time.Time{}
+}
+
+// dayMatches implements standard Vixie cron semantics: when both DOM and DOW
+// are restricted (neither is "*"), a date matches if EITHER matches.
+func (s *cronSchedule) dayMatches(t time.Time) bool {
+	domMatch := s.dom[t.Day()]
+	dowMatch := s.dow[t.Weekday()]
+	if !s.domWild && !s.dowWild {
+		return domMatch || dowMatch
+	}
+	return domMatch && dowMatch
 }
