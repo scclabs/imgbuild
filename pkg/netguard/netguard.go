@@ -396,6 +396,9 @@ func (p *Policy) proxyFunc() func(*http.Request) (*url.URL, error) {
 		if noProxyMatches(req.URL, p.NoProxy) {
 			return nil, nil
 		}
+		if _, err := p.Resolve(req.Context(), targetHost); errors.Is(err, ErrBlocked) {
+			return nil, err
+		}
 		switch strings.ToLower(req.URL.Scheme) {
 		case schemeHTTP:
 			return httpU, httpErr
@@ -416,6 +419,14 @@ func noProxyMatches(u *url.URL, noProxy string) bool {
 	}
 	host := NormalizeHost(u.Hostname())
 	port := u.Port()
+	if port == "" {
+		switch strings.ToLower(u.Scheme) {
+		case schemeHTTP:
+			port = "80"
+		case schemeHTTPS:
+			port = "443"
+		}
+	}
 	ip, ipErr := netip.ParseAddr(host)
 	for entry := range strings.SplitSeq(noProxy, ",") {
 		e := strings.TrimSpace(strings.ToLower(entry))
@@ -432,7 +443,7 @@ func noProxyMatches(u *url.URL, noProxy string) bool {
 			continue
 		}
 		eHost, ePort, hasPort := splitHostOptionalPort(e)
-		if hasPort && port != "" && ePort != port {
+		if hasPort && ePort != port {
 			continue
 		}
 		if suffix, ok := strings.CutPrefix(eHost, "."); ok {

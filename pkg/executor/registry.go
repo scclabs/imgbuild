@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -136,12 +137,12 @@ func NewRegistryClient(opts RegistryOptions) (*RegistryClient, error) {
 
 // isInsecure reports whether registry (host or host:port) is configured insecure.
 func (c *RegistryClient) isInsecure(registry string) bool {
-	r := strings.ToLower(registry)
+	r := strings.ToLower(strings.TrimSpace(registry))
 	if c.insecure[r] {
 		return true
 	}
-	if host, _, ok := strings.Cut(r, ":"); ok {
-		return c.insecure[host]
+	if host, _, err := net.SplitHostPort(r); err == nil {
+		return c.insecure[strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")]
 	}
 	return false
 }
@@ -318,13 +319,15 @@ func (c *RegistryClient) RemoteLayer(ctx context.Context, repository string, dig
 }
 
 // puller returns a shared puller so layers from one repository reuse one token.
-func (c *RegistryClient) puller(ctx context.Context, insecure bool) (*remote.Puller, error) {
+func (c *RegistryClient) puller(_ context.Context, insecure bool) (*remote.Puller, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if p, ok := c.pullers[insecure]; ok {
 		return p, nil
 	}
-	p, err := remote.NewPuller(c.options(ctx, insecure)...)
+	// Do not bind a single caller's context into the long-lived shared Puller;
+	// per-request contexts are passed to p.Layer(ctx, ref) / p.Get(ctx, ref).
+	p, err := remote.NewPuller(c.options(context.Background(), insecure)...)
 	if err != nil {
 		return nil, err
 	}

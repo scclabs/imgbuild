@@ -49,8 +49,8 @@ const (
 	// DefaultCacheTag is the default tag under the destination repository for OCI layer cache.
 	DefaultCacheTag = "buildcache"
 	// MaxInlineDockerfileBytes bounds an inline or synthesized Dockerfile, which
-	// travels as a pod annotation (the API server caps annotations at 256 KiB).
-	MaxInlineDockerfileBytes = 200 * 1024
+	// matches the CRD spec.source.dockerfile MaxLength=65536 and travels as a pod annotation.
+	MaxInlineDockerfileBytes = 64 * 1024
 
 	// PodSecurityLevel is the Pod Security Standard enforced in build namespaces.
 	PodSecurityLevel = "restricted"
@@ -579,14 +579,20 @@ func validatePlatforms(platforms []v1.ImageBuildPlatform) error {
 
 func validateResourceCaps(spec v1.ImageBuildSpec, cfg Config) error {
 	if spec.Timeout != nil {
-		if spec.Timeout.Duration <= 0 {
-			return fmt.Errorf("spec.timeout must be positive")
+		if spec.Timeout.Duration < time.Second {
+			return fmt.Errorf("spec.timeout must be at least 1s")
 		}
 		if maxT := cfg.EffectiveMaxBuildTimeout(); spec.Timeout.Duration > maxT {
 			return fmt.Errorf("spec.timeout %s exceeds operator maximum %s", spec.Timeout.Duration, maxT)
 		}
 	}
 	if spec.Resources != nil {
+		if err := validateAllowedResourceKeys("spec.resources.limits", spec.Resources.Limits); err != nil {
+			return err
+		}
+		if err := validateAllowedResourceKeys("spec.resources.requests", spec.Resources.Requests); err != nil {
+			return err
+		}
 		if err := checkResourceCap("cpu", spec.Resources.Limits.Cpu(), cfg.MaxBuildCPULimit); err != nil {
 			return err
 		}
@@ -606,6 +612,18 @@ func validateResourceCaps(spec v1.ImageBuildSpec, cfg Config) error {
 		}
 		if err := checkResourceCap("storageLimit", spec.StorageLimit, cfg.MaxBuildStorageLimit); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+func validateAllowedResourceKeys(field string, list corev1.ResourceList) error {
+	for k, v := range list {
+		if k != corev1.ResourceCPU && k != corev1.ResourceMemory {
+			return fmt.Errorf("%s: resource %q is not allowed (only cpu and memory may be set)", field, k)
+		}
+		if v.Sign() < 0 {
+			return fmt.Errorf("%s: resource %q must not be negative", field, k)
 		}
 	}
 	return nil
@@ -858,11 +876,13 @@ func effectiveBuildResources(cfg Config, override *corev1.ResourceRequirements) 
 	if res.Limits == nil && len(override.Limits) > 0 {
 		res.Limits = corev1.ResourceList{}
 	}
-	for k, v := range override.Requests {
-		res.Requests[k] = v.DeepCopy()
-	}
-	for k, v := range override.Limits {
-		res.Limits[k] = v.DeepCopy()
+	for _, k := range []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory} {
+		if v, ok := override.Requests[k]; ok {
+			res.Requests[k] = v.DeepCopy()
+		}
+		if v, ok := override.Limits[k]; ok {
+			res.Limits[k] = v.DeepCopy()
+		}
 	}
 	return res
 }
@@ -1069,12 +1089,14 @@ func Job(o Options) (*batchv1.Job, error) {
 	}
 	var ttl *int32
 	if cfg.JobTTL > 0 {
-		ttl = new(int32(cfg.JobTTL / time.Second))
+		secs := max(int32((cfg.JobTTL+time.Second-1)/time.Second), int32(1))
+		ttl = new(secs)
 	}
 	timeout := Timeout
 	if o.Spec.Timeout != nil && o.Spec.Timeout.Duration > 0 {
 		timeout = o.Spec.Timeout.Duration
 	}
+	deadlineSecs := max(int64((timeout+time.Second-1)/time.Second), int64(1))
 	nodeSelector := platformNodeSelector(cfg.NodeSelector, targetPlatform)
 	jobName := o.JobName
 	if jobName == "" {
@@ -1085,7 +1107,7 @@ func Job(o Options) (*batchv1.Job, error) {
 		ObjectMeta: metav1.ObjectMeta{Name: jobName, Namespace: o.Namespace(), Labels: labels},
 		Spec: batchv1.JobSpec{
 			BackoffLimit:            new(int32(0)),
-			ActiveDeadlineSeconds:   new(int64(timeout / time.Second)),
+			ActiveDeadlineSeconds:   new(deadlineSecs),
 			TTLSecondsAfterFinished: ttl,
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: labels, Annotations: podAnnotations},
@@ -1220,13 +1242,7 @@ func renderSourceInitContainer(
 			args = append(args, "--submodules=true")
 		}
 		if ref := strings.TrimSpace(g.CredentialsSecretRef); ref != "" {
-			authVol = &corev1.Volume{
-				Name: volGitAuth,
-				VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
-					SecretName:  ref,
-					DefaultMode: new(int32(0o440)),
-				}},
-			}
+			authVol = sourceAuthVolume(ref)
 			mounts = append(mounts, corev1.VolumeMount{Name: volGitAuth, MountPath: gitAuthDir, ReadOnly: true})
 			args = append(args, "--auth-dir="+gitAuthDir)
 		}
@@ -1255,13 +1271,7 @@ func renderSourceInitContainer(
 			args = append(args, "--strip-components="+strconv.Itoa(int(a.StripComponents)))
 		}
 		if ref := strings.TrimSpace(a.CredentialsSecretRef); ref != "" {
-			authVol = &corev1.Volume{
-				Name: volGitAuth,
-				VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
-					SecretName:  ref,
-					DefaultMode: new(int32(0o440)),
-				}},
-			}
+			authVol = sourceAuthVolume(ref)
 			mounts = append(mounts, corev1.VolumeMount{Name: volGitAuth, MountPath: gitAuthDir, ReadOnly: true})
 			args = append(args, "--auth-dir="+gitAuthDir)
 		}
@@ -1279,6 +1289,33 @@ func renderSourceInitContainer(
 	}
 
 	return nil, nil
+}
+
+// sourceAuthVolume mounts only whitelisted credential keys from a source Secret
+// (username, password, token) into the clone container. Each key uses its own
+// optional SecretProjection so missing optional keys (e.g. password when only
+// token is set) do not suppress the remaining keys.
+func sourceAuthVolume(secretName string) *corev1.Volume {
+	keys := []string{"username", "password", "token"}
+	sources := make([]corev1.VolumeProjection, 0, len(keys))
+	for _, k := range keys {
+		sources = append(sources, corev1.VolumeProjection{
+			Secret: &corev1.SecretProjection{
+				LocalObjectReference: corev1.LocalObjectReference{Name: secretName},
+				Optional:             new(true),
+				Items:                []corev1.KeyToPath{{Key: k, Path: k}},
+			},
+		})
+	}
+	return &corev1.Volume{
+		Name: volGitAuth,
+		VolumeSource: corev1.VolumeSource{
+			Projected: &corev1.ProjectedVolumeSource{
+				DefaultMode: new(int32(0o440)),
+				Sources:     sources,
+			},
+		},
+	}
 }
 
 func platformNodeSelector(base map[string]string, platform string) map[string]string {

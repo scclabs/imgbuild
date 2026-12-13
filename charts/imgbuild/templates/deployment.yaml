@@ -11,9 +11,16 @@ spec:
   selector:
     matchLabels:
       {{- include "imgbuild.selectorLabels" . | nindent 6 }}
-  # Only one manager may run without leader election, so replace it in place.
   strategy:
+    {{- if .Values.leaderElection }}
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+    {{- else }}
+    # Only one manager may run without leader election, so replace it in place.
     type: Recreate
+    {{- end }}
   template:
     metadata:
       labels:

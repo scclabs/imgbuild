@@ -23,9 +23,9 @@
 
 | 容器 | 运行用户代码 | 挂载凭据 | 可写卷 |
 |---|---|---|---|
-| `clone` | 否（`git`，仅 https，不跟随重定向，解析地址固定） | 无 | `src`、`tmp` |
-| `build` | 是（`RUN` 在 `proot` 隔离根文件系统中执行） | 拉取 Secret（只读） | `work`、`oci`、`tmp`（`src` 只读） |
-| `push` | 否（纯 Go） | 拉取 Secret、推送 Secret（只读） | `tmp`（`oci` 只读） |
+| `clone` | 否（`git` 或 `fetch-archive`，仅 https，解析地址固定） | 无（可选显式标记 `source-secret=true` 的源凭据白名单键） | `src`、`meta`、`tmp` |
+| `build` | 是（`RUN` 在 `proot` 隔离根文件系统中执行） | 拉取 Secret（只读）、可选 `build-secret=true` 构建密钥（只读），**无推送凭据** | `work`、`oci`、`tmp`（`src` 只读） |
+| `push` / `index` | 否（纯 Go） | 拉取 Secret、推送 Secret（只读） | `tmp`（`oci` 只读） |
 
 - `push` 用 `os.Root` 打开 OCI 布局，并逐个校验 blob 的 sha256 与大小，因此 `build` 阶段即使被攻破，也无法借符号链接或伪造的 blob 让 `push` 读取布局之外的文件。
 - 基础镜像层不写入布局。`build` 在 `imgbuild-sources.json` 中记录这些层来自哪个仓库，`push` 推送时跨仓库挂载或直接复制，避免重复下载和上传。
@@ -42,9 +42,9 @@
 - 控制面在创建 Job 前拒绝两类明显的目标：`spec.source.git.url` 与 `spec.destination.registry` 使用上述被拒绝的名称或 IP 字面量。
 - `--build-network-policy` 在每个 `<ns>-build` 中创建 NetworkPolicy `imgbuild-build`，作为网络层兜底：
   - 拒绝所有入站。
-  - 出站放行 DNS。
+  - 出站放行 DNS（UDP/TCP 53，兼容 CoreDNS 与 NodeLocal DNSCache）。
   - 默认拒绝集群内任意业务 Pod 横向流量，仅对 `--build-allowed-namespace` 中显式配置的命名空间放行（例如集群内私有仓库命名空间），防止不可信 `RUN` 命令绕过执行器 Go 层校验扫描集群内服务。
-  - 放行除 `--build-denied-cidr` 以外的地址，默认排除 link-local。
+  - 放行除 `--build-denied-cidr` 以外的公网地址，默认排除 link-local（`169.254.0.0/16`、`fe80::/10`）、RFC1918（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`）、CGNAT（`100.64.0.0/10`）与 IPv6 ULA（`fc00::/7`）。
 
 ## 凭据
 
@@ -58,7 +58,7 @@
 ## 控制面
 
 - **两层写操作守卫**：
-  - **构建层（`guardedClient`）**：`ImageBuildReconciler` 与 `BuildNamespaceGCReconciler` 的所有写操作都经过 `guardedClient`，只允许写入名称以 `-build` 结尾的命名空间及其中的对象，以及 `ImageBuild` 本身。`kube-system`、`default`、算子所在命名空间等受保护命名空间一律拒绝。
+  - **构建层（`guardedClient`）**：`ImageBuildReconciler`、`ImageBuildTemplateReconciler` 与 `BuildNamespaceGCReconciler` 的所有写操作都经过 `guardedClient`，只允许写入名称以 `-build` 结尾的命名空间及其中的对象，以及非受保护命名空间中的 `ImageBuild`/`ImageBuildTemplate`。`kube-system`、`default`、算子所在命名空间等受保护命名空间一律拒绝。
   - **仓库层（`registryGuardedClient`）**：当 `--enable-registry-controller=true` 时，`ImageRegistryReconciler` 与 `RegistryAutoProvisionReconciler` 的所有写操作经过独立的 `registryGuardedClient`，仅允许写入 `ImageRegistry` 对象、`*-build` 命名空间及其 `imgbuild-build` NetworkPolicy 和 `imgbuild-registry`/`imgbuild-registry-pull` Secret，以及非受保护业务命名空间中的 `imgbuild-registry-pull` Secret 与 `ServiceAccount/default`（仅 `Patch` `imagePullSecrets`）。其余所有写操作一律拒绝。
 - **可选 Harbor 仓库编排（`ImageRegistry`）**：
   - 每个业务命名空间单例（`metadata.name == "default"`），自动创建 Harbor 项目、双槽位轮转拉取/推送机器人、并在默认 `pushSecret=BuildNamespace` 模式下准备 `<ns>-build`、写入推送 Secret `imgbuild-registry` 与带 `imgbuild.scclabs.dev/pull-secret=true` 标签的拉取 Secret `imgbuild-registry-pull`。
@@ -83,7 +83,7 @@
   - `imagebuilds` 及其 status：读写。
   - `events`：写。
 - `<fullname>-registry`：仅当 Helm `registry.enabled=true` 时由 `templates/registry-rbac.yaml` 渲染，授予 `imageregistries`、`secrets`（CRUD）与 `serviceaccounts`（`get`、`patch`）。
-- `imgbuild-edit` / `imgbuild-view`：`ImageBuild`（及 `registry.enabled=true` 时的 `ImageRegistry`）的读写和只读权限，默认聚合到内置 `admin`/`edit`/`view` 角色（`rbac.aggregateToDefaultRoles`）以及 `workspace.scclabs.dev` 成员角色（`rbac.aggregateToWorkspaceRoles`）。
+- `imgbuild-edit` / `imgbuild-view`：`ImageBuild`、`ImageBuildTemplate`（及 `registry.enabled=true` 时的 `ImageRegistry`）的读写和只读权限，默认聚合到内置 `admin`/`edit`/`view` 角色（`rbac.aggregateToDefaultRoles`），支持通过 `rbac.extraEditAggregationLabels` / `rbac.extraViewAggregationLabels` 扩展自定义聚合标签。
 - `imgbuild-build-view`：在 `<ns>-build` 中绑定给需要查看构建日志的用户，只读 `jobs`、`pods` 与 `pods/log`，不含 Secret。
 
 ## 相关文档

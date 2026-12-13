@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -99,7 +98,7 @@ func (c *Client) SyncProjectPolicies(
 			return err
 		}
 	}
-	if len(policies.ImmutableTagPatterns) > 0 {
+	if policies.ImmutableTagPatterns != nil {
 		if err := c.syncImmutableTags(ctx, projectName, policies.ImmutableTagPatterns); err != nil {
 			return err
 		}
@@ -132,30 +131,54 @@ func (c *Client) syncAutoScan(ctx context.Context, projectName string, enabled b
 
 func (c *Client) syncImmutableTags(ctx context.Context, projectName string, patterns []string) error {
 	basePath := "/api/v2.0/projects/" + url.PathEscape(projectName) + "/immutabletagrules"
-	status, body, err := c.doJSON(ctx, http.MethodGet, basePath, nil)
-	if err != nil {
-		return fmt.Errorf("list harbor immutable tag rules for %s: %w", projectName, err)
-	}
-	if status != http.StatusOK {
-		return fmt.Errorf("list harbor immutable tag rules for %s: status %d: %s",
-			projectName, status, sanitizeErrorBody(body))
-	}
 	var existing []immutableTagRule
-	if err := json.Unmarshal(body, &existing); err != nil {
-		return fmt.Errorf("decode harbor immutable tag rules: %w", err)
-	}
-	have := make(map[string]bool, len(existing))
-	for _, r := range existing {
-		if !r.Disabled && len(r.TagSelectors) == 1 {
-			have[r.TagSelectors[0].Pattern] = true
+	for page := 1; page <= 100; page++ {
+		pagePath := fmt.Sprintf("%s?page=%d&page_size=100", basePath, page)
+		status, body, err := c.doJSON(ctx, http.MethodGet, pagePath, nil)
+		if err != nil {
+			return fmt.Errorf("list harbor immutable tag rules for %s: %w", projectName, err)
+		}
+		if status != http.StatusOK {
+			return fmt.Errorf("list harbor immutable tag rules for %s: status %d: %s",
+				projectName, status, sanitizeErrorBody(body))
+		}
+		var pageItems []immutableTagRule
+		if err := json.Unmarshal(body, &pageItems); err != nil {
+			return fmt.Errorf("decode harbor immutable tag rules: %w", err)
+		}
+		existing = append(existing, pageItems...)
+		if len(pageItems) < 100 {
+			break
 		}
 	}
 	want := make([]string, 0, len(patterns))
+	wantSet := make(map[string]bool, len(patterns))
 	for _, raw := range patterns {
 		p := strings.TrimSpace(raw)
-		if p != "" && !slices.Contains(want, p) {
+		if p != "" && !wantSet[p] {
 			want = append(want, p)
+			wantSet[p] = true
 		}
+	}
+	have := make(map[string]bool, len(existing))
+	for _, r := range existing {
+		if r.Disabled || len(r.TagSelectors) != 1 {
+			continue
+		}
+		pat := r.TagSelectors[0].Pattern
+		if !wantSet[pat] && r.ID > 0 {
+			delPath := fmt.Sprintf("%s/%d", basePath, r.ID)
+			st, rb, derr := c.doJSON(ctx, http.MethodDelete, delPath, nil)
+			if derr != nil {
+				return fmt.Errorf("delete harbor immutable tag rule %d for %s: %w", r.ID, projectName, derr)
+			}
+			if st != http.StatusOK && st != http.StatusNoContent && st != http.StatusNotFound {
+				return fmt.Errorf("delete harbor immutable tag rule %d for %s: status %d: %s",
+					r.ID, projectName, st, sanitizeErrorBody(rb))
+			}
+			continue
+		}
+		have[pat] = true
 	}
 	for _, pat := range want {
 		if have[pat] {

@@ -348,6 +348,7 @@ spec:
                         maxLength: 253
                         type: string
                       depth:
+                        default: 1
                         description: |-
                           depth controls shallow clone history depth (--depth). Defaults to 1;
                           set 0 to fetch full commit/tag history.
@@ -924,6 +925,7 @@ spec:
                             maxLength: 253
                             type: string
                           depth:
+                            default: 1
                             description: |-
                               depth controls shallow clone history depth (--depth). Defaults to 1;
                               set 0 to fetch full commit/tag history.
@@ -1107,6 +1109,8 @@ metadata:
 spec:
   group: imgbuild.scclabs.dev
   names:
+    categories:
+    - imgbuild
     kind: ImageRegistry
     listKind: ImageRegistryList
     plural: imageregistries
@@ -1347,6 +1351,11 @@ spec:
                 type: string
               phase:
                 description: phase is Ready | Conflict | Error | Disabled.
+                enum:
+                - Ready
+                - Conflict
+                - Error
+                - Disabled
                 type: string
               project:
                 description: project is the Harbor project name backing this namespace.

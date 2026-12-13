@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"slices"
 
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -28,9 +30,11 @@ import (
 	"github.com/scclabs/imgbuild/pkg/naming"
 )
 
+const kubeSystemNamespace = "kube-system"
+
 // protectedNamespaces are never written to, even if a build namespace guard bug
 // or a crafted ImageBuild namespace would otherwise point there.
-var protectedNamespaces = []string{"kube-system", "kube-public", "kube-node-lease", "default"}
+var protectedNamespaces = []string{kubeSystemNamespace, "kube-public", "kube-node-lease", "default"}
 
 // guardedClient refuses every write outside the build namespaces, except to
 // ImageBuild objects. The operator holds cluster-wide write verbs for Jobs and
@@ -57,14 +61,27 @@ var ErrWriteOutsideBuildNamespace = fmt.Errorf("imgbuild only writes to build na
 func (g *guardedClient) check(obj client.Object) error {
 	switch obj.(type) {
 	case *v1.ImageBuild, *v1.ImageBuildTemplate:
+		if slices.Contains(g.protected, obj.GetNamespace()) {
+			return fmt.Errorf("%w: protected namespace %s", ErrWriteOutsideBuildNamespace, obj.GetNamespace())
+		}
 		return nil
+	case *corev1.Namespace:
+		ns := obj.GetName()
+		if !naming.IsBuildNamespace(ns) || slices.Contains(g.protected, ns) {
+			return fmt.Errorf("%w: %T %s", ErrWriteOutsideBuildNamespace, obj, ns)
+		}
+		return nil
+	case *metav1.PartialObjectMetadata:
+		if obj.GetObjectKind().GroupVersionKind().Kind == "Namespace" {
+			ns := obj.GetName()
+			if !naming.IsBuildNamespace(ns) || slices.Contains(g.protected, ns) {
+				return fmt.Errorf("%w: %T %s", ErrWriteOutsideBuildNamespace, obj, ns)
+			}
+			return nil
+		}
 	}
 	ns := obj.GetNamespace()
-	if ns == "" {
-		// Cluster-scoped: the only one the operator writes is a build Namespace.
-		ns = obj.GetName()
-	}
-	if !naming.IsBuildNamespace(ns) || slices.Contains(g.protected, ns) {
+	if ns == "" || !naming.IsBuildNamespace(ns) || slices.Contains(g.protected, ns) {
 		return fmt.Errorf("%w: %T %s/%s", ErrWriteOutsideBuildNamespace, obj, obj.GetNamespace(), obj.GetName())
 	}
 	return nil

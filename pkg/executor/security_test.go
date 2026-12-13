@@ -17,11 +17,14 @@ limitations under the License.
 package executor
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -464,4 +467,166 @@ func slicesClone(in []string) []string {
 	out := make([]string, len(in))
 	copy(out, in)
 	return out
+}
+
+func TestSecurity_WhiteoutParentTraversalBlocked(t *testing.T) {
+	parent := t.TempDir()
+	sentinel := filepath.Join(parent, "sentinel.txt")
+	writeTestFile(t, sentinel, "must-survive", 0o644)
+	rootfs := filepath.Join(parent, "rootfs")
+	if err := os.MkdirAll(rootfs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, whName := range []string{".wh...", ".wh.."} {
+		var buf bytes.Buffer
+		tw := tar.NewWriter(&buf)
+		if err := tw.WriteHeader(&tar.Header{Name: whName, Mode: 0o644, Typeflag: tar.TypeReg}); err != nil {
+			t.Fatal(err)
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := UnpackLayerTar(&buf, rootfs, NewMetaStore()); err == nil {
+			t.Fatalf("expected whiteout %q to be rejected", whName)
+		}
+	}
+	if _, err := os.Stat(sentinel); err != nil {
+		t.Fatalf("sentinel file outside rootfs was deleted: %v", err)
+	}
+}
+
+func TestSecurity_ArchiveChainedSymlinkZipSlipBlocked(t *testing.T) {
+	parent := t.TempDir()
+	dest := filepath.Join(parent, "dest")
+	if err := os.MkdirAll(dest, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	archivePath := filepath.Join(parent, "evil.tar")
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, hdr := range []*tar.Header{
+		{Name: "a/b/c", Typeflag: tar.TypeSymlink, Linkname: "../..", Mode: 0o777},
+		{Name: "a/b/c/d", Typeflag: tar.TypeSymlink, Linkname: "../..", Mode: 0o777},
+		{Name: "d/pwned.txt", Typeflag: tar.TypeReg, Mode: 0o644, Size: 3},
+	} {
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatal(err)
+		}
+		if hdr.Typeflag == tar.TypeReg {
+			if _, err := tw.Write([]byte("pwn")); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(archivePath, buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := extractArchiveFile(archivePath, dest, 0, DefaultLimits()); err == nil {
+		t.Fatal("expected chained symlink zip-slip archive to be rejected")
+	}
+	if _, err := os.Stat(filepath.Join(parent, "pwned.txt")); !os.IsNotExist(err) {
+		t.Fatalf("chained symlink zip-slip wrote outside dest")
+	}
+}
+
+func TestSecurity_AllowedBaseImagePrefixesBoundary(t *testing.T) {
+	prefixes := []string{"gcr.io/myorg", "harbor.example.com/lib/"}
+	if !matchesAllowedBaseImage("gcr.io/myorg/app:v1", prefixes) {
+		t.Fatal("expected gcr.io/myorg/app:v1 to be allowed")
+	}
+	if !matchesAllowedBaseImage("gcr.io/myorg:v1", prefixes) {
+		t.Fatal("expected exact repo gcr.io/myorg:v1 to be allowed")
+	}
+	if matchesAllowedBaseImage("gcr.io/myorg-evil/app:v1", prefixes) {
+		t.Fatal("prefix confusion: gcr.io/myorg-evil/app:v1 must be rejected")
+	}
+	if !matchesAllowedBaseImage("harbor.example.com/lib/alpine:3.20", prefixes) {
+		t.Fatal("expected harbor.example.com/lib/alpine:3.20 to be allowed")
+	}
+}
+
+func TestSecurity_GitAskPassHostMismatchBlocked(t *testing.T) {
+	authDir := t.TempDir()
+	writeTestFile(t, filepath.Join(authDir, "username"), "bot", 0o600)
+	writeTestFile(t, filepath.Join(authDir, "token"), "super-secret-token", 0o600)
+	t.Setenv(GitAuthDirEnv, authDir)
+	t.Setenv(GitAuthHostEnv, "github.com")
+
+	var out bytes.Buffer
+	if err := RunGitAskPass("Password for 'https://evil.example.com': ", &out); err == nil {
+		t.Fatalf("expected RunGitAskPass to refuse credentials for mismatched host, got %q", out.String())
+	}
+	out.Reset()
+	if err := RunGitAskPass("Password for 'https://github.com': ", &out); err != nil {
+		t.Fatalf("expected RunGitAskPass to allow primary host: %v", err)
+	}
+	if strings.TrimSpace(out.String()) != "super-secret-token" {
+		t.Fatalf("unexpected token output: %q", out.String())
+	}
+}
+
+func TestBug_BuildDiffLayerFileToDirAndSpecialMode(t *testing.T) {
+	rootfs := t.TempDir()
+	// Initially /foo is a regular file (0755) and /sticky is a dir (0755).
+	writeTestFile(t, filepath.Join(rootfs, "foo"), "old", 0o755)
+	if err := os.MkdirAll(filepath.Join(rootfs, "sticky"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pre, err := TakeSnapshot(rootfs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Replace /foo file with a directory (same 0755 perm) and add sticky bit to /sticky.
+	if err := os.Remove(filepath.Join(rootfs, "foo")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(rootfs, "foo"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(rootfs, "sticky"), 0o755|os.ModeSticky); err != nil {
+		t.Fatal(err)
+	}
+	post, err := TakeSnapshot(rootfs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var diff bytes.Buffer
+	changed, err := BuildDiffLayer(rootfs, pre, post, NewMetaStore(), 0, 0, nil, &diff)
+	if err != nil || !changed {
+		t.Fatalf("BuildDiffLayer changed=%v err=%v, want true/nil", changed, err)
+	}
+	seen := map[string]tar.Header{}
+	tr := tar.NewReader(&diff)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen[strings.TrimSuffix(hdr.Name, "/")] = *hdr
+	}
+	if h, ok := seen["foo"]; !ok || h.Typeflag != tar.TypeDir {
+		t.Fatalf("expected foo directory in diff layer, got %+v (ok=%v)", h, ok)
+	}
+	if h, ok := seen["sticky"]; !ok || h.Mode&0o1000 == 0 {
+		t.Fatalf("expected sticky bit on /sticky in diff layer, got mode=%o (ok=%v)", h.Mode, ok)
+	}
+}
+
+func TestPerf_CollectDeletedPathsLinear(t *testing.T) {
+	pre := make(map[string]SnapshotEntry, 50000)
+	for i := range 50000 {
+		pre[fmt.Sprintf("var/lib/apt/lists/pkg-%05d", i)] = SnapshotEntry{}
+	}
+	pre["var/lib/apt/lists"] = SnapshotEntry{IsDir: true}
+	kept := collectDeletedPaths(pre, map[string]SnapshotEntry{}, nil)
+	if len(kept) != 1 || kept[0] != "var/lib/apt/lists" {
+		t.Fatalf("expected single parent whiteout, got %v", kept)
+	}
 }

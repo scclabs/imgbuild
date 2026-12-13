@@ -101,8 +101,8 @@ func TestProxyBlocksSSRFTargetsBeforeDialingProxy(t *testing.T) {
 		t.Fatalf("proxy was contacted %d times for blocked targets", proxyHits.Load())
 	}
 
-	// Allowed external target routes through the configured proxy.
-	extURL, _ := url.Parse("https://registry.example.com/v2/")
+	// Allowed external target (public IP) routes through the configured proxy.
+	extURL, _ := url.Parse("https://93.184.216.34/v2/")
 	pu, err := tr.Proxy(&http.Request{URL: extURL})
 	if err != nil || pu == nil || pu.String() != proxySrv.URL {
 		t.Fatalf("Proxy(external) = (%v, %v), want %s", pu, err, proxySrv.URL)
@@ -113,5 +113,15 @@ func TestProxyBlocksSSRFTargetsBeforeDialingProxy(t *testing.T) {
 	pu, err = tr.Proxy(&http.Request{URL: noProxyURL})
 	if err != nil || pu != nil {
 		t.Fatalf("Proxy(noProxy) = (%v, %v), want (nil, nil)", pu, err)
+	}
+
+	// NO_PROXY with explicit port must NOT match default HTTPS port 443.
+	pPort := &Policy{
+		HTTPSProxy: proxySrv.URL,
+		NoProxy:    "93.184.216.34:8443",
+	}
+	portURL, _ := url.Parse("https://93.184.216.34/v2/")
+	if pu, err := pPort.Transport(false).Proxy(&http.Request{URL: portURL}); err != nil || pu == nil {
+		t.Fatalf("Proxy(port mismatch) = (%v, %v), want proxy URL", pu, err)
 	}
 }

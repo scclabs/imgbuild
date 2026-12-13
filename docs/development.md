@@ -18,13 +18,18 @@ make helm-template       # 使用默认值渲染 Helm Chart
 ## 目录结构
 
 ```text
-api/v1alpha1/          ImageBuild CRD 类型定义与生成的 DeepCopy
+api/v1alpha1/          ImageBuild / ImageBuildTemplate / ImageRegistry CRD 类型定义与生成的 DeepCopy
 cmd/main.go            Manager 入口与命令行参数（与 Chart、文档的一致性由 main_test.go 校验）
-cmd/executor/          imgbuild-executor CLI：clone / build / push 子命令
-internal/controller/   ImageBuild 调谐、写操作守卫、命名空间回收、NetworkPolicy 与 envtest 测试
-pkg/executor/          用户态 OCI 构建器（Dockerfile 解析、PRoot、流式层、OCI 布局、推送）
-pkg/netguard/          SSRF 防护：IP 层拨号校验、重定向限制
-pkg/imagebuild/        三阶段构建 Job 渲染与构建源校验
+cmd/executor/          imgbuild-executor CLI：clone / fetch-archive / build / push / index / git-askpass
+cmd/kubectl-imgbuild/  kubectl imgbuild 插件（logs / cancel / retry）
+internal/controller/   ImageBuild / ImageBuildTemplate / ImageRegistry / BuildNamespaceGC 调谐器与写守卫
+pkg/executor/          用户态 OCI 构建器（Dockerfile 解析、PRoot、流式层、缓存、OCI 布局、多架构索引）
+pkg/netguard/          SSRF 防护：IP 层拨号校验、代理目标校验、重定向限制
+pkg/imagebuild/        多阶段构建 Job / IndexJob 渲染与构建源/资源校验
+pkg/harbor/            可选 Harbor v2 API 客户端与策略同步
+pkg/registry/          仓库编排抽象接口
+pkg/httpclient/        安全 HTTP 客户端工具
+pkg/metrics/           Prometheus 构建与仓库指标
 pkg/naming/            标签、注解与命名空间命名
 config/                生成的 CRD、RBAC 与 samples（部署统一使用 Helm Chart）
 charts/imgbuild/       Helm Chart

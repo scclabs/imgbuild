@@ -192,6 +192,7 @@ type GitSource struct {
 	// depth controls shallow clone history depth (--depth). Defaults to 1;
 	// set 0 to fetch full commit/tag history.
 	// +optional
+	// +kubebuilder:default=1
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=10000
 	Depth *int32 `json:"depth,omitempty"`

@@ -25,6 +25,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -266,6 +267,30 @@ func pruneStagesForTarget(
 		}
 		out = append(out, cp)
 	}
+	// Rewrite numeric stage references in COPY --from=<idx> and RUN --mount=type=bind,from=<idx>
+	// so pruned stages keep pointing to the right renumbered stage index.
+	for i := range out {
+		for _, cmd := range out[i].Commands {
+			switch c := cmd.(type) {
+			case *instructions.CopyCommand:
+				if idx, err := strconv.Atoi(c.From); err == nil {
+					if mapped, ok := oldToNew[idx]; ok {
+						c.From = strconv.Itoa(mapped)
+					}
+				}
+			case *instructions.RunCommand:
+				for _, m := range instructions.GetMounts(c) {
+					if m.Type == instructions.MountTypeBind && m.From != "" {
+						if idx, err := strconv.Atoi(m.From); err == nil {
+							if mapped, ok := oldToNew[idx]; ok {
+								m.From = strconv.Itoa(mapped)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
 	newNeedCopy := make(map[int]bool)
 	for oldIdx := range reachable {
 		for _, dep := range copyFromDeps[oldIdx] {
@@ -279,12 +304,18 @@ func pruneStagesForTarget(
 
 func matchesAllowedBaseImage(baseImage string, prefixes []string) bool {
 	img := strings.ToLower(strings.TrimSpace(baseImage))
+	// Strip digest/tag suffix when comparing exact match against a prefix.
+	imgNoTag := img
+	if i := strings.IndexAny(imgNoTag, "@:"); i > strings.LastIndex(imgNoTag, "/") {
+		imgNoTag = imgNoTag[:i]
+	}
 	for _, raw := range prefixes {
 		p := strings.ToLower(strings.TrimSpace(raw))
 		if p == "" {
 			continue
 		}
-		if strings.HasPrefix(img, p) {
+		trimmed := strings.TrimSuffix(p, "/")
+		if imgNoTag == trimmed || strings.HasPrefix(img, trimmed+"/") {
 			return true
 		}
 	}
@@ -304,15 +335,18 @@ func seedBuiltinPlatformArgs(platform v1.Platform) map[string]string {
 	if platform.Variant != "" {
 		targetPlatform += "/" + platform.Variant
 	}
+	buildOS := runtime.GOOS
+	buildArch := runtime.GOARCH
+	buildPlatform := buildOS + "/" + buildArch
 	return map[string]string{
 		"TARGETOS":       osName,
 		"TARGETARCH":     arch,
 		"TARGETVARIANT":  platform.Variant,
 		"TARGETPLATFORM": targetPlatform,
-		"BUILDOS":        osName,
-		"BUILDARCH":      arch,
-		"BUILDVARIANT":   platform.Variant,
-		"BUILDPLATFORM":  targetPlatform,
+		"BUILDOS":        buildOS,
+		"BUILDARCH":      buildArch,
+		"BUILDVARIANT":   "",
+		"BUILDPLATFORM":  buildPlatform,
 	}
 }
 
@@ -452,6 +486,26 @@ func markCopyFromReferences(
 			}
 			if idx, found := resolveStageRef(from, curStage, stageByName); found {
 				addDep(idx)
+			}
+		case *instructions.RunCommand:
+			for _, m := range instructions.GetMounts(c) {
+				if m.Type != instructions.MountTypeBind || strings.TrimSpace(m.From) == "" {
+					continue
+				}
+				from := m.From
+				if strings.Contains(from, "$") {
+					res, err := shlex.ProcessWordWithMatches(from, shell.EnvsFromSlice(mapToEnvSlice(env)))
+					if err != nil || len(res.Unmatched) > 0 || strings.Contains(res.Result, "$") {
+						for i := range curStage {
+							addDep(i)
+						}
+						continue
+					}
+					from = res.Result
+				}
+				if idx, found := resolveStageRef(from, curStage, stageByName); found {
+					addDep(idx)
+				}
 			}
 		}
 	}

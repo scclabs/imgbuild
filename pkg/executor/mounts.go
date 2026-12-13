@@ -22,6 +22,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -36,11 +37,10 @@ const containerCABundlePath = "/etc/ssl/certs/imgbuild-ca.crt"
 // preparedRunMounts holds PRoot extra bind args, extra env vars, diff exclusion
 // paths, and a cleanup callback for a single RUN invocation.
 type preparedRunMounts struct {
-	binds       []string
-	env         []string
-	exclude     map[string]bool
-	excludeDirs []string
-	cleanup     func()
+	binds   []string
+	env     []string
+	exclude map[string]bool
+	cleanup func()
 }
 
 // prepareRunMounts sets up PRoot bind mounts for RUN --mount=type=cache/secret/bind
@@ -68,9 +68,17 @@ func (s *buildSession) prepareRunMounts(
 		res.env = append(res.env, "NO_PROXY="+p, "no_proxy="+p)
 	}
 
-	// Bind custom CA bundle into rootfs if present on disk.
+	// Bind custom CA bundle (merged with system roots so public HTTPS keeps working) into rootfs.
 	if ca := strings.TrimSpace(s.exec.opts.CAFile); ca != "" {
 		if info, err := os.Stat(ca); err == nil && info.Mode().IsRegular() {
+			combinedCA, cleanupCA, cerr := buildCombinedCABundle(st.rootfs, ca, s.exec.opts.WorkDir)
+			if cerr != nil {
+				res.cleanup()
+				return nil, fmt.Errorf("prepare combined CA bundle: %w", cerr)
+			}
+			if cleanupCA != nil {
+				actions = append(actions, cleanupCA)
+			}
 			rel, restore, berr := ensureBindFileTarget(st.rootfs, containerCABundlePath)
 			if berr != nil {
 				res.cleanup()
@@ -80,7 +88,7 @@ func (s *buildSession) prepareRunMounts(
 				actions = append(actions, restore)
 			}
 			res.exclude[rel] = true
-			res.binds = append(res.binds, ca+":"+containerCABundlePath)
+			res.binds = append(res.binds, combinedCA+":"+containerCABundlePath)
 			res.env = append(res.env,
 				"SSL_CERT_FILE="+containerCABundlePath,
 				"GIT_SSL_CAINFO="+containerCABundlePath,
@@ -147,7 +155,6 @@ func (s *buildSession) prepareCacheMount(
 		*actions = append(*actions, restore)
 	}
 	res.exclude[rel] = true
-	res.excludeDirs = append(res.excludeDirs, rel)
 	res.binds = append(res.binds, hostDir+":"+target)
 	return nil
 }
@@ -221,16 +228,45 @@ func (s *buildSession) prepareBindMount(
 		}
 	}
 	srcRel := strings.TrimPrefix(path.Clean("/"+m.Source), "/")
-	hostPath := srcRoot
-	if srcRel != "" && srcRel != "." {
-		hostPath = filepath.Join(srcRoot, filepath.FromSlash(srcRel))
-		if !isWithinRoot(srcRoot, hostPath) {
-			return fmt.Errorf("bind mount source %q escapes root", m.Source)
-		}
+	if srcRel == "." {
+		srcRel = ""
 	}
-	info, err := os.Stat(hostPath)
+	// Resolve symlinks strictly inside srcRoot so a context symlink cannot escape
+	// to sensitive host/container files (e.g. pull credentials or service account tokens).
+	_, hostPath, err := ResolveInRootfs(srcRoot, srcRel, true)
+	if err != nil {
+		return fmt.Errorf("bind mount source %q escapes root: %w", m.Source, err)
+	}
+	info, err := os.Lstat(hostPath)
 	if err != nil {
 		return fmt.Errorf("stat bind mount source %q: %w", m.Source, err)
+	}
+	// PRoot -b mounts are read-write; for read-only bind mounts (Dockerfile default),
+	// materialize an isolated scratch copy so untrusted RUN commands cannot mutate
+	// ContextDir or earlier build stages.
+	bindHost := hostPath
+	if m.ReadOnly {
+		scratchBase := filepath.Join(s.exec.opts.WorkDir, "ro-binds")
+		if err := os.MkdirAll(scratchBase, defaultDirPerm); err != nil {
+			return fmt.Errorf("create ro-bind scratch dir: %w", err)
+		}
+		scratchDir, err := os.MkdirTemp(scratchBase, "bind-*")
+		if err != nil {
+			return fmt.Errorf("create ro-bind temp dir: %w", err)
+		}
+		*actions = append(*actions, func() { _ = os.RemoveAll(scratchDir) })
+		if info.IsDir() {
+			if err := copyTreeSandboxed(srcRoot, hostPath, scratchDir); err != nil {
+				return fmt.Errorf("stage read-only bind dir %q: %w", m.Source, err)
+			}
+			bindHost = scratchDir
+		} else {
+			dstFile := filepath.Join(scratchDir, filepath.Base(hostPath))
+			if err := copyFileSimple(hostPath, dstFile, info.Mode().Perm()); err != nil {
+				return fmt.Errorf("stage read-only bind file %q: %w", m.Source, err)
+			}
+			bindHost = dstFile
+		}
 	}
 	var (
 		rel     string
@@ -238,9 +274,6 @@ func (s *buildSession) prepareBindMount(
 	)
 	if info.IsDir() {
 		rel, restore, err = ensureBindDirTarget(st.rootfs, target)
-		if err == nil {
-			res.excludeDirs = append(res.excludeDirs, rel)
-		}
 	} else {
 		rel, restore, err = ensureBindFileTarget(st.rootfs, target)
 	}
@@ -251,13 +284,13 @@ func (s *buildSession) prepareBindMount(
 		*actions = append(*actions, restore)
 	}
 	res.exclude[rel] = true
-	res.binds = append(res.binds, hostPath+":"+target)
+	res.binds = append(res.binds, bindHost+":"+target)
 	return nil
 }
 
 func cleanMountTarget(raw string) string {
 	t := strings.TrimSpace(raw)
-	if t == "" {
+	if t == "" || strings.ContainsAny(t, ":\x00\r\n") {
 		return ""
 	}
 	c := path.Clean("/" + t)
@@ -269,21 +302,21 @@ func cleanMountTarget(raw string) string {
 
 func ensureBindDirTarget(rootfs, target string) (rel string, restore func(), err error) {
 	rel = strings.TrimPrefix(target, "/")
-	_, hostPath, err := ResolveInRootfs(rootfs, rel, false)
+	resolvedRel, hostPath, err := ResolveInRootfs(rootfs, rel, false)
 	if err != nil {
 		return "", nil, err
 	}
 	if _, serr := os.Lstat(hostPath); serr == nil {
-		return rel, nil, nil
+		return resolvedRel, nil, nil
 	} else if !errors.Is(serr, fs.ErrNotExist) {
 		return "", nil, serr
 	}
-	// Track the highest non-existent directory so we can remove placeholder dirs cleanly.
-	createdTop := firstMissingDir(rootfs, rel)
+	// Track the highest non-existent directory along the resolved path so placeholder dirs clean up accurately.
+	createdTop := firstMissingDir(rootfs, resolvedRel)
 	if err := os.MkdirAll(hostPath, defaultDirPerm); err != nil {
 		return "", nil, err
 	}
-	return rel, func() {
+	return resolvedRel, func() {
 		if createdTop != "" {
 			_ = os.RemoveAll(createdTop)
 		}
@@ -292,16 +325,16 @@ func ensureBindDirTarget(rootfs, target string) (rel string, restore func(), err
 
 func ensureBindFileTarget(rootfs, target string) (rel string, restore func(), err error) {
 	rel = strings.TrimPrefix(target, "/")
-	_, hostPath, err := ResolveInRootfs(rootfs, rel, false)
+	resolvedRel, hostPath, err := ResolveInRootfs(rootfs, rel, false)
 	if err != nil {
 		return "", nil, err
 	}
 	if _, serr := os.Lstat(hostPath); serr == nil {
-		return rel, nil, nil
+		return resolvedRel, nil, nil
 	} else if !errors.Is(serr, fs.ErrNotExist) {
 		return "", nil, serr
 	}
-	parentRel := path.Dir(rel)
+	parentRel := path.Dir(resolvedRel)
 	var createdTop string
 	if parentRel != "." && parentRel != "" {
 		createdTop = firstMissingDir(rootfs, parentRel)
@@ -317,12 +350,132 @@ func ensureBindFileTarget(rootfs, target string) (rel string, restore func(), er
 		return "", nil, ferr
 	}
 	_ = f.Close()
-	return rel, func() {
+	return resolvedRel, func() {
 		_ = os.Remove(hostPath)
 		if createdTop != "" {
 			_ = os.RemoveAll(createdTop)
 		}
 	}, nil
+}
+
+// buildCombinedCABundle merges the rootfs or host system CA bundle with the
+// operator's custom CA file so public HTTPS remains trusted inside RUN steps.
+func buildCombinedCABundle(rootfs, customCA, workDir string) (string, func(), error) {
+	customData, err := os.ReadFile(customCA)
+	if err != nil {
+		return "", nil, err
+	}
+	var sysData []byte
+	sysCandidates := []string{
+		"etc/ssl/certs/ca-certificates.crt",
+		"etc/pki/tls/certs/ca-bundle.crt",
+		"etc/ssl/ca-bundle.pem",
+	}
+	for _, rel := range sysCandidates {
+		if _, p, rerr := ResolveInRootfs(rootfs, rel, true); rerr == nil {
+			if b, berr := os.ReadFile(p); berr == nil && len(b) > 0 {
+				sysData = b
+				break
+			}
+		}
+	}
+	if len(sysData) == 0 {
+		for _, hostPath := range []string{"/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt"} {
+			if b, berr := os.ReadFile(hostPath); berr == nil && len(b) > 0 {
+				sysData = b
+				break
+			}
+		}
+	}
+	if len(sysData) == 0 {
+		return customCA, nil, nil
+	}
+	caDir := filepath.Join(workDir, "ca")
+	if err := os.MkdirAll(caDir, defaultDirPerm); err != nil {
+		return "", nil, err
+	}
+	tmp, err := os.CreateTemp(caDir, "combined-ca-*.crt")
+	if err != nil {
+		return "", nil, err
+	}
+	outPath := tmp.Name()
+	if _, err := tmp.Write(sysData); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(outPath)
+		return "", nil, err
+	}
+	if len(sysData) > 0 && sysData[len(sysData)-1] != '\n' {
+		_, _ = tmp.WriteString("\n")
+	}
+	if _, err := tmp.Write(customData); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(outPath)
+		return "", nil, err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(outPath)
+		return "", nil, err
+	}
+	return outPath, func() { _ = os.Remove(outPath) }, nil
+}
+
+func copyFileSimple(src, dst string, perm os.FileMode) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = in.Close() }()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm|0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+func copyTreeSandboxed(srcRoot, srcDir, dstDir string) error {
+	return filepath.WalkDir(srcDir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(srcDir, p)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		dst := filepath.Join(dstDir, rel)
+		if d.Type()&os.ModeSymlink != 0 {
+			target, err := os.Readlink(p)
+			if err != nil {
+				return err
+			}
+			// Ensure symlink target resolves inside srcRoot.
+			relFromRoot, err := filepath.Rel(srcRoot, p)
+			if err != nil {
+				return err
+			}
+			if _, _, err := ResolveInRootfs(srcRoot, filepath.ToSlash(relFromRoot), true); err != nil {
+				return fmt.Errorf("symlink %q escapes bind root: %w", rel, err)
+			}
+			return os.Symlink(target, dst)
+		}
+		if d.IsDir() {
+			return os.MkdirAll(dst, defaultDirPerm)
+		}
+		if d.Type().IsRegular() {
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
+			return copyFileSimple(p, dst, info.Mode().Perm())
+		}
+		return nil
+	})
 }
 
 func firstMissingDir(rootfs, rel string) string {

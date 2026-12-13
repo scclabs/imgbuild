@@ -38,6 +38,9 @@ type BuildNamespaceGCReconciler struct {
 	client.Client
 	// APIReader confirms that the source namespace is gone before deleting.
 	APIReader client.Reader
+	// ShardIndex and ShardTotal optionally partition namespace GC across replicas.
+	ShardIndex int
+	ShardTotal int
 }
 
 func (r *BuildNamespaceGCReconciler) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
@@ -90,8 +93,14 @@ func (r *BuildNamespaceGCReconciler) sourceGone(ctx context.Context, source stri
 func (r *BuildNamespaceGCReconciler) SetupWithManager(mgr manager.Manager) error {
 	toBuildNS := handler.EnqueueRequestsFromMapFunc(func(_ context.Context, o client.Object) []reconcile.Request {
 		name := o.GetName()
+		source := name
 		if !naming.IsBuildNamespace(name) || o.GetLabels()[naming.LabelManagedBy] != naming.ManagedBy {
 			name = naming.BuildNamespace(name)
+		} else {
+			source = naming.SourceOfBuildNamespace(name)
+		}
+		if !inShard(source, r.ShardIndex, r.ShardTotal) {
+			return nil
 		}
 		return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: name}}}
 	})

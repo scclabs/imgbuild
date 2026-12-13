@@ -191,13 +191,13 @@ func TestHarborClientEnsureProjectOwnershipAndRobots(t *testing.T) {
 		t.Fatalf("expected ErrProjectConflict, got %v", err)
 	}
 
-	// Explicit AllowAdopt permits binding without overwriting original owner label.
+	// Even with AllowAdopt=true, stealing a project owned by another tenant/cluster must conflict.
 	if _, err := c.EnsureProject(ctx, EnsureProjectRequest{
 		Name:       "team-a",
 		Owner:      "other-cluster/uid-2",
 		AllowAdopt: true,
-	}); err != nil {
-		t.Fatalf("AllowAdopt should succeed, got %v", err)
+	}); !errors.Is(err, ErrProjectConflict) {
+		t.Fatalf("cross-owner AllowAdopt must fail with ErrProjectConflict, got %v", err)
 	}
 
 	rb1, err := c.CreateRobot(ctx, CreateRobotRequest{Name: "team-a-pull-a"})

@@ -20,6 +20,7 @@ import (
 	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
@@ -29,6 +30,7 @@ import (
 
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/types"
+	"github.com/klauspost/compress/zstd"
 	"github.com/klauspost/pgzip"
 )
 
@@ -162,7 +164,7 @@ func (l *blobLayer) Compressed() (io.ReadCloser, error) {
 	return os.Open(l.path)
 }
 
-// Uncompressed returns the layer tar, decompressing gzip blobs.
+// Uncompressed returns the layer tar, decompressing gzip or zstd blobs.
 func (l *blobLayer) Uncompressed() (io.ReadCloser, error) {
 	rc, err := l.Compressed()
 	if err != nil {
@@ -171,7 +173,25 @@ func (l *blobLayer) Uncompressed() (io.ReadCloser, error) {
 	if !l.mediaType.IsLayer() || isUncompressedLayer(l.mediaType) {
 		return rc, nil
 	}
-	gz, err := pgzip.NewReader(rc)
+	br := bufio.NewReader(rc)
+	magic, err := br.Peek(4)
+	if err != nil && !errors.Is(err, io.EOF) {
+		_ = rc.Close()
+		return nil, err
+	}
+	// Zstd magic: 28 B5 2F FD
+	if len(magic) >= 4 && magic[0] == 0x28 && magic[1] == 0xb5 && magic[2] == 0x2f && magic[3] == 0xfd {
+		dec, zerr := zstd.NewReader(br)
+		if zerr != nil {
+			_ = rc.Close()
+			return nil, zerr
+		}
+		return &readCloser{Reader: dec, close: func() error {
+			dec.Close()
+			return rc.Close()
+		}}, nil
+	}
+	gz, err := pgzip.NewReader(br)
 	if err != nil {
 		_ = rc.Close()
 		return nil, err

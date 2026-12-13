@@ -370,6 +370,7 @@ spec:
                             maxLength: 253
                             type: string
                           depth:
+                            default: 1
                             description: |-
                               depth controls shallow clone history depth (--depth). Defaults to 1;
                               set 0 to fetch full commit/tag history.

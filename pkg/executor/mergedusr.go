@@ -39,10 +39,10 @@ const maxMergedUsrHops = 8
 // directory. The base layers are only scanned, headers only, when a write
 // touches a candidate path.
 type mergedUsrResolver struct {
-	img     v1.Image
-	scanned bool
-	links   map[string]string
-	err     error
+	img      v1.Image
+	resolved map[string]bool
+	links    map[string]string
+	err      error
 }
 
 func (r *mergedUsrResolver) rewrite(norm string) (string, error) {
@@ -51,11 +51,10 @@ func (r *mergedUsrResolver) rewrite(norm string) (string, error) {
 		if cand == "" {
 			return norm, nil
 		}
-		links, err := r.baseLinks()
+		target, ok, err := r.resolveCandidate(cand)
 		if err != nil {
 			return "", err
 		}
-		target, ok := links[cand]
 		if !ok {
 			return norm, nil
 		}
@@ -73,12 +72,32 @@ func mergedUsrCandidate(norm string) string {
 	return ""
 }
 
-func (r *mergedUsrResolver) baseLinks() (map[string]string, error) {
-	if !r.scanned {
-		r.scanned = true
-		r.links, r.err = scanBaseSymlinks(r.img, mergedUsrCandidates)
+func (r *mergedUsrResolver) resolveCandidate(cand string) (string, bool, error) {
+	if r.err != nil {
+		return "", false, r.err
 	}
-	return r.links, r.err
+	if r.resolved[cand] {
+		t, ok := r.links[cand]
+		return t, ok, nil
+	}
+	// Scan only the specific candidate needed by this destination so layers stop
+	// as soon as that single path is resolved (instead of scanning all layers for
+	// rarely-present candidates like lib32/libx32).
+	found, err := scanBaseSymlinks(r.img, []string{cand})
+	if err != nil {
+		r.err = err
+		return "", false, err
+	}
+	if r.resolved == nil {
+		r.resolved = make(map[string]bool, 4)
+		r.links = make(map[string]string, 4)
+	}
+	r.resolved[cand] = true
+	if t, ok := found[cand]; ok {
+		r.links[cand] = t
+		return t, true, nil
+	}
+	return "", false, nil
 }
 
 // scanBaseSymlinks reads the base layers top-down, headers only, and returns

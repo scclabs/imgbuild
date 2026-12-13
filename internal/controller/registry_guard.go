@@ -94,17 +94,25 @@ func (g *registryGuardedClient) isProtected(ns string) bool {
 }
 
 func (g *registryGuardedClient) allowBuildNamespaceName(verb writeVerb, name string) bool {
-	return verb != verbUpdate && naming.IsBuildNamespace(name) && !g.isProtected(name)
+	return (verb == verbCreate || verb == verbPatch) && naming.IsBuildNamespace(name) && !g.isProtected(name)
 }
 
-func (g *registryGuardedClient) allowSecret(ns, name string) bool {
+func (g *registryGuardedClient) allowSecret(verb writeVerb, ns, name string) bool {
 	if g.isProtected(ns) {
 		return false
 	}
 	if naming.IsBuildNamespace(ns) {
 		return name == naming.DefaultPushSecretName || name == naming.DefaultPullSecretName
 	}
-	return name == naming.DefaultPullSecretName || (g.allowSameNamespacePush && name == naming.DefaultPushSecretName)
+	if name == naming.DefaultPullSecretName {
+		return true
+	}
+	if name == naming.DefaultPushSecretName {
+		// Always allow deleting a legacy tenant-namespace push Secret during cleanup,
+		// even after --registry-allow-same-namespace-push is turned off.
+		return g.allowSameNamespacePush || verb == verbDelete
+	}
+	return false
 }
 
 func (g *registryGuardedClient) check(verb writeVerb, obj client.Object) error {
@@ -132,7 +140,7 @@ func (g *registryGuardedClient) check(verb writeVerb, obj client.Object) error {
 		}
 
 	case *corev1.Secret:
-		if g.allowSecret(o.GetNamespace(), o.GetName()) {
+		if g.allowSecret(verb, o.GetNamespace(), o.GetName()) {
 			return nil
 		}
 
