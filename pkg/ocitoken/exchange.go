@@ -648,11 +648,25 @@ func parseAuthParams(raw string) map[string]string {
 
 // ExtractAllowedBaseRepos statically extracts FROM base image repository paths from
 // dockerfile (using buildArgs for pre-FROM ARG expansion) that belong to the
-// configured registry AND strictly match either tenantPrefix or publicPrefix.
+// configured registry AND strictly match either tenantPrefix or publicPrefix
+// (which may be a comma-separated list of public prefixes such as "public/,proxy/").
 // References to other tenants on the same registry are strictly ignored.
 func ExtractAllowedBaseRepos(
 	registry, tenantPrefix, publicPrefix, dockerfile string,
 	buildArgs map[string]string,
+) []string {
+	return ExtractAllowedBaseReposWithMirrors(registry, tenantPrefix, publicPrefix, dockerfile, buildArgs, nil)
+}
+
+// ExtractAllowedBaseReposWithMirrors behaves like ExtractAllowedBaseRepos and
+// additionally applies pull-only RegistryMirrors to external FROM references so
+// builds pulling upstream public images through a same-registry Harbor Proxy
+// Cache receive read-only ":pull" scopes for both pulling and cross-repo blob
+// mounting.
+func ExtractAllowedBaseReposWithMirrors(
+	registry, tenantPrefix, publicPrefix, dockerfile string,
+	buildArgs map[string]string,
+	mirrors map[string]string,
 ) []string {
 	if strings.TrimSpace(dockerfile) == "" {
 		return nil
@@ -695,22 +709,97 @@ func ExtractAllowedBaseRepos(
 				continue
 			}
 			refs = append(refs, imgRef)
+			if mirrored, ok := rewriteMirroredImageRef(imgRef, mirrors); ok {
+				refs = append(refs, mirrored)
+			}
 		}
 	}
 	return FilterAllowedRepos(registry, tenantPrefix, publicPrefix, refs)
 }
 
+func rewriteMirroredImageRef(rawRef string, mirrors map[string]string) (string, bool) {
+	if len(mirrors) == 0 {
+		return "", false
+	}
+	ref := strings.TrimSpace(rawRef)
+	if ref == "" || strings.Contains(ref, "://") {
+		return "", false
+	}
+	// Strip @digest and :tag to extract host + repository path.
+	noDigest, _, _ := strings.Cut(ref, "@")
+	var host, repoPath string
+	first, rest, hasSlash := strings.Cut(noDigest, "/")
+	if !hasSlash || (!strings.ContainsAny(first, ".:") && !strings.EqualFold(first, "localhost")) {
+		host = "docker.io"
+		repoPath = noDigest
+		if !hasSlash {
+			repoPath = "library/" + repoPath
+		}
+	} else {
+		host = strings.ToLower(first)
+		repoPath = rest
+	}
+	if lastSlash := strings.LastIndex(repoPath, "/"); lastSlash >= 0 {
+		if colon := strings.Index(repoPath[lastSlash:], ":"); colon >= 0 {
+			repoPath = repoPath[:lastSlash+colon]
+		}
+	} else {
+		repoPath, _, _ = strings.Cut(repoPath, ":")
+	}
+	repoPath = strings.Trim(repoPath, "/")
+	if repoPath == "" {
+		return "", false
+	}
+	mirrorSpec, ok := lookupMirror(mirrors, host)
+	if !ok {
+		return "", false
+	}
+	cleanMirror := strings.TrimSpace(mirrorSpec)
+	cleanMirror = strings.TrimPrefix(strings.TrimPrefix(cleanMirror, "https://"), "http://")
+	cleanMirror = strings.TrimRight(cleanMirror, "/")
+	if cleanMirror == "" {
+		return "", false
+	}
+	return cleanMirror + "/" + repoPath, true
+}
+
+func lookupMirror(mirrors map[string]string, host string) (string, bool) {
+	h := normalizeDockerHost(host)
+	for rawKey, val := range mirrors {
+		if normalizeDockerHost(rawKey) == h {
+			return val, true
+		}
+	}
+	return "", false
+}
+
+func normalizeDockerHost(host string) string {
+	h := strings.ToLower(strings.TrimSpace(host))
+	switch h {
+	case "index.docker.io", "registry-1.docker.io":
+		return "docker.io"
+	default:
+		return h
+	}
+}
+
 // FilterAllowedRepos extracts repository paths from OCI image references that reside
-// on registry's host AND strictly match tenantPrefix or publicPrefix (always requiring
-// trailing slash boundary so "team-a/" never matches "team-ab/").
+// on registry's host AND strictly match tenantPrefix or any prefix in publicPrefix
+// (which may be comma-separated, always requiring a trailing slash boundary so
+// "team-a/" never matches "team-ab/").
 func FilterAllowedRepos(registry, tenantPrefix, publicPrefix string, refs []string) []string {
 	regHost := RegistryHost(registry)
 	if regHost == "" || len(refs) == 0 {
 		return nil
 	}
 	tp := ensureTrailingSlash(tenantPrefix)
-	pp := ensureTrailingSlash(publicPrefix)
-	if tp == "" && pp == "" {
+	var publicPrefixes []string
+	for part := range strings.SplitSeq(publicPrefix, ",") {
+		if pp := ensureTrailingSlash(part); pp != "" {
+			publicPrefixes = append(publicPrefixes, pp)
+		}
+	}
+	if tp == "" && len(publicPrefixes) == 0 {
 		return nil
 	}
 	seen := map[string]bool{}
@@ -737,8 +826,15 @@ func FilterAllowedRepos(registry, tenantPrefix, publicPrefix string, refs []stri
 		if repo == "" || strings.Contains(repo, "..") || strings.ContainsAny(repo, " \t\r\n:,") {
 			continue
 		}
-		allowed := (tp != "" && strings.HasPrefix(repo, tp)) ||
-			(pp != "" && strings.HasPrefix(repo, pp))
+		allowed := tp != "" && strings.HasPrefix(repo, tp)
+		if !allowed {
+			for _, pp := range publicPrefixes {
+				if strings.HasPrefix(repo, pp) {
+					allowed = true
+					break
+				}
+			}
+		}
 		if !allowed || seen[repo] {
 			continue
 		}
