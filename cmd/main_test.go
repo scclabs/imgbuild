@@ -213,4 +213,27 @@ func TestHelmChartTemplateModes(t *testing.T) {
 			t.Fatal("operatorNetworkPolicy default egress should allow Kubernetes API port 6443")
 		}
 	})
+
+	t.Run("buildCacheMaxBytes renders decimal integer and metrics Service matches ServiceMonitor selector", func(t *testing.T) {
+		out := render(
+			"--set", "config.buildCacheClaimName=imgbuild-cache",
+			"--set", "config.buildCacheMaxBytes=21474836480",
+			"--set", "metrics.enabled=true",
+			"--set", "metrics.serviceMonitor.enabled=true",
+		)
+		if !strings.Contains(out, "--build-cache-max-bytes=21474836480\n") {
+			t.Fatalf("expected decimal integer for --build-cache-max-bytes, got scientific or missing flag")
+		}
+		svcIdx := strings.Index(out, "kind: Service\n")
+		if svcIdx < 0 {
+			t.Fatal("missing metrics Service")
+		}
+		svcBlock := out[svcIdx:]
+		if sep := strings.Index(svcBlock, "\n---"); sep > 0 {
+			svcBlock = svcBlock[:sep]
+		}
+		if !strings.Contains(svcBlock, "control-plane: controller-manager") {
+			t.Fatalf("metrics Service must carry control-plane: controller-manager label to match ServiceMonitor selector:\n%s", svcBlock)
+		}
+	})
 }

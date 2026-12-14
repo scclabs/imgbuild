@@ -186,7 +186,7 @@ spec:
             - --build-cache-claim-name={{ . }}
             {{- end }}
             {{- if and .Values.config.buildCacheMaxBytes (gt (int64 .Values.config.buildCacheMaxBytes) 0) }}
-            - --build-cache-max-bytes={{ .Values.config.buildCacheMaxBytes }}
+            - --build-cache-max-bytes={{ int64 .Values.config.buildCacheMaxBytes }}
             {{- end }}
             {{- if .Values.config.buildNetworkPolicy.enabled }}
             - --build-network-policy=true
