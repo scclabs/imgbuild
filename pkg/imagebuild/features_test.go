@@ -36,6 +36,7 @@ func TestJobSecurityBoundariesForNewFeatures(t *testing.T) {
 		SourceNamespace: "team-a",
 		PushSecretName:  "imgbuild-registry",
 		PullSecretNames: []string{"pull-1"},
+		CachePVCReady:   true,
 		Config: Config{
 			Registry:                 "harbor.example.com",
 			CustomCAConfigMapName:    "imgbuild-ca",
@@ -45,6 +46,14 @@ func TestJobSecurityBoundariesForNewFeatures(t *testing.T) {
 			AllowedBaseImagePrefixes: []string{"harbor.example.com/base/"},
 			CacheClaimName:           "imgbuild-cache",
 			CacheMaxBytes:            1024 * 1024 * 1024,
+			ScratchStorageClass:      "local-nvme",
+			LayerCompression:         LayerCompressionZstd,
+			BuildRunEnv:              map[string]string{"PIP_INDEX_URL": "https://pypi.internal/simple"},
+			MaxImageSize:             resource.MustParse("50Gi"),
+			MaxLayerBytes:            resource.MustParse("32Gi"),
+			MaxFileBytes:             resource.MustParse("8Gi"),
+			MaxLayerEntries:          800000,
+			PushMemoryLimit:          resource.MustParse("4Gi"),
 			MaxBuildTimeout:          2 * time.Hour,
 			MaxBuildCPULimit:         resource.MustParse("8"),
 			MaxBuildMemoryLimit:      resource.MustParse("16Gi"),
@@ -78,8 +87,8 @@ func TestJobSecurityBoundariesForNewFeatures(t *testing.T) {
 				Tag:          "cache-main",
 				ExtraSources: []string{"harbor.example.com/team-a/app:cache-base"},
 			},
-			Platforms: []v1.ImageBuildPlatform{"linux/arm64"},
-			Timeout:   &metav1.Duration{Duration: 90 * time.Minute},
+			Platform: "linux/arm64",
+			Timeout:  &metav1.Duration{Duration: 90 * time.Minute},
 			Resources: &corev1.ResourceRequirements{
 				Limits: corev1.ResourceList{
 					corev1.ResourceCPU:    resource.MustParse("6"),
@@ -140,6 +149,11 @@ func TestJobSecurityBoundariesForNewFeatures(t *testing.T) {
 		"--label=team=a",
 		"--annotation=org.example/ci=1",
 		"--platform=linux/arm64",
+		"--layer-compression=zstd",
+		"--run-env=PIP_INDEX_URL=https://pypi.internal/simple",
+		"--max-layer-bytes=34359738368",
+		"--max-file-bytes=8589934592",
+		"--max-layer-entries=800000",
 		"--allowed-base-image-prefix=harbor.example.com/base/",
 		"--secret=npmrc=/var/run/imgbuild/secrets/npmrc",
 		"--cache-from=harbor.example.com/team-a/app:cache-main",
@@ -152,8 +166,17 @@ func TestJobSecurityBoundariesForNewFeatures(t *testing.T) {
 			t.Errorf("build container missing arg %q in %v", wantArg, buildC.Args)
 		}
 	}
-	if !slices.Contains(pushC.Args, "--cache-to=harbor.example.com/team-a/app:cache-main") {
-		t.Errorf("push container missing --cache-to in %v", pushC.Args)
+	if !slices.Contains(pushC.Args, "--cache-to=harbor.example.com/team-a/app:cache-main") ||
+		!slices.Contains(pushC.Args, "--max-image-bytes=53687091200") {
+		t.Errorf("push container missing expected args in %v", pushC.Args)
+	}
+	if pushC.Resources.Limits.Memory().String() != "4Gi" {
+		t.Errorf("push memory limit = %s, want 4Gi", pushC.Resources.Limits.Memory().String())
+	}
+	for _, v := range pod.Volumes {
+		if (v.Name == volWork || v.Name == volOCI) && (v.Ephemeral == nil || *v.Ephemeral.VolumeClaimTemplate.Spec.StorageClassName != "local-nvme") {
+			t.Errorf("expected Generic Ephemeral Volume with storageClass local-nvme for %s, got %+v", v.Name, v.VolumeSource)
+		}
 	}
 	if !slices.Contains(cloneC.Args, "--auth-dir="+gitAuthDir) || !slices.Contains(cloneC.Args, "--depth=0") || !slices.Contains(cloneC.Args, "--submodules=true") {
 		t.Errorf("clone container args missing git flags: %v", cloneC.Args)
@@ -189,33 +212,142 @@ func TestValidateRejectsPushSecretAsBuildSecretAndResourceCapExceeded(t *testing
 	}
 }
 
-func TestIndexJobRendering(t *testing.T) {
-	job, err := IndexJob(IndexJobOptions{
-		Name:            "multi",
+func TestCopyJobAndBaseImagePackagesAndCustomRegistryPolicy(t *testing.T) {
+	// 1. Custom destination.registry rejected by default, allowed when opted in.
+	customSpec := v1.ImageBuildSpec{
+		Source: v1.ImageBuildSource{Dockerfile: "FROM scratch\n"},
+		Destination: v1.ImageBuildDestination{
+			Registry:   "external.example.com",
+			Repository: "app",
+			Tags:       []v1.ImageBuildTag{"v1"},
+		},
+	}
+	if err := ValidateWithConfig("custom-deny", customSpec, Config{Registry: "harbor.example.com"}); err == nil {
+		t.Fatal("expected custom destination.registry to be rejected when AllowCustomDestinationRegistry=false")
+	}
+	if err := ValidateWithConfig("custom-allow", customSpec, Config{
+		Registry:                       "harbor.example.com",
+		AllowCustomDestinationRegistry: true,
+	}); err != nil {
+		t.Fatalf("expected custom destination.registry to succeed when allowed: %v", err)
+	}
+
+	// 2. External image copy Job rendering.
+	copyJob, err := Job(Options{
+		Name:            "import-pytorch",
 		SourceNamespace: "team-a",
 		PushSecretName:  "imgbuild-registry",
-		PlatformDigests: map[string]string{
-			"linux/amd64": "sha256:" + strings.Repeat("a", 64),
-			"linux/arm64": "sha256:" + strings.Repeat("b", 64),
+		PullSecretNames: []string{"pull-1"},
+		Config: Config{
+			Registry:                 "harbor.example.com",
+			MaxImageSize:             resource.MustParse("50Gi"),
+			AllowedBaseImagePrefixes: []string{"nvcr.io/nvidia/"},
 		},
-		Destination: v1.ImageBuildDestination{
-			Repository: "app",
-			Tags:       []v1.ImageBuildTag{"v1", "latest"},
+		Spec: v1.ImageBuildSpec{
+			Source: v1.ImageBuildSource{
+				Image: &v1.ImageSource{
+					Ref:                  "nvcr.io/nvidia/pytorch:24.08-py3",
+					CredentialsSecretRef: "ngc-pull",
+					PreserveAllPlatforms: true,
+				},
+			},
+			Destination: v1.ImageBuildDestination{
+				Repository: "base/pytorch",
+				Tags:       []v1.ImageBuildTag{"24.08"},
+			},
 		},
-		Config: Config{Registry: "harbor.example.com"},
 	})
 	if err != nil {
-		t.Fatalf("IndexJob: %v", err)
+		t.Fatalf("Job(source.image): %v", err)
 	}
-	if len(job.Spec.Template.Spec.InitContainers) != 0 || len(job.Spec.Template.Spec.Containers) != 1 {
-		t.Fatalf("IndexJob must have exactly 1 container and 0 init containers")
+	if len(copyJob.Spec.Template.Spec.InitContainers) != 0 || len(copyJob.Spec.Template.Spec.Containers) != 1 {
+		t.Fatalf("copy Job must have 0 init containers and 1 copy container")
 	}
-	c := job.Spec.Template.Spec.Containers[0]
-	if c.Name != ContainerIndex || c.SecurityContext == nil || !*c.SecurityContext.ReadOnlyRootFilesystem {
-		t.Fatalf("IndexJob container violates restricted PSS: %+v", c)
+	cc := copyJob.Spec.Template.Spec.Containers[0]
+	if cc.Name != ContainerCopy || cc.SecurityContext == nil || !*cc.SecurityContext.ReadOnlyRootFilesystem {
+		t.Fatalf("copy container violates restricted PSS: %+v", cc)
 	}
-	if !slices.Contains(c.Args, "--destination=harbor.example.com/team-a/app:v1") ||
-		!slices.Contains(c.Args, "--destination=harbor.example.com/team-a/app:latest") {
-		t.Fatalf("IndexJob args missing destinations: %v", c.Args)
+	for _, want := range []string{
+		"copy",
+		"--source=nvcr.io/nvidia/pytorch:24.08-py3",
+		"--destination=harbor.example.com/team-a/base/pytorch:24.08",
+		"--preserve-all-platforms=true",
+		"--pull-auth-dir=" + pullAuthDir,
+		"--pull-auth-dir=" + sourceAuthDir,
+		"--auth-dir=" + pushAuthDir,
+		"--max-image-bytes=53687091200",
+	} {
+		if !slices.Contains(cc.Args, want) {
+			t.Errorf("copy container missing arg %q in %v", want, cc.Args)
+		}
+	}
+
+	// 3. BaseImage + structured packages + shell synthesis and --preserve-base-user=true.
+	pkgJob, err := Job(Options{
+		Name:            "ai-env",
+		SourceNamespace: "team-a",
+		PushSecretName:  "imgbuild-registry",
+		CachePVCReady:   false,
+		Config: Config{
+			Registry:       "harbor.example.com",
+			CacheClaimName: "missing-pvc",
+		},
+		Spec: v1.ImageBuildSpec{
+			Source: v1.ImageBuildSource{
+				BaseImage: "ubuntu:22.04",
+				Packages: &v1.ImageBuildPackages{
+					Apt: []string{"curl", "git"},
+					Pip: []string{"torch==2.5.0", "transformers>=4.45"},
+				},
+				Script: "echo ready",
+				Shell:  "bash",
+			},
+			Destination: v1.ImageBuildDestination{
+				Repository: "ai/env",
+				Tags:       []v1.ImageBuildTag{"v1"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Job(packages): %v", err)
+	}
+	bc := pkgJob.Spec.Template.Spec.InitContainers[0]
+	if !slices.Contains(bc.Args, "--preserve-base-user=true") {
+		t.Errorf("synthesized baseImage build must pass --preserve-base-user=true: %v", bc.Args)
+	}
+	for _, v := range pkgJob.Spec.Template.Spec.Volumes {
+		if v.Name == volCache {
+			t.Fatal("missing cache PVC must not be mounted when CachePVCReady=false")
+		}
+	}
+	df := EffectiveDockerfile(v1.ImageBuildSource{
+		BaseImage: "ubuntu:22.04",
+		Packages:  &v1.ImageBuildPackages{Pip: []string{"vllm"}},
+		Shell:     "auto",
+	})
+	if !strings.Contains(df, "command -v bash") {
+		t.Errorf("auto shell Dockerfile unexpected: %s", df)
+	}
+
+	// Reject shell injection in package specifier.
+	badPkg := v1.ImageBuildSpec{
+		Source: v1.ImageBuildSource{
+			BaseImage: "ubuntu:22.04",
+			Packages:  &v1.ImageBuildPackages{Pip: []string{"torch; rm -rf /"}},
+		},
+		Destination: v1.ImageBuildDestination{Repository: "ai/env", Tags: []v1.ImageBuildTag{"v1"}},
+	}
+	if err := Validate("bad-pkg", badPkg); err == nil {
+		t.Fatal("expected shell metacharacter in package specifier to be rejected")
+	}
+
+	// ParseTerminationResult handles both JSON and legacy bare digest.
+	d := "sha256:" + strings.Repeat("a", 64)
+	if got := ParseTerminationResult(d); got.Digest != d {
+		t.Fatalf("legacy digest parse = %+v", got)
+	}
+	jres := ParseTerminationResult(`{"digest":"` + d + `","sizeBytes":1234,"layerCount":3,"warnings":["warn1"]}`)
+	if jres.Digest != d || jres.SizeBytes != 1234 || jres.LayerCount != 3 || len(jres.Warnings) != 1 {
+		t.Fatalf("JSON termination parse = %+v", jres)
 	}
 }

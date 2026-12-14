@@ -783,6 +783,31 @@ func normalizeDockerHost(host string) string {
 	}
 }
 
+// FilterAllowedReposWithMirrors is like FilterAllowedRepos and also rewrites
+// external image refs through configured pull-only registry mirrors so mirrored
+// public/proxy repositories receive read-only pull tokens.
+func FilterAllowedReposWithMirrors(
+	registry, tenantPrefix, publicPrefix string,
+	refs []string,
+	mirrors map[string]string,
+) []string {
+	if len(refs) == 0 {
+		return nil
+	}
+	expanded := make([]string, 0, len(refs)*2)
+	for _, r := range refs {
+		r = strings.TrimSpace(r)
+		if r == "" {
+			continue
+		}
+		expanded = append(expanded, r)
+		if rewritten, ok := rewriteMirroredImageRef(r, mirrors); ok {
+			expanded = append(expanded, rewritten)
+		}
+	}
+	return FilterAllowedRepos(registry, tenantPrefix, publicPrefix, expanded)
+}
+
 // FilterAllowedRepos extracts repository paths from OCI image references that reside
 // on registry's host AND strictly match tenantPrefix or any prefix in publicPrefix
 // (which may be comma-separated, always requiring a trailing slash boundary so

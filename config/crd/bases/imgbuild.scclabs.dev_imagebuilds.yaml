@@ -28,6 +28,10 @@ spec:
     - jsonPath: .spec.destination.repository
       name: Repository
       type: string
+    - jsonPath: .status.sizeBytes
+      name: Size
+      priority: 1
+      type: integer
     - jsonPath: .status.digest
       name: Digest
       priority: 1
@@ -188,18 +192,12 @@ spec:
                 - repository
                 - tags
                 type: object
-              platforms:
+              platform:
                 description: |-
-                  platforms optionally selects one or more target platforms (e.g. "linux/amd64", "linux/arm64").
+                  platform optionally selects the target OCI platform ("linux/amd64" or "linux/arm64").
                   When omitted, builds run for the node's native platform.
-                items:
-                  description: ImageBuildPlatform identifies an OCI build target platform
-                    such as linux/amd64 or linux/arm64.
-                  pattern: ^linux/(amd64|arm64|arm/v7|ppc64le|s390x|riscv64)$
-                  type: string
-                maxItems: 4
-                type: array
-                x-kubernetes-list-type: set
+                pattern: ^linux/(amd64|arm64)$
+                type: string
               resources:
                 description: |-
                   resources optionally overrides the build container CPU/memory requests and limits,
@@ -262,11 +260,12 @@ spec:
                     type: object
                 type: object
               source:
-                description: source is the build context and the Dockerfile.
+                description: source is the build context, Dockerfile, or external
+                  image to import.
                 properties:
                   archive:
-                    description: archive downloads and unpacks an HTTPS tar/tar.gz
-                      build context verified by sha256.
+                    description: archive downloads and unpacks an HTTPS tar, tar.gz,
+                      or zip build context verified by sha256.
                     properties:
                       contextPath:
                         default: .
@@ -299,8 +298,8 @@ spec:
                         minimum: 0
                         type: integer
                       url:
-                        description: url is the HTTPS address of the tar or tar.gz
-                          archive.
+                        description: url is the HTTPS address of the tar, tar.gz,
+                          or zip archive.
                         maxLength: 1024
                         pattern: ^https://[^\s]+$
                         type: string
@@ -319,7 +318,7 @@ spec:
                         && !self.dockerfilePath.split(''/'').exists(s, s == ''..''))'
                   baseImage:
                     description: baseImage is the base image reference used with script
-                      when no Dockerfile is provided.
+                      and/or packages when no Dockerfile is provided.
                     maxLength: 512
                     type: string
                   dockerfile:
@@ -388,21 +387,96 @@ spec:
                     - message: dockerfilePath must be a relative path without '..'
                       rule: '!has(self.dockerfilePath) || (!self.dockerfilePath.startsWith(''/'')
                         && !self.dockerfilePath.split(''/'').exists(s, s == ''..''))'
+                  image:
+                    description: |-
+                      image imports an existing OCI image (or multi-platform index) directly from an external
+                      registry into the destination repository without unpacking or executing user code.
+                    properties:
+                      credentialsSecretRef:
+                        description: |-
+                          credentialsSecretRef optionally names a kubernetes.io/dockerconfigjson Secret in
+                          <namespace>-build carrying label imgbuild.scclabs.dev/source-secret=true, used only
+                          to pull the source image.
+                        maxLength: 253
+                        type: string
+                      preserveAllPlatforms:
+                        description: |-
+                          preserveAllPlatforms copies a multi-platform OCI Image Index / Docker Manifest List
+                          verbatim instead of selecting a single platform. Cannot be combined with spec.platform.
+                        type: boolean
+                      ref:
+                        description: ref is the source OCI image reference (for example
+                          "nvcr.io/nvidia/pytorch:24.08-py3").
+                        maxLength: 512
+                        minLength: 1
+                        type: string
+                    required:
+                    - ref
+                    type: object
+                  packages:
+                    description: |-
+                      packages installs structured apt, pip, and/or conda packages on top of baseImage
+                      (before script when both are provided), automatically cleaning package caches.
+                    properties:
+                      apt:
+                        description: apt lists Debian/Ubuntu packages installed via
+                          apt-get with cache cleanup.
+                        items:
+                          type: string
+                        maxItems: 128
+                        type: array
+                      conda:
+                        description: conda lists Conda packages installed via conda
+                          install with cache cleanup.
+                        items:
+                          type: string
+                        maxItems: 128
+                        type: array
+                      pip:
+                        description: pip lists Python packages installed via pip (--no-cache-dir).
+                        items:
+                          type: string
+                        maxItems: 128
+                        type: array
+                    type: object
+                    x-kubernetes-validations:
+                    - message: at least one apt, pip, or conda package is required
+                      rule: (has(self.apt) && size(self.apt) > 0) || (has(self.pip)
+                        && size(self.pip) > 0) || (has(self.conda) && size(self.conda)
+                        > 0)
                   script:
-                    description: script is a POSIX shell script run as root on top
-                      of baseImage when no Dockerfile is set.
+                    description: |-
+                      script is a shell script run as root on top of baseImage when no Dockerfile is set.
+                      The base image's original USER is restored on the resulting image.
                     maxLength: 65536
+                    type: string
+                  shell:
+                    description: |-
+                      shell selects the interpreter for baseImage script/packages ("auto", "bash", or "sh").
+                      Defaults to "auto" (prefers bash when present in the base image, falling back to sh).
+                    enum:
+                    - auto
+                    - bash
+                    - sh
                     type: string
                 type: object
                 x-kubernetes-validations:
-                - message: a git repository, an archive, a Dockerfile, or baseImage
-                    with script is required
-                  rule: has(self.git) || has(self.archive) || has(self.dockerfile)
-                    || (has(self.baseImage) && has(self.script))
+                - message: a git repository, an archive, an image, a Dockerfile, or
+                    baseImage with script/packages is required
+                  rule: has(self.git) || has(self.archive) || has(self.image) || has(self.dockerfile)
+                    || (has(self.baseImage) && (has(self.script) || has(self.packages)))
                 - message: git and archive cannot both be set
                   rule: '!(has(self.git) && has(self.archive))'
-                - message: baseImage and script must be set together
-                  rule: has(self.baseImage) == has(self.script)
+                - message: source.image cannot be combined with other source fields
+                  rule: '!has(self.image) || (!has(self.git) && !has(self.archive)
+                    && !has(self.dockerfile) && !has(self.baseImage) && !has(self.script)
+                    && !has(self.packages) && !has(self.shell))'
+                - message: baseImage is required when script, packages, or shell is
+                    set
+                  rule: (!has(self.script) && !has(self.packages) && !has(self.shell))
+                    || has(self.baseImage)
+                - message: script or packages is required when baseImage is set
+                  rule: '!has(self.baseImage) || has(self.script) || has(self.packages)'
               storageLimit:
                 anyOf:
                 - type: integer
@@ -430,6 +504,9 @@ spec:
             x-kubernetes-validations:
             - message: spec is immutable
               rule: self == oldSelf
+            - message: source.image.preserveAllPlatforms cannot be combined with spec.platform
+              rule: '!has(self.source.image) || !has(self.source.image.preserveAllPlatforms)
+                || !self.source.image.preserveAllPlatforms || !has(self.platform)'
           status:
             description: status defines the observed state of ImageBuild
             properties:
@@ -503,14 +580,19 @@ spec:
                 - type
                 x-kubernetes-list-type: map
               digest:
-                description: digest is the digest of the pushed image (or OCI Image
-                  Index for multi-arch builds).
+                description: digest is the digest of the pushed image (or imported
+                  OCI Image Index).
                 type: string
               images:
                 description: images are the pushed references, one per tag.
                 items:
                   type: string
                 type: array
+              layerCount:
+                description: layerCount is the number of layers in the pushed image
+                  (or manifests in an imported index).
+                format: int32
+                type: integer
               message:
                 description: message says why the build failed, or what it waits for.
                 type: string
@@ -527,26 +609,36 @@ spec:
                 - Succeeded
                 - Failed
                 type: string
-              platformDigests:
-                additionalProperties:
-                  type: string
-                description: |-
-                  platformDigests maps each built platform (e.g. "linux/amd64") to its manifest digest
-                  for multi-platform builds.
-                type: object
+              sizeBytes:
+                description: sizeBytes is the total compressed byte size of the pushed
+                  OCI image (manifest, config, and layers).
+                format: int64
+                type: integer
               stage:
                 description: stage reports the active or last executed container stage.
                 enum:
                 - Cloning
                 - Building
                 - Pushing
-                - Indexing
+                - Copying
                 - Completed
                 type: string
+              stageDurations:
+                additionalProperties:
+                  type: string
+                description: stageDurations records the observed wall-clock duration
+                  of each executed container stage.
+                type: object
               startTime:
                 description: startTime is when the build pod started.
                 format: date-time
                 type: string
+              warnings:
+                description: warnings lists non-blocking advisories detected during
+                  build (for example bundled NVIDIA driver libraries).
+                items:
+                  type: string
+                type: array
             type: object
         type: object
     served: true

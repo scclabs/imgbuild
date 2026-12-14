@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"io"
 	"maps"
 	"net/http"
@@ -212,8 +213,9 @@ ENTRYPOINT ["/bin/app"]
 	}
 
 	termBytes, err := os.ReadFile(termLog)
-	if err != nil || string(termBytes) != res.Digest+"\n" {
-		t.Errorf("termination log = %q err=%v, want %q", string(termBytes), err, res.Digest+"\n")
+	var termRes TerminationResult
+	if err != nil || json.Unmarshal(termBytes, &termRes) != nil || termRes.Digest != res.Digest || termRes.SizeBytes <= 0 {
+		t.Errorf("termination log = %q err=%v parsed=%+v, want digest %q", string(termBytes), err, termRes, res.Digest)
 	}
 
 	img1 := pullTestImage(t, dest1)

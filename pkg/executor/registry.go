@@ -18,6 +18,7 @@ package executor
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"net"
@@ -406,8 +407,64 @@ func containsRepo(list []name.Repository, r name.Repository) bool {
 	return false
 }
 
-// WriteTerminationLog writes "<digest>\n" to terminationLogPath when non-empty.
-func WriteTerminationLog(terminationLogPath, digest string) error {
+// FetchDescriptor fetches the remote descriptor (image or image index) for rawRef,
+// trying any configured pull-only mirror first and falling back to upstream.
+func (c *RegistryClient) FetchDescriptor(ctx context.Context, rawRef string) (*remote.Descriptor, error) {
+	origRef, insecure, err := c.parseReference(rawRef)
+	if err != nil {
+		return nil, fmt.Errorf("parse image reference %q: %w", rawRef, err)
+	}
+	regHost := strings.ToLower(origRef.Context().RegistryStr())
+	if mirrorSpec, ok := c.mirrors[regHost]; ok {
+		if desc, merr := c.fetchDescriptorFromMirror(ctx, origRef, mirrorSpec); merr == nil {
+			return desc, nil
+		} else {
+			c.logger("Mirror fetch failed, falling back to upstream registry image=%s mirror=%s err=%v",
+				origRef.Name(), mirrorSpec, merr)
+		}
+	}
+	desc, err := remote.Get(origRef, c.options(ctx, insecure)...)
+	if err != nil {
+		return nil, fmt.Errorf("fetch image descriptor %q: %w", rawRef, err)
+	}
+	return desc, nil
+}
+
+func (c *RegistryClient) fetchDescriptorFromMirror(
+	ctx context.Context,
+	origRef name.Reference,
+	mirrorSpec string,
+) (*remote.Descriptor, error) {
+	cleanMirror := mirrorSpec
+	var insecure bool
+	switch {
+	case strings.HasPrefix(mirrorSpec, "http://"):
+		cleanMirror, insecure = strings.TrimPrefix(mirrorSpec, "http://"), true
+	case strings.HasPrefix(mirrorSpec, "https://"):
+		cleanMirror = strings.TrimPrefix(mirrorSpec, "https://")
+	default:
+		insecure = c.isInsecure(mirrorHost(mirrorSpec))
+	}
+	cleanMirror = strings.TrimRight(cleanMirror, "/")
+	if cleanMirror == "" {
+		return nil, fmt.Errorf("empty mirror host in %q", mirrorSpec)
+	}
+	refStr := buildMirrorRef(cleanMirror, origRef)
+	var ref name.Reference
+	var err error
+	if insecure {
+		ref, err = name.ParseReference(refStr, name.Insecure)
+	} else {
+		ref, err = name.ParseReference(refStr)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return remote.Get(ref, c.options(ctx, insecure)...)
+}
+
+// WriteTerminationLog writes "<text>\n" to terminationLogPath when non-empty.
+func WriteTerminationLog(terminationLogPath, text string) error {
 	trimmed := strings.TrimSpace(terminationLogPath)
 	if trimmed == "" {
 		return nil
@@ -418,8 +475,29 @@ func WriteTerminationLog(terminationLogPath, digest string) error {
 			return fmt.Errorf("create termination log dir %q: %w", dir, err)
 		}
 	}
-	if err := os.WriteFile(trimmed, []byte(digest+"\n"), defaultRegPerm); err != nil {
+	if err := os.WriteFile(trimmed, []byte(text+"\n"), defaultRegPerm); err != nil {
 		return fmt.Errorf("write termination log %q: %w", trimmed, err)
 	}
 	return nil
+}
+
+// WriteTerminationResult writes a structured JSON TerminationResult to terminationLogPath.
+// Warnings are trimmed if needed so the payload always fits inside the 4 KiB Kubernetes limit.
+func WriteTerminationResult(terminationLogPath string, res TerminationResult) error {
+	if strings.TrimSpace(terminationLogPath) == "" {
+		return nil
+	}
+	const maxTerminationBytes = 3800
+	data, err := json.Marshal(res)
+	if err != nil {
+		return fmt.Errorf("marshal termination result: %w", err)
+	}
+	for len(data) > maxTerminationBytes && len(res.Warnings) > 0 {
+		res.Warnings = res.Warnings[:len(res.Warnings)-1]
+		data, err = json.Marshal(res)
+		if err != nil {
+			return fmt.Errorf("marshal termination result: %w", err)
+		}
+	}
+	return WriteTerminationLog(terminationLogPath, string(data))
 }

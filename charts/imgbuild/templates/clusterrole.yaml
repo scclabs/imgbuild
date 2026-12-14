@@ -20,6 +20,12 @@ rules:
 - apiGroups:
   - ""
   resources:
+  - persistentvolumeclaims
+  verbs:
+  - get
+- apiGroups:
+  - ""
+  resources:
   - pods
   verbs:
   - get
@@ -70,19 +76,10 @@ rules:
   - imgbuild.scclabs.dev
   resources:
   - imagebuilds/status
-  - imagebuildtemplates/status
   verbs:
   - get
   - patch
   - update
-- apiGroups:
-  - imgbuild.scclabs.dev
-  resources:
-  - imagebuildtemplates
-  verbs:
-  - get
-  - list
-  - watch
 - apiGroups:
   - networking.k8s.io
   resources:

@@ -49,7 +49,7 @@ func BenchmarkStreamingLayerMemory(b *testing.B) {
 		runtime.GC()
 		runtime.ReadMemStats(&before)
 
-		lw, err := newLayerWriter(dir)
+		lw, err := newLayerWriter(dir, LayerCompressionGzip)
 		if err != nil {
 			b.Fatal(err)
 		}

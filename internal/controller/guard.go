@@ -78,7 +78,7 @@ func (g *guardedClient) check(obj client.Object) error {
 
 func (g *guardedClient) checkOp(obj client.Object, isDelete bool) error {
 	switch obj.(type) {
-	case *v1.ImageBuild, *v1.ImageBuildTemplate:
+	case *v1.ImageBuild:
 		if slices.Contains(g.protected, obj.GetNamespace()) {
 			return fmt.Errorf("%w: protected namespace %s", ErrWriteOutsideBuildNamespace, obj.GetNamespace())
 		}

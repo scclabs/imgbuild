@@ -24,9 +24,11 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/moby/buildkit/frontend/dockerfile/instructions"
@@ -66,6 +68,14 @@ func (s *buildSession) prepareRunMounts(
 	}
 	if p := strings.TrimSpace(s.exec.opts.NoProxy); p != "" {
 		res.env = append(res.env, "NO_PROXY="+p, "no_proxy="+p)
+	}
+	// Inject platform-managed build-time-only environment variables (e.g. PyPI/HF mirrors).
+	// Image ENV and stage ARGs take precedence via mergeExtraEnv, and blocked keys are skipped.
+	for _, k := range slices.Sorted(maps.Keys(s.exec.opts.RunEnv)) {
+		if k == "" || isBlockedChildEnvKey(k) {
+			continue
+		}
+		res.env = append(res.env, k+"="+s.exec.opts.RunEnv[k])
 	}
 
 	// Bind custom CA bundle (merged with system roots so public HTTPS keeps working) into rootfs.

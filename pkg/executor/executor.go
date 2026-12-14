@@ -114,6 +114,7 @@ func (e *Executor) Build(ctx context.Context) (*BuildResult, error) {
 
 	allFast := true
 	var finalImg v1.Image
+	var finalStage PlannedStage
 	for _, ps := range plan.Stages {
 		if ps.Mode != ModeFast {
 			allFast = false
@@ -127,9 +128,14 @@ func (e *Executor) Build(ctx context.Context) (*BuildResult, error) {
 			sess.stageByName[strings.ToLower(ps.Name)] = ps.Index
 		}
 		finalImg = img
+		finalStage = ps
 	}
 
-	finalImg, err = applyFinalMetadata(finalImg, e.opts, sess.now)
+	finalBaseName := ""
+	if !finalStage.IsScratch && finalStage.BaseStageIndex < 0 {
+		finalBaseName = finalStage.BaseImage
+	}
+	finalImg, err = applyFinalMetadata(finalImg, e.opts, finalBaseName, sess.now)
 	if err != nil {
 		return nil, fmt.Errorf("apply final image metadata: %w", err)
 	}
@@ -137,6 +143,14 @@ func (e *Executor) Build(ctx context.Context) (*BuildResult, error) {
 	written, err := writeLayout(e.opts.OCILayout, finalImg, e.reg.Sources())
 	if err != nil {
 		return nil, fmt.Errorf("write oci layout %q: %w", e.opts.OCILayout, err)
+	}
+	if warnings := detectImageWarnings(sess.stageMeta[finalStage.Index]); len(warnings) > 0 {
+		if werr := writeJSONFile(filepath.Join(e.opts.OCILayout, WarningsFile), warnings); werr != nil {
+			return nil, fmt.Errorf("write build warnings: %w", werr)
+		}
+		for _, w := range warnings {
+			e.opts.Logger("Build warning: %s", w)
+		}
 	}
 	if e.opts.WriteCacheMetadata && len(sess.cacheRecords) > 0 {
 		cacheMeta := CacheMetadata{Version: 1, Stages: sess.cacheRecords}
@@ -158,7 +172,7 @@ func (e *Executor) Build(ctx context.Context) (*BuildResult, error) {
 }
 
 // Push validates the OCI layout written by Build, pushes it once and tags the
-// other destinations, and writes the manifest digest to the termination log.
+// other destinations, and writes a structured TerminationResult to the termination log.
 func Push(ctx context.Context, opts PushOptions) (string, error) {
 	if err := opts.Validate(); err != nil {
 		return "", err
@@ -182,6 +196,13 @@ func Push(ctx context.Context, opts PushOptions) (string, error) {
 		return "", fmt.Errorf("load oci layout %q: %w", opts.OCILayout, err)
 	}
 	defer func() { _ = img.Close() }()
+
+	sizeBytes, layerCount := imageSizeAndLayerCount(img.rawManifest, img.manifest)
+	if opts.MaxImageBytes > 0 && sizeBytes > opts.MaxImageBytes {
+		return "", fmt.Errorf("image size %d bytes exceeds maximum allowed size %d bytes", sizeBytes, opts.MaxImageBytes)
+	}
+	warnings := readLayoutWarnings(img.root)
+
 	digest, err := pushReg.Push(ctx, img, opts.Destinations)
 	if err != nil {
 		return "", err
@@ -196,11 +217,60 @@ func Push(ctx context.Context, opts PushOptions) (string, error) {
 			opts.Logger("Pushed layer cache manifest cacheTo=%s", opts.CacheTo)
 		}
 	}
-	if err := WriteTerminationLog(opts.TerminationLog, digest); err != nil {
+	if err := WriteTerminationResult(opts.TerminationLog, TerminationResult{
+		Digest:     digest,
+		SizeBytes:  sizeBytes,
+		LayerCount: layerCount,
+		Warnings:   warnings,
+	}); err != nil {
 		return "", err
 	}
-	opts.Logger("Pushed image digest=%s destinations=%s", digest, strings.Join(opts.Destinations, ","))
+	opts.Logger("Pushed image digest=%s sizeBytes=%d layers=%d destinations=%s",
+		digest, sizeBytes, layerCount, strings.Join(opts.Destinations, ","))
 	return digest, nil
+}
+
+func imageSizeAndLayerCount(rawManifest []byte, manifest *v1.Manifest) (int64, int32) {
+	if manifest == nil {
+		return int64(len(rawManifest)), 0
+	}
+	total := int64(len(rawManifest)) + manifest.Config.Size
+	for _, l := range manifest.Layers {
+		total += l.Size
+	}
+	return total, int32(len(manifest.Layers))
+}
+
+func readLayoutWarnings(root *os.Root) []string {
+	if root == nil {
+		return nil
+	}
+	var warnings []string
+	if err := readJSONInRoot(root, WarningsFile, 64*1024, &warnings); err != nil {
+		return nil
+	}
+	return warnings
+}
+
+func detectImageWarnings(ms *MetaStore) []string {
+	if ms == nil {
+		return nil
+	}
+	var warnings []string
+	hasBundledDriver := ms.HasMatchingPath(func(rel string) bool {
+		if strings.Contains("/"+rel+"/", "/stubs/") {
+			return false
+		}
+		base := path.Base(rel)
+		return base == "libcuda.so" || strings.HasPrefix(base, "libcuda.so.") ||
+			base == "libnvidia-ml.so" || strings.HasPrefix(base, "libnvidia-ml.so.")
+	})
+	if hasBundledDriver {
+		warnings = append(warnings,
+			"image contains bundled NVIDIA driver libraries (libcuda.so / libnvidia-ml.so) outside /stubs; "+
+				"host GPU drivers are injected at runtime and bundled copies may cause CUDA driver conflicts")
+	}
+	return warnings
 }
 
 type buildSession struct {
@@ -276,15 +346,20 @@ func (s *buildSession) runStage(ctx context.Context, ps PlannedStage) (v1.Image,
 		shellCmd = []string{"/bin/sh", "-c"}
 	}
 
+	stageBaseImg := baseImg
+	if s.exec.opts.LayerCompression == LayerCompressionZstd {
+		// OCI 1.1 zstd layers require an OCI image manifest media type.
+		stageBaseImg = mutate.MediaType(baseImg, types.OCIManifestSchema1)
+	}
 	st := &stageState{
 		index:    ps.Index,
 		mode:     effectiveMode,
-		img:      baseImg,
+		img:      stageBaseImg,
 		cfg:      cf,
 		env:      slices.Clone(cf.Config.Env),
 		args:     make(map[string]string),
 		shellCmd: shellCmd,
-		layerMT:  layerMediaType(baseImg),
+		layerMT:  layerMediaType(stageBaseImg, s.exec.opts.LayerCompression),
 	}
 
 	if effectiveMode == ModeFast {
@@ -316,6 +391,10 @@ func (s *buildSession) runStage(ctx context.Context, ps PlannedStage) (v1.Image,
 		if _, err := s.appendLayer(st, st.fastBuilder.WriteTar, "imgbuild fast layer"); err != nil {
 			return nil, err
 		}
+	}
+
+	if s.exec.opts.PreserveBaseUser && ps.Index == len(s.plan.Stages)-1 {
+		st.cfg.Config.User = origCF.Config.User
 	}
 
 	finalImg, err := applyStageConfig(st.img, st.cfg, st.env, st.emptyHistories, s.now)
@@ -582,10 +661,13 @@ func parseOnBuildTriggers(triggers []string) ([]instructions.Command, error) {
 	return out, nil
 }
 
-func applyFinalMetadata(img v1.Image, opts Options, now time.Time) (v1.Image, error) {
-	labels := make(map[string]string, len(opts.Labels)+3)
+func applyFinalMetadata(img v1.Image, opts Options, baseImageName string, now time.Time) (v1.Image, error) {
+	labels := make(map[string]string, len(opts.Labels)+4)
 	// Seed standard OCI provenance labels when available (user labels take precedence).
 	labels["org.opencontainers.image.created"] = now.UTC().Format(time.RFC3339)
+	if strings.TrimSpace(baseImageName) != "" {
+		labels["org.opencontainers.image.base.name"] = strings.TrimSpace(baseImageName)
+	}
 	if metaDir := strings.TrimSpace(opts.MetaDir); metaDir != "" {
 		if src := strings.TrimSpace(readOptionalFile(filepath.Join(metaDir, MetaSourceFile))); src != "" {
 			labels["org.opencontainers.image.source"] = src
@@ -1152,7 +1234,7 @@ func (s *buildSession) appendLayer(
 	write func(io.Writer) (bool, error),
 	createdBy string,
 ) (bool, error) {
-	lw, err := newLayerWriter(s.blobDir)
+	lw, err := newLayerWriter(s.blobDir, s.exec.opts.LayerCompression)
 	if err != nil {
 		return false, err
 	}

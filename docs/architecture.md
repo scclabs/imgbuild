@@ -1,35 +1,36 @@
 # 架构与安全边界
 
-`imgbuild` 专注于 `ImageBuild` / `ImageBuildTemplate` CRD 编排与零特权构建 Job 执行，不耦合具体仓库厂商（如 Harbor）的私有管理 API，支持静态 `<ns>-build` Secret 与标准 OCI Distribution v2 Bearer Token Exchange 两种推送鉴权模式。
+`imgbuild` 专注于 `ImageBuild` CRD 编排与零特权构建/导入 Job 执行，不耦合具体仓库厂商（如 Harbor）的私有管理 API，支持静态 `<ns>-build` Secret 与标准 OCI Distribution v2 Bearer Token Exchange 两种推送鉴权模式。
 
 ## 构建流程
 
 ```text
 <ns>/ImageBuild ──▶ operator ──▶ <ns>-build/Job (restricted PSS)
-                                   ├─ init  clone  ── Git 源码 ──▶ /workspace/src (emptyDir)
-                                   ├─ init  build  ── Dockerfile ──▶ /workspace/oci (OCI 布局)
-                                   └─ main  push   ── 校验布局 ──▶ registry
+                                   ├─ init  clone  ── Git/Archive ──▶ /workspace/src
+                                   ├─ init  build  ── Dockerfile  ──▶ /workspace/oci (稀疏 OCI 布局)
+                                   └─ main  push   ── 校验布局/大小 ─▶ registry
+                                 (当 source.image 时，跳过 clone/build，仅运行纯 Go copy 容器直传)
 ```
 
 1. 首个 `ImageBuild` 到来时，算子创建 `<ns>-build`，并打上三个标签：
    - `app.kubernetes.io/managed-by=imgbuild`
    - `imgbuild.scclabs.dev/source-namespace=<ns>`
    - `pod-security.kubernetes.io/enforce=restricted`
-2. 算子检查推送 Secret 是否就绪，并按元数据列出拉取 Secret，然后创建 Job。内联 Dockerfile 通过 Pod 注解和 downward API 投射到 `build` 容器，不再创建 ConfigMap。
-3. `push` 容器把镜像 digest 写入终止消息。算子写入 `status.digest` 与 `status.images` 后立即删除成功的 Job。失败的 Job 保留到 `jobTTL`，便于查看日志；带 `imgbuild.scclabs.dev/retain-job=true` 注解的构建会保留 Job。
+2. 算子检查推送 Secret（或执行 Token Exchange）、源凭据与缓存 PVC 状态，然后创建 Job。内联或合成 Dockerfile 通过 Pod 注解和 downward API 投射到 `build` 容器，不再创建 ConfigMap；可选 `--build-scratch-storage-class` 将 `work` 与 `oci` 渲染为 Kubernetes Generic Ephemeral Volume 以支撑 10–50 GiB AI 大镜像构建。
+3. `push` / `copy` 容器将包含 digest、压缩总大小、层数与非阻塞构建告警的结构化 JSON 写入终止消息。算子回填 `status.{digest,images,sizeBytes,layerCount,stageDurations,warnings}` 后按 `succeededJobTTL`（Helm 默认 `5m` 以保障日志采集器落盘，`0s` 立即删除）回收成功 Job。失败 Job 保留到 `jobTTL`，带 `imgbuild.scclabs.dev/retain-job=true` 注解的构建保留 Job。
 4. 构建失败时，`status.message` 指出第一个非零退出的容器及其终止消息尾部。终止消息策略为 `FallbackToLogsOnError`，所以没有终止消息时取日志尾部。
 
 ## 三阶段特权拆分
 
 | 容器 | 运行用户代码 | 挂载凭据 | 可写卷 |
 |---|---|---|---|
-| `clone` | 否（`git` 或 `fetch-archive`，仅 https，解析地址固定） | 无（可选显式标记 `source-secret=true` 的源凭据白名单键） | `src`、`meta`、`tmp` |
+| `clone` | 否（`git` 或 `fetch-archive`，仅 https，支持 tar/tar.gz/zip，解析地址固定） | 无（可选显式标记 `source-secret=true` 的源凭据白名单键） | `src`、`meta`、`tmp` |
 | `build` | 是（`RUN` 在 `proot` 隔离根文件系统中执行） | 拉取 Secret（只读）、可选 `build-secret=true` 构建密钥（只读），**无推送凭据** | `work`、`oci`、`tmp`（`src` 只读） |
-| `push` / `index` | 否（纯 Go） | 拉取 Secret、推送 Secret（只读） | `tmp`（`oci` 只读） |
+| `push` / `copy` | 否（纯 Go） | 拉取 Secret（`copy` 可选 `source-secret=true` 源仓库 `dockerconfigjson`）、推送 Secret（只读） | `tmp`（`oci` 只读） |
 
-- `push` 用 `os.Root` 打开 OCI 布局，并逐个校验 blob 的 sha256 与大小，因此 `build` 阶段即使被攻破，也无法借符号链接或伪造的 blob 让 `push` 读取布局之外的文件。
+- `push` 用 `os.Root` 打开 OCI 布局，逐个校验 blob 的 sha256 与大小，并在推送前校验整镜像压缩总大小是否超过 `--max-image-size`，因此 `build` 阶段即使被攻破，也无法借符号链接或伪造的 blob 让 `push` 读取布局之外的文件。
 - 基础镜像层不写入布局。`build` 在 `imgbuild-sources.json` 中记录这些层来自哪个仓库，`push` 推送时跨仓库挂载或直接复制，避免重复下载和上传。
-- 所有容器以 UID `1000` 运行，并启用 `readOnlyRootFilesystem`、`allowPrivilegeEscalation: false`、`capabilities.drop: [ALL]` 与 `RuntimeDefault` seccomp。Pod 不挂载 ServiceAccount token，不注入 Service 环境变量。每个 `emptyDir` 都有大小上限。
+- 所有容器以 UID `1000` 运行，并启用 `readOnlyRootFilesystem`、`allowPrivilegeEscalation: false`、`capabilities.drop: [ALL]` 与 `RuntimeDefault` seccomp。Pod 不挂载 ServiceAccount token，不注入 Service 环境变量。所有临时卷均有容量上限。
 - 可选 `config.runtimeClassName`（`gvisor`、`kata`）提供内核级隔离。
 
 ## 网络防护（SSRF）
@@ -52,14 +53,14 @@
   - 推送 Secret 位于 `<ns>-build`，默认名为 `imgbuild-registry`，可用 `spec.destination.credentialsSecretRef` 改名。构建开始前读取一次，只校验类型与键；算子不写任何 Secret，对 Secret 保持只读（`get`/`list`）。
 - **OCI Token Exchange 模式（`--push-auth-mode=token-exchange`）**：
   - 控制器在自身发布命名空间只读挂载最小权限 System Robot（仅 `repository: pull, push`），该凭据永不离开系统命名空间、永不挂载进构建 Pod。
-  - 每次构建（以及多架构 `index` Job）启动前，控制器通过标准 OCI Distribution v2 `/v2/` 挑战与 Bearer Token 交换（强制 `pkg/netguard` IP 层校验且禁止重定向），仅对目标单仓库 `<prefix><ns>/<repo>` 换取短效推送 JWT，写入带 `Job` `OwnerReference` 的 `<ns>-build/imgbuild-job-<hash>-push`；若 Dockerfile 引用了同租户或公共前缀私有基础镜像，额外换取严格只读的 `<ns>-build/imgbuild-job-<hash>-pull`（严格禁止跨租户前缀）。
+  - 每次构建启动前，控制器通过标准 OCI Distribution v2 `/v2/` 挑战与 Bearer Token 交换（强制 `pkg/netguard` IP 层校验且禁止重定向），仅对目标单仓库 `<prefix><ns>/<repo>` 换取短效推送 JWT，写入带 `Job` `OwnerReference` 的 `<ns>-build/imgbuild-job-<hash>-push`；若 Dockerfile 或 `source.image` 引用了同租户、公共前缀（支持逗号分隔多前缀，如 `public/,proxy/`）或经 `registryMirrors` 改写的私有基础镜像，额外换取严格只读的 `<ns>-build/imgbuild-job-<hash>-pull`（严格禁止跨租户前缀）。
   - Job 进入终态（含失败与 `retain-job=true`）或被取消/删除时，控制器立即删除对应临时 Token Secret。
 - **拉取 Secret**：`<ns>-build` 中带 `imgbuild.scclabs.dev/pull-secret=true` 标签的 `dockerconfigjson` Secret 始终以 `Optional` projected volume 只读挂载。`build` 通过 `--auth-dir` 读取拉取凭据；`push` 通过 `--pull-auth-dir` 仅在拉取未打包基础层时使用拉取凭据，并通过 `--auth-dir` 仅在推送目标镜像时使用推送凭据，两者物理隔离、互不混用。
 
 ## 控制面
 
 - **写操作守卫（`guardedClient`）**：
-  - `ImageBuildReconciler`、`ImageBuildTemplateReconciler` 与 `BuildNamespaceGCReconciler` 的所有写操作都经过 `guardedClient`，只允许写入名称以 `-build` 结尾的命名空间及其中的对象，以及非受保护命名空间中的 `ImageBuild`/`ImageBuildTemplate`。`kube-system`、`default`、算子所在命名空间等受保护命名空间一律拒绝。
+  - `ImageBuildReconciler` 与 `BuildNamespaceGCReconciler` 的所有写操作都经过 `guardedClient`，只允许写入名称以 `-build` 结尾的命名空间及其中的对象，以及非受保护命名空间中的 `ImageBuild`。`kube-system`、`default`、算子所在命名空间等受保护命名空间一律拒绝。
   - 默认模式下 `guardedClient` 拒绝一切 `*corev1.Secret` 写操作；仅当 `--push-auth-mode=token-exchange` 时，允许对 `*-build` 命名空间内以 `imgbuild-job-` 开头且带 `app.kubernetes.io/managed-by=imgbuild`、`imgbuild.scclabs.dev/job-auth=true` 标签的临时 Token Secret 执行 `Create`/`Patch`/`Delete`，绝不允许写业务命名空间或任何其他 Secret。
 - **跨命名空间清理**：OwnerReference 不能跨命名空间，所以由 finalizer `imgbuild.scclabs.dev/finalizer` 在删除 `ImageBuild` 时清理 `<ns>-build` 中的 Job。
 - **命名空间回收**：`imgbuild-namespace-gc` 控制器监听命名空间元数据。业务命名空间被删除时，它删除由算子创建且标签匹配的 `<ns>-build`；删除前会先确认业务命名空间确实已不存在。
@@ -76,11 +77,12 @@
   - `jobs`：get、list、watch、create、delete。
   - `pods`：只读。
   - `secrets`：get、list。
+  - `persistentvolumeclaims`：get（仅检测可选缓存 PVC 是否已存在）。
   - `networkpolicies`：get、list、watch、create、patch。
-  - `imagebuilds`、`imagebuildtemplates` 及其 status：读写。
+  - `imagebuilds` 及其 status：读写。
   - `events`：写。
 - `<fullname>-token-exchange`：仅当 Helm `config.pushAuthMode=token-exchange` 时由 `templates/token-exchange-rbac.yaml` 渲染，授予 `secrets` 的 `create`、`patch`、`delete`（配合 `guardedClient` 严格限定为 `*-build` 下的 `imgbuild-job-*` 临时 Secret）。
-- `imgbuild-edit` / `imgbuild-view`：`ImageBuild`、`ImageBuildTemplate` 的读写和只读权限，默认聚合到内置 `admin`/`edit`/`view` 角色（`rbac.aggregateToDefaultRoles`），支持通过 `rbac.extraEditAggregationLabels` / `rbac.extraViewAggregationLabels` 扩展自定义聚合标签。
+- `imgbuild-edit` / `imgbuild-view`：`ImageBuild` 的读写和只读权限，默认聚合到内置 `admin`/`edit`/`view` 角色（`rbac.aggregateToDefaultRoles`），支持通过 `rbac.extraEditAggregationLabels` / `rbac.extraViewAggregationLabels` 扩展自定义聚合标签。
 - `imgbuild-build-view`：在 `<ns>-build` 中绑定给需要查看构建日志的用户，只读 `jobs`、`pods` 与 `pods/log`，不含 Secret。
 
 ## 相关文档

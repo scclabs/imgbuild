@@ -352,6 +352,7 @@ func TestJobOptionalSettings(t *testing.T) {
 	o.Config.NodeSelector = map[string]string{"pool": "build"}
 	o.Config.Tolerations = []corev1.Toleration{{Key: "build", Operator: corev1.TolerationOpExists}}
 	o.Config.CacheClaimName = "imgbuild-cache"
+	o.CachePVCReady = true
 	o.Config.AllowedHosts = []string{"git.internal"}
 	o.Config.AllowedCIDRs = []string{"10.1.0.0/16"}
 	o.Config.RegistryInsecure = false
@@ -390,13 +391,14 @@ func TestJobRequiresPushSecretAndRegistry(t *testing.T) {
 func TestBaseImageScriptSynthesis(t *testing.T) {
 	src := v1.ImageBuildSource{BaseImage: "ubuntu:24.04", Script: "apt-get update\n"}
 	df := EffectiveDockerfile(src)
-	if !strings.HasPrefix(df, "FROM ubuntu:24.04\nUSER root\nRUN printf '%s' '") || !strings.Contains(df, "| base64 -d | sh -eu") {
+	if !strings.HasPrefix(df, "FROM ubuntu:24.04\nUSER root\nRUN printf '%s' '") || !strings.Contains(df, "command -v bash") {
 		t.Errorf("synthesized Dockerfile:\n%s", df)
 	}
 	d := dest("v2")
 	d.Registry = "override.example.com/custom"
 	o := testOptions(v1.ImageBuildSpec{Source: src, Destination: d})
 	o.Config.Registry = ""
+	o.Config.AllowCustomDestinationRegistry = true
 	push := container(t, mustJob(t, o), ContainerPush)
 	if !slices.Contains(push.Args, "--destination=override.example.com/custom/proj/team/app:v2") {
 		t.Errorf("push args = %q", push.Args)

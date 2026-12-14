@@ -88,6 +88,11 @@ func (r *ImageBuildReconciler) collectBuildPullRepos(b *v1.ImageBuild) []string 
 			}
 		}
 	}
+	if b.Spec.Source.Image != nil {
+		add(ocitoken.FilterAllowedReposWithMirrors(
+			r.Config.Registry, tenantPrefix, publicPrefix, []string{b.Spec.Source.Image.Ref}, r.Config.RegistryMirrors,
+		))
+	}
 	if df := imagebuild.EffectiveDockerfile(b.Spec.Source); df != "" {
 		add(ocitoken.ExtractAllowedBaseReposWithMirrors(
 			r.Config.Registry, tenantPrefix, publicPrefix, df, buildArgs, r.Config.RegistryMirrors,

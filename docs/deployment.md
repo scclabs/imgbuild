@@ -83,7 +83,7 @@ config:
 
 ## 基础镜像层缓存（可选）
 
-设置 `config.buildCacheClaimName` 后，`build` 容器会把每个 `<ns>-build` 中的同名 PVC 挂载到 `/workspace/cache`，按内容摘要缓存已拉取的基础镜像层，供后续构建复用。PVC 需要自行创建：
+设置 `config.buildCacheClaimName` 后，若 `<ns>-build` 中存在同名 PVC，算子会自动将其挂载到 `build` 容器的 `/workspace/cache`，按内容摘要缓存已拉取的基础镜像层及 `RUN --mount=type=cache` 目录，供后续构建复用；若某租户的 `<ns>-build` 尚未创建该 PVC，构建会安全跳过挂载而不阻塞在 `Pending`。PVC 按需创建：
 
 ```bash
 kubectl -n team-a-build apply -f - <<'EOF'
@@ -111,9 +111,9 @@ EOF
 | `sharding.index` / `sharding.total` | `0` / `0` | `--shard-index` / `--shard-total`（`total > 1` 时按命名空间哈希水平分片） |
 | `kubeAPI.qps` / `kubeAPI.burst` | `200` / `400` | `--kube-api-qps` / `--kube-api-burst` |
 | `extraArgs` | `[]` | 追加的算子命令行参数 |
-| `config.executorImage` | `""` | 显式覆盖执行器镜像（含 tag），对应 `--executor-image` |
 | `config.runtimeClassName` | `""` | 可选构建 Pod `RuntimeClassName` |
 | `config.registry` | `""` | 默认推送仓库（域名加可选路径） |
+| `config.allowCustomDestinationRegistry` | `false` | 是否允许单个 `ImageBuild` 通过 `spec.destination.registry` 覆盖默认仓库 |
 | `config.defaultRepositoryPrefix` | `""` | 默认仓库路径 `<registry>/<prefix><namespace>/<repository>` 中的前缀 |
 | `config.registryInsecure` | `false` | 仅对 `config.registry` 主机允许 HTTP 或不校验证书的 TLS |
 | `config.registryMirrors` | `{}` | 基础镜像拉取代理映射 |
@@ -122,14 +122,20 @@ EOF
 | `config.buildNodeSelector` / `config.buildTolerations` | `{}` / `[]` | 构建 Pod 调度约束 |
 | `config.buildResources.*` | `100m` / `256Mi` / `4` / `4Gi` | build 容器的 CPU、内存 requests 与 limits |
 | `config.buildStorageLimit` | `10Gi` | 每个临时卷（源码、根文件系统、OCI 布局）的大小上限 |
+| `config.buildScratchStorageClass` | `""` | 可选 StorageClass，使用 Kubernetes Generic Ephemeral Volume 承载 `work` 与 `oci`（适配 10–50 GiB 大镜像） |
+| `config.buildTmpLimit` | `""` | 可选 `/tmp` emptyDir 上限（为空时默认跟随 `buildStorageLimit`） |
+| `config.pushMemoryLimit` | `2Gi` | `push` / `copy` 容器内存 limit |
+| `config.layerCompression` | `gzip` | 新构建层压缩格式（`gzip` 或 OCI 1.1 `zstd`） |
+| `config.buildRunEnv` | `{}` | 仅注入 `RUN` 子进程的平台级构建期环境变量（如 `PIP_INDEX_URL`、`HF_ENDPOINT`，不写入镜像 `ENV`） |
 | `config.customCAConfigMapName` | `""` | 每个 `<ns>-build` 中可选的自定义 CA ConfigMap 名（键 `ca-certificates.crt`） |
 | `config.proxy.httpProxy` / `.httpsProxy` / `.noProxy` | `""` | 构建容器可选 HTTP/HTTPS 出网代理与排除列表（受 `netguard` SSRF 前置校验） |
-| `config.allowedBaseImagePrefixes` | `[]` | 可选基础镜像仓库白名单前缀 |
-| `config.jobTTL` | `1h` | 失败 Job 的保留时长；成功 Job 默认立即删除（或受 `succeededJobTTL` 控制） |
-| `config.succeededJobTTL` | `0s` | 成功 Job 保留时长（`0s` 立即删除，正值可用于构建后查看日志） |
+| `config.allowedBaseImagePrefixes` | `[]` | 可选基础镜像与 `source.image` 仓库白名单前缀 |
+| `config.jobTTL` | `1h` | 失败 Job 的保留时长 |
+| `config.succeededJobTTL` | `5m` | 成功 Job 保留时长（便于日志采集器落盘，`0s` 立即删除） |
 | `config.completedBuildTTL` | `0s` | 终态 `ImageBuild` CR 默认自动清理时长（`0s` 不自动删除） |
 | `config.concurrency.maxBuilds` / `.maxBuildsPerNamespace` | `0` / `0` | 全局与单命名空间最大并发活跃构建数（`0` 不限制） |
 | `config.limits.maxBuildTimeout` / `.maxBuildCPULimit` / `.maxBuildMemoryLimit` / `.maxBuildStorageLimit` | `4h` / `""` | 单构建 `spec.timeout`/`spec.resources`/`spec.storageLimit` 的平台上界 |
+| `config.limits.maxImageSize` / `.maxLayerBytes` / `.maxFileBytes` / `.maxLayerEntries` | `50Gi` / `""` / `""` / `0` | 推送/导入镜像总压缩大小硬限与执行器解压安全上限 |
 | `config.buildCacheClaimName` / `.buildCacheMaxBytes` | `""` / `0` | 可选基础镜像层缓存 PVC 及其 LRU 容量上限（字节） |
 | `metrics.enabled` / `.secure` / `.port` / `.serviceMonitor.*` | `false` / `false` / `8080` | 暴露 Prometheus `/metrics` Service 与可选 `ServiceMonitor` |
 | `podDisruptionBudget.*` / `topologySpreadConstraints` / `operatorNetworkPolicy.enabled` | `false` / `[]` / `false` | 算子高可用 PDB、拓扑分布与自身 NetworkPolicy |
@@ -137,7 +143,7 @@ EOF
 | `config.pushAuthMode` | `build-namespace-secret` | 推送鉴权模式（`build-namespace-secret` 或 `token-exchange`）；仅 `token-exchange` 渲染 `token-exchange-rbac.yaml` |
 | `config.systemPushCredentialsSecret` / `.systemPushCredentialsKey` | `""` / `.dockerconfigjson` | 发布命名空间中保存 System Robot `dockerconfigjson` 的 Secret（`token-exchange` 模式必填，只读挂载进控制器 Pod） |
 | `config.tokenExchangeCASecret` / `.tokenExchangeCAKey` | `""` / `ca.crt` | 可选发布命名空间中保存自定义 PEM CA 的 Secret（供 OCI Token Exchange 校验 TLS） |
-| `config.tokenExchangePublicPrefix` | `public/` | `token-exchange` 模式下允许 `build` 阶段换取只读 pull Token 的公共仓库前缀 |
+| `config.tokenExchangePublicPrefix` | `public/` | `token-exchange` 模式下允许换取只读 pull Token 的公共仓库前缀（支持逗号分隔多前缀，如 `public/,proxy/`） |
 | `config.tokenExchangeMaxTTL` | `""` | 可选仓库 Bearer Token 有效期提示（如 `1h`），用于校验 `spec.timeout` |
 | `rbac.aggregateToDefaultRoles` | `true` | 是否把 `imgbuild-edit`、`imgbuild-view` 聚合到内置角色 |
 | `rbac.extraEditAggregationLabels` / `rbac.extraViewAggregationLabels` | `{}` / `{}` | 可选附加到 `imgbuild-edit` / `imgbuild-view` 的自定义聚合标签映射 |
@@ -149,9 +155,10 @@ EOF
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
-| `--executor-image` | `ghcr.io/scclabs/imgbuild-executor:latest` | 执行 clone、build、push 的执行器镜像 |
+| `--executor-image` | `ghcr.io/scclabs/imgbuild-executor:latest` | 执行 clone、build、push、copy 的执行器镜像 |
 | `--runtime-class-name` | `""` | 可选构建 Pod `RuntimeClassName` |
 | `--registry` | `""` | 默认推送仓库 |
+| `--allow-custom-destination-registry` | `false` | 是否允许 `spec.destination.registry` 覆盖 `--registry` |
 | `--default-repository-prefix` | `""` | 默认仓库路径前缀 |
 | `--registry-insecure` | `false` | 仅对 `--registry` 主机允许 HTTP 或不安全 TLS |
 | `--registry-mirror` | — | 可重复，格式 `host=mirror` |
@@ -162,15 +169,22 @@ EOF
 | `--build-cpu-request` / `--build-memory-request` | `100m` / `256Mi` | build 容器 requests |
 | `--build-cpu-limit` / `--build-memory-limit` | `4` / `4Gi` | build 容器 limits，空字符串表示不限制 |
 | `--build-storage-limit` | `10Gi` | 每个临时卷的大小上限 |
+| `--build-scratch-storage-class` | `""` | 可选 Generic Ephemeral Volume StorageClass（用于 `work` 和 `oci`） |
+| `--build-tmp-limit` | `""` | 可选 `/tmp` emptyDir 上限（空则跟随 `--build-storage-limit`） |
+| `--push-memory-limit` | `2Gi` | `push` / `copy` 容器内存上限 |
+| `--layer-compression` | `gzip` | 新构建层压缩格式（`gzip` 或 `zstd`） |
+| `--build-run-env` | — | 可重复，格式 `K=V`，仅注入 `RUN` 子进程的构建期环境变量 |
 | `--custom-ca-configmap` | `""` | 每个 `<ns>-build` 中可选的自定义 CA 证书包 ConfigMap 名称 |
 | `--http-proxy` / `--https-proxy` / `--no-proxy` | `""` | 构建容器可选 HTTP/HTTPS 代理及 `NO_PROXY` 列表 |
-| `--allowed-base-image-prefix` | — | 可重复，允许 `FROM` 引用的基础镜像前缀白名单 |
+| `--allowed-base-image-prefix` | — | 可重复，允许 `FROM` / `source.image` 引用的基础镜像前缀白名单 |
 | `--job-ttl` | `1h` | 失败 Job 保留时长 |
-| `--succeeded-job-ttl` | `0s` | 成功 Job 保留时长（`0s` 立即删除） |
+| `--succeeded-job-ttl` | `0s` | 成功 Job 保留时长（Chart 默认 `5m`，`0s` 立即删除） |
 | `--completed-build-ttl` | `0s` | 终态 `ImageBuild` CR 默认自动清理时长（`0s` 不删除） |
 | `--max-concurrent-builds` / `--max-concurrent-builds-per-namespace` | `0` / `0` | 全局与单命名空间最大并发构建数 |
 | `--max-build-timeout` | `4h` | 单构建 `spec.timeout` 覆盖上限 |
 | `--max-build-cpu-limit` / `--max-build-memory-limit` / `--max-build-storage-limit` | `""` | 单构建 `spec.resources` / `spec.storageLimit` 覆盖上限 |
+| `--max-image-size` | `50Gi` | 推送或导入镜像总压缩大小上限（空字符串禁用） |
+| `--max-layer-bytes` / `--max-file-bytes` / `--max-layer-entries` | `""` / `""` / `0` | 执行器单层/单文件解压上限覆盖 |
 | `--build-cache-claim-name` / `--build-cache-max-bytes` | `""` / `0` | 基础镜像层缓存 PVC 名称与 LRU 容量上限（字节） |
 | `--build-network-policy` | `false` | 在构建命名空间创建 NetworkPolicy |
 | `--build-allowed-namespace` | — | 可重复，NetworkPolicy 允许出站访问的集群内命名空间（如集群内仓库命名空间） |
@@ -186,7 +200,7 @@ EOF
 | `--push-auth-mode` | `build-namespace-secret` | 推送鉴权模式：`build-namespace-secret`（默认）或 `token-exchange` |
 | `--system-push-credentials-file` | `""` | 存放 System Robot `dockerconfigjson` 的只读挂载文件路径（`--push-auth-mode=token-exchange` 时必填） |
 | `--token-exchange-ca-file` | `""` | 可选 OCI Token Exchange 自定义 PEM Root CA 证书文件路径 |
-| `--token-exchange-public-prefix` | `public/` | `token-exchange` 模式下允许换取只读 pull Token 的公共仓库前缀 |
+| `--token-exchange-public-prefix` | `public/` | `token-exchange` 模式下允许换取只读 pull Token 的公共仓库前缀（支持逗号分隔多前缀，如 `public/,proxy/`） |
 | `--token-exchange-max-ttl` | `0s` | 可选仓库 Bearer Token 有效期提示（如 `1h`），超过该值的 `spec.timeout` 将被拒绝（除非显式指定 `credentialsSecretRef`） |
 
 `cmd/main_test.go` 中的 `TestHelmValuesAndCLIFlagsParity` 检查三处是否一致：每个构建参数都由 Chart 渲染、都在本文档中出现，Chart 也不渲染未知参数。

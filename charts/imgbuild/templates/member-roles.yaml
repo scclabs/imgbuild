@@ -1,4 +1,4 @@
-# Users of ImageBuild and ImageBuildTemplate. With
+# Users of ImageBuild. With
 # rbac.aggregateToDefaultRoles the rules are added to the built-in edit/admin
 # and view ClusterRoles; additional custom aggregation labels can be supplied
 # via rbac.extraEditAggregationLabels / rbac.extraViewAggregationLabels.
@@ -20,7 +20,6 @@ rules:
   - imgbuild.scclabs.dev
   resources:
   - imagebuilds
-  - imagebuildtemplates
   verbs:
   - create
   - delete
@@ -33,7 +32,6 @@ rules:
   - imgbuild.scclabs.dev
   resources:
   - imagebuilds/status
-  - imagebuildtemplates/status
   verbs:
   - get
 ---
@@ -54,7 +52,6 @@ rules:
   - imgbuild.scclabs.dev
   resources:
   - imagebuilds
-  - imagebuildtemplates
   verbs:
   - get
   - list
@@ -63,7 +60,6 @@ rules:
   - imgbuild.scclabs.dev
   resources:
   - imagebuilds/status
-  - imagebuildtemplates/status
   verbs:
   - get
 ---

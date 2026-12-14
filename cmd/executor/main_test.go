@@ -18,6 +18,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"net/http/httptest"
 	"net/url"
 	"os"
@@ -284,8 +285,12 @@ func TestRunBuildThenPushCLI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read termination log: %v", err)
 	}
-	if string(data) != res.Digest+"\n" {
-		t.Errorf("termination log = %q, want %q", string(data), res.Digest+"\n")
+	var termRes executor.TerminationResult
+	if err := json.Unmarshal(data, &termRes); err != nil {
+		t.Fatalf("unmarshal termination log %q: %v", string(data), err)
+	}
+	if termRes.Digest != res.Digest || termRes.SizeBytes <= 0 || termRes.LayerCount != 1 {
+		t.Errorf("termination result = %+v, want digest=%s sizeBytes>0 layerCount=1", termRes, res.Digest)
 	}
 
 	// Without the test-only loopback exemption the CLI must refuse to push to loopback.
