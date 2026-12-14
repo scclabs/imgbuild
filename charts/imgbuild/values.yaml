@@ -165,8 +165,8 @@ config:
   # Optional Secret in the release namespace holding a custom PEM CA bundle for token exchange.
   tokenExchangeCASecret: ""
   tokenExchangeCAKey: ca.crt
-  # Optional repository prefix on config.registry allowed for read-only pull tokens
-  # in token-exchange mode (default: "public/").
+  # Optional comma-separated repository prefixes on config.registry allowed for
+  # read-only pull tokens in token-exchange mode (default: "public/", e.g. "public/,proxy/").
   tokenExchangePublicPrefix: public/
   # Optional registry Bearer token lifetime hint (e.g. "1h", "2h") used to validate
   # ImageBuild spec.timeout in token-exchange mode (empty disables).

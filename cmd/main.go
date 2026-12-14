@@ -185,7 +185,8 @@ func bindManagerFlags(fs *flag.FlagSet, f *managerFlags) {
 	fs.StringVar(&f.tokenExchangeCAFile, "token-exchange-ca-file", "",
 		"Optional PEM CA certificate bundle path for verifying TLS during OCI Bearer token exchange.")
 	fs.StringVar(&f.tokenExchangePublicPrefix, "token-exchange-public-prefix", "public/",
-		"Optional repository prefix on --registry allowed for read-only pull tokens in token-exchange mode.")
+		"Optional comma-separated repository prefixes on --registry allowed for read-only pull tokens "+
+			"in token-exchange mode (e.g. public/,proxy/).")
 	fs.DurationVar(&f.tokenExchangeMaxTTL, "token-exchange-max-ttl", 0,
 		"Optional registry Bearer token lifetime hint (e.g. 1h) used to validate ImageBuild spec.timeout "+
 			"in token-exchange mode (0 disables).")

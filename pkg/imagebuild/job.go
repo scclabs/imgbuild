@@ -302,9 +302,15 @@ func validatePushAuthConfig(c Config) error {
 	if c.TokenExchangeMaxTTL < 0 {
 		return fmt.Errorf("tokenExchangeMaxTTL must not be negative")
 	}
-	if p := strings.TrimSpace(c.TokenExchangePublicPrefix); p != "" {
-		if !prefixPattern.MatchString(p) || strings.Contains(p, "//") || strings.Contains(p, "..") {
-			return fmt.Errorf("tokenExchangePublicPrefix %q is invalid", c.TokenExchangePublicPrefix)
+	if raw := strings.TrimSpace(c.TokenExchangePublicPrefix); raw != "" {
+		for part := range strings.SplitSeq(raw, ",") {
+			p := strings.TrimSpace(part)
+			if p == "" {
+				continue
+			}
+			if !prefixPattern.MatchString(p) || strings.Contains(p, "//") || strings.Contains(p, "..") {
+				return fmt.Errorf("tokenExchangePublicPrefix %q is invalid", c.TokenExchangePublicPrefix)
+			}
 		}
 	}
 	return nil

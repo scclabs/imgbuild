@@ -295,3 +295,35 @@ FROM ${REG}/team-a/nested/runtime@sha256:0123456789abcdef0123456789abcdef0123456
 		t.Fatalf("ExtractAllowedBaseRepos = %v, want %v", got, want)
 	}
 }
+
+func TestExtractAllowedBaseReposWithMirrorsAndMultiPublicPrefixes(t *testing.T) {
+	df := `
+FROM alpine:3.20 AS base
+FROM nvcr.io/nvidia/pytorch:25.08-py3
+FROM myorg/tool:v1
+FROM cr.dev1.bz1.paratera.com:7443/public/python:3.12
+FROM cr.dev1.bz1.paratera.com:7443/team-b/secret:v1
+FROM cr.dev1.bz1.paratera.com:7443/proxy-evil/foo:v1
+`
+	mirrors := map[string]string{
+		"docker.io": "cr.dev1.bz1.paratera.com:7443/proxy/docker.io",
+		"nvcr.io":   "https://cr.dev1.bz1.paratera.com:7443/proxy/nvcr.io/",
+	}
+	got := ExtractAllowedBaseReposWithMirrors(
+		"cr.dev1.bz1.paratera.com:7443",
+		"team-a/",
+		"public/,proxy/",
+		df,
+		nil,
+		mirrors,
+	)
+	want := []string{
+		"proxy/docker.io/library/alpine",
+		"proxy/docker.io/myorg/tool",
+		"proxy/nvcr.io/nvidia/pytorch",
+		"public/python",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("ExtractAllowedBaseReposWithMirrors = %v, want %v", got, want)
+	}
+}

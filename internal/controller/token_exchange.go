@@ -89,7 +89,9 @@ func (r *ImageBuildReconciler) collectBuildPullRepos(b *v1.ImageBuild) []string 
 		}
 	}
 	if df := imagebuild.EffectiveDockerfile(b.Spec.Source); df != "" {
-		add(ocitoken.ExtractAllowedBaseRepos(r.Config.Registry, tenantPrefix, publicPrefix, df, buildArgs))
+		add(ocitoken.ExtractAllowedBaseReposWithMirrors(
+			r.Config.Registry, tenantPrefix, publicPrefix, df, buildArgs, r.Config.RegistryMirrors,
+		))
 	}
 	if b.Spec.Cache != nil && b.Spec.Cache.Enabled {
 		add([]string{r.Config.TargetRepositoryPath(b.Namespace, b.Spec.Destination)})
