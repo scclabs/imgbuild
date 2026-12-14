@@ -36,11 +36,12 @@ kubectl -n team-a-build create secret docker-registry imgbuild-registry \
   --docker-server=harbor.example.com --docker-username=robot --docker-password='***'
 ```
 
-- **推送 Secret**：默认名为 `imgbuild-registry`，也可用 `spec.destination.credentialsSecretRef` 指定其他名称。类型须为 `kubernetes.io/dockerconfigjson`。它只挂载到 `push` / `index` 容器，执行不可信 `RUN` 的 `build` 容器读不到。缺少该 Secret 时，构建保持 `Pending` 并提示所缺的 Secret，采用指数退避重试（`10s` 起步，最高 `5m`）。
+- **推送模式**：
+  - `config.pushAuthMode=build-namespace-secret`（默认）：读取 `<ns>-build` 中静态推送 Secret（默认 `imgbuild-registry` 或 `spec.destination.credentialsSecretRef`，类型为 `kubernetes.io/dockerconfigjson`）。算子对 Secret 保持纯只读。
+  - `config.pushAuthMode=token-exchange`：算子从只读挂载的 `config.systemPushCredentialsSecret`（存放于 `imgbuild` 发布命名空间、永不挂载进构建 Pod）通过标准 OCI Distribution v2 Token Auth 为每个 Job 换取单仓库短效 Bearer JWT，写入带 `Job` `OwnerReference` 的 `<ns>-build/imgbuild-job-*` 临时 Secret，并在 Job 终态（含失败与 `retain-job=true`）立即删除。若 `ImageBuild` 显式指定 `spec.destination.credentialsSecretRef` 或 `spec.destination.registry`，则自动回退到静态 Secret 模式。
 - **源凭据 Secret**：`<ns>-build` 中带 `imgbuild.scclabs.dev/source-secret=true` 标签的 Secret，用于私有 Git 或 HTTPS 归档拉取，仅向 `clone` 容器投影 `username`/`password`/`token` 白名单键。
 - **构建密钥 Secret**：`<ns>-build` 中带 `imgbuild.scclabs.dev/build-secret=true` 标签的 Secret，通过 `spec.build.secrets` 与 `RUN --mount=type=secret` 只读挂载到 `build` 容器。
-- **拉取 Secret**：`<ns>-build` 中带 `imgbuild.scclabs.dev/pull-secret=true` 标签的 `dockerconfigjson` Secret，会以只读方式挂载到 `build` 与 `push` 容器，用于拉取私有基础镜像。
-- 算子只按名称引用这些 Secret，从不复制或合并凭据，因此不需要 Secret 写权限。
+- **拉取 Secret**：`<ns>-build` 中带 `imgbuild.scclabs.dev/pull-secret=true` 标签的 `dockerconfigjson` Secret，会以只读方式挂载到 `build` 与 `push` 容器，用于拉取私有基础镜像；在 `token-exchange` 模式下，还会为同租户前缀及 `tokenExchangePublicPrefix` 下的私有 `FROM` 基础镜像自动换取只读短效 pull Token。
 - 仅拥有 `<ns>` 中 `pods/exec` 等权限的普通成员无法接触 `<ns>-build` 中的凭据。如需让他们查看构建日志，可在 `<ns>-build` 中绑定 `imgbuild-build-view`。该角色不含 Secret 读权限。
 
 删除业务命名空间 `<ns>` 时，算子会回收由它创建的 `<ns>-build`，其中的 Job、Pod 与 Secret 一并删除。不带 `app.kubernetes.io/managed-by=imgbuild` 标签的同名命名空间不会被删除。
@@ -133,13 +134,11 @@ EOF
 | `metrics.enabled` / `.secure` / `.port` / `.serviceMonitor.*` | `false` / `false` / `8080` | 暴露 Prometheus `/metrics` Service 与可选 `ServiceMonitor` |
 | `podDisruptionBudget.*` / `topologySpreadConstraints` / `operatorNetworkPolicy.enabled` | `false` / `[]` / `false` | 算子高可用 PDB、拓扑分布与自身 NetworkPolicy |
 | `config.buildNetworkPolicy.enabled` / `.allowedNamespaces` / `.deniedCIDRs` | `false` / `[]` / link-local + RFC1918 + CGNAT + ULA | 构建命名空间 NetworkPolicy |
-| `registry.enabled` | `false` | 启用可选 Harbor `ImageRegistry` 控制器与按需 `registry-rbac.yaml` |
-| `registry.harbor.*` | — | Harbor 地址、凭据 Secret（注入 `HARBOR_USERNAME`/`HARBOR_PASSWORD`）、配额与机器人轮转参数 |
-| `registry.autoProvision.selector` | `""` | 自动创建 `ImageRegistry/default` 的命名空间标签选择器（如 `team.example.com/registry=enabled`） |
-| `registry.autoProvision.pushSecret` | `BuildNamespace` | 自动创建 `ImageRegistry/default` 时使用的默认 `spec.pushSecret` 模式（`BuildNamespace`/`SameNamespace`/`None`）；设为 `SameNamespace` 时需同步开启 `registry.allowSameNamespacePush` |
-| `registry.reservedNamespaces` / `registry.reservedProjects` | `[]` / `[]` | 禁止 `ImageRegistry` 编排的额外保留命名空间与 Harbor 项目名 |
-| `registry.allowSameNamespacePush` | `false` | 允许 `spec.pushSecret=SameNamespace` 在保留 `<ns>-build` 推送 Secret 的同时，将同一推送机器人凭据镜像到业务命名空间 |
-| `registry.admissionPolicy.*` | `enabled: false` | 可选 `ValidatingAdmissionPolicy`，限制普通租户修改特权字段 |
+| `config.pushAuthMode` | `build-namespace-secret` | 推送鉴权模式（`build-namespace-secret` 或 `token-exchange`）；仅 `token-exchange` 渲染 `token-exchange-rbac.yaml` |
+| `config.systemPushCredentialsSecret` / `.systemPushCredentialsKey` | `""` / `.dockerconfigjson` | 发布命名空间中保存 System Robot `dockerconfigjson` 的 Secret（`token-exchange` 模式必填，只读挂载进控制器 Pod） |
+| `config.tokenExchangeCASecret` / `.tokenExchangeCAKey` | `""` / `ca.crt` | 可选发布命名空间中保存自定义 PEM CA 的 Secret（供 OCI Token Exchange 校验 TLS） |
+| `config.tokenExchangePublicPrefix` | `public/` | `token-exchange` 模式下允许 `build` 阶段换取只读 pull Token 的公共仓库前缀 |
+| `config.tokenExchangeMaxTTL` | `""` | 可选仓库 Bearer Token 有效期提示（如 `1h`），用于校验 `spec.timeout` |
 | `rbac.aggregateToDefaultRoles` | `true` | 是否把 `imgbuild-edit`、`imgbuild-view` 聚合到内置角色 |
 | `rbac.extraEditAggregationLabels` / `rbac.extraViewAggregationLabels` | `{}` / `{}` | 可选附加到 `imgbuild-edit` / `imgbuild-view` 的自定义聚合标签映射 |
 | `resources` | requests `50m`/`128Mi`，limits `512Mi` | 算子资源 |
@@ -184,22 +183,10 @@ EOF
 | `--metrics-bind-address` | `0` | 指标服务地址 |
 | `--metrics-secure` | `true` | 指标走 HTTPS |
 | `--enable-http2` | `false` | 是否为指标服务启用 HTTP/2 |
-| `--enable-registry-controller` | `false` | 启用可选的 `ImageRegistry` 控制器与自动创建控制器 |
-| `--harbor-url` | `""` | Harbor 基础地址（启用仓库控制器时必填；凭据通过 `HARBOR_USERNAME`/`HARBOR_PASSWORD` 环境变量传入） |
-| `--harbor-ca-file` | `""` | 可选 Harbor API 自定义 PEM Root CA 证书文件路径 |
-| `--harbor-insecure` | `false` | 跳过 Harbor API TLS 证书校验 |
-| `--harbor-allow-insecure-http` | `false` | 允许纯 `http://` Harbor 地址（仅本地测试） |
-| `--harbor-cluster-name` | `""` | 写入 Harbor 项目归属标签与机器人名的集群标识 |
-| `--harbor-project-prefix` | `""` | 推导默认 Harbor 项目名时的可选前缀 |
-| `--harbor-public-project` | `public` | 授予拉取机器人只读权限的公共 Harbor 项目 |
-| `--harbor-storage-quota-bytes` | `0` | 默认 Harbor 项目存储配额字节数（`0` 使用 Harbor 默认值，`-1` 不限） |
-| `--harbor-robot-ttl` | `720h` | Harbor 机器人凭据有效期 |
-| `--harbor-rotation-grace-period` | `10m` | 双槽位轮转后旧机器人回收宽限期 |
-| `--harbor-rotation-threshold` | `0.2` | 触发主动轮转的剩余有效期比例 |
-| `--registry-auto-provision-selector` | `""` | 自动创建 `ImageRegistry/default` 的命名空间标签选择器 |
-| `--registry-auto-provision-push-secret` | `BuildNamespace` | 自动创建 `ImageRegistry/default` 时的默认 `spec.pushSecret` 模式（`BuildNamespace`/`SameNamespace`/`None`） |
-| `--registry-reserved-namespace` | — | 可重复，禁止 `ImageRegistry` 编排的额外保留命名空间 |
-| `--registry-reserved-project` | — | 可重复，禁止 `ImageRegistry` 使用的额外保留 Harbor 项目名 |
-| `--registry-allow-same-namespace-push` | `false` | 允许 `spec.pushSecret=SameNamespace` 在保留 `<ns>-build` 推送 Secret 的同时，将同一推送机器人凭据镜像到业务命名空间 |
+| `--push-auth-mode` | `build-namespace-secret` | 推送鉴权模式：`build-namespace-secret`（默认）或 `token-exchange` |
+| `--system-push-credentials-file` | `""` | 存放 System Robot `dockerconfigjson` 的只读挂载文件路径（`--push-auth-mode=token-exchange` 时必填） |
+| `--token-exchange-ca-file` | `""` | 可选 OCI Token Exchange 自定义 PEM Root CA 证书文件路径 |
+| `--token-exchange-public-prefix` | `public/` | `token-exchange` 模式下允许换取只读 pull Token 的公共仓库前缀 |
+| `--token-exchange-max-ttl` | `0s` | 可选仓库 Bearer Token 有效期提示（如 `1h`），超过该值的 `spec.timeout` 将被拒绝（除非显式指定 `credentialsSecretRef`） |
 
 `cmd/main_test.go` 中的 `TestHelmValuesAndCLIFlagsParity` 检查三处是否一致：每个构建参数都由 Chart 渲染、都在本文档中出现，Chart 也不渲染未知参数。

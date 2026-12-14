@@ -55,6 +55,13 @@ const (
 	// PodSecurityLevel is the Pod Security Standard enforced in build namespaces.
 	PodSecurityLevel = "restricted"
 
+	// PushAuthModeBuildNamespaceSecret uses a pre-provisioned dockerconfigjson Secret
+	// in <ns>-build (default, backwards-compatible standalone mode).
+	PushAuthModeBuildNamespaceSecret = "build-namespace-secret"
+	// PushAuthModeTokenExchange exchanges a controller-local System Robot credential
+	// for short-lived per-Job OCI Bearer tokens via standard /v2/ token auth.
+	PushAuthModeTokenExchange = "token-exchange"
+
 	// ContainerClone, ContainerBuild, ContainerPush and ContainerIndex name the build pod containers.
 	ContainerClone = "clone"
 	ContainerBuild = "build"
@@ -182,6 +189,41 @@ type Config struct {
 	CacheClaimName string
 	// CacheMaxBytes caps local PVC cache size with LRU eviction (0 disables).
 	CacheMaxBytes int64
+	// PushAuthMode selects how push credentials are supplied to build Jobs:
+	// "build-namespace-secret" (default) or "token-exchange".
+	PushAuthMode string
+	// TokenExchangePublicPrefix is an optional repository prefix on Registry
+	// (e.g. "public/") that builds in token-exchange mode may also pull read-only.
+	TokenExchangePublicPrefix string
+	// TokenExchangeMaxTTL optionally declares the registry Bearer token lifetime
+	// so ImageBuilds requesting a longer spec.timeout without an explicit
+	// credentialsSecretRef are rejected with an actionable error.
+	TokenExchangeMaxTTL time.Duration
+}
+
+// EffectivePushAuthMode returns PushAuthMode or PushAuthModeBuildNamespaceSecret when empty.
+func (c Config) EffectivePushAuthMode() string {
+	if m := strings.TrimSpace(c.PushAuthMode); m != "" {
+		return m
+	}
+	return PushAuthModeBuildNamespaceSecret
+}
+
+// TenantRepositoryPrefix returns the OCI repository prefix (always ending with "/")
+// owned by namespace under the configured platform Registry (without host[:port]).
+func (c Config) TenantRepositoryPrefix(namespace string) string {
+	_, basePath, _ := strings.Cut(normalizeRegistry(c.Registry), "/")
+	prefix := c.RepositoryPrefix + namespace + "/"
+	if basePath != "" {
+		return basePath + "/" + prefix
+	}
+	return prefix
+}
+
+// TargetRepositoryPath returns the OCI repository path (without host[:port] or tag)
+// under the configured platform Registry for a build in namespace.
+func (c Config) TargetRepositoryPath(namespace string, dest v1.ImageBuildDestination) string {
+	return c.TenantRepositoryPrefix(namespace) + dest.Repository
 }
 
 // EffectiveExecutorImage returns ExecutorImage, or DefaultExecutorImage when it is empty.
@@ -246,6 +288,24 @@ func (c Config) Validate() error {
 	}
 	if c.MaxConcurrentBuilds < 0 || c.MaxConcurrentBuildsPerNamespace < 0 {
 		return fmt.Errorf("concurrency limits must not be negative")
+	}
+	return validatePushAuthConfig(c)
+}
+
+func validatePushAuthConfig(c Config) error {
+	switch c.EffectivePushAuthMode() {
+	case PushAuthModeBuildNamespaceSecret, PushAuthModeTokenExchange:
+	default:
+		return fmt.Errorf("pushAuthMode %q must be %q or %q",
+			c.PushAuthMode, PushAuthModeBuildNamespaceSecret, PushAuthModeTokenExchange)
+	}
+	if c.TokenExchangeMaxTTL < 0 {
+		return fmt.Errorf("tokenExchangeMaxTTL must not be negative")
+	}
+	if p := strings.TrimSpace(c.TokenExchangePublicPrefix); p != "" {
+		if !prefixPattern.MatchString(p) || strings.Contains(p, "//") || strings.Contains(p, "..") {
+			return fmt.Errorf("tokenExchangePublicPrefix %q is invalid", c.TokenExchangePublicPrefix)
+		}
 	}
 	return nil
 }
@@ -463,6 +523,9 @@ func validateSource(src v1.ImageBuildSource) error {
 			if errs := validation.IsDNS1123Subdomain(ref); len(errs) > 0 {
 				return fmt.Errorf("git.credentialsSecretRef %q is invalid: %s", ref, strings.Join(errs, "; "))
 			}
+			if strings.HasPrefix(ref, naming.JobAuthSecretPrefix) {
+				return fmt.Errorf("git.credentialsSecretRef %q cannot reference a managed job auth Secret", ref)
+			}
 		}
 		if src.Git.Depth != nil && *src.Git.Depth < 0 {
 			return fmt.Errorf("git.depth %d must not be negative", *src.Git.Depth)
@@ -478,6 +541,9 @@ func validateSource(src v1.ImageBuildSource) error {
 		if ref := strings.TrimSpace(src.Archive.CredentialsSecretRef); ref != "" {
 			if errs := validation.IsDNS1123Subdomain(ref); len(errs) > 0 {
 				return fmt.Errorf("archive.credentialsSecretRef %q is invalid: %s", ref, strings.Join(errs, "; "))
+			}
+			if strings.HasPrefix(ref, naming.JobAuthSecretPrefix) {
+				return fmt.Errorf("archive.credentialsSecretRef %q cannot reference a managed job auth Secret", ref)
 			}
 		}
 		if src.Archive.StripComponents < 0 || src.Archive.StripComponents > 16 {
@@ -530,7 +596,8 @@ func validateBuildOptions(b *v1.ImageBuildOptions, pushSecretRef string) error {
 		if errs := validation.IsDNS1123Subdomain(s.SecretName); len(errs) > 0 {
 			return fmt.Errorf("build.secrets secretName %q is invalid: %s", s.SecretName, strings.Join(errs, "; "))
 		}
-		if s.SecretName == pushName || s.SecretName == naming.DefaultPushSecretName {
+		if s.SecretName == pushName || s.SecretName == naming.DefaultPushSecretName ||
+			strings.HasPrefix(s.SecretName, naming.JobAuthSecretPrefix) {
 			return fmt.Errorf("build.secrets cannot mount push Secret %q", s.SecretName)
 		}
 	}
@@ -584,6 +651,16 @@ func validateResourceCaps(spec v1.ImageBuildSpec, cfg Config) error {
 		}
 		if maxT := cfg.EffectiveMaxBuildTimeout(); spec.Timeout.Duration > maxT {
 			return fmt.Errorf("spec.timeout %s exceeds operator maximum %s", spec.Timeout.Duration, maxT)
+		}
+		if cfg.EffectivePushAuthMode() == PushAuthModeTokenExchange && cfg.TokenExchangeMaxTTL > 0 &&
+			strings.TrimSpace(spec.Destination.CredentialsSecretRef) == "" &&
+			strings.TrimSpace(spec.Destination.Registry) == "" &&
+			spec.Timeout.Duration > cfg.TokenExchangeMaxTTL {
+			return fmt.Errorf(
+				"spec.timeout %s exceeds token-exchange max TTL %s "+
+					"(reduce spec.timeout or set spec.destination.credentialsSecretRef)",
+				spec.Timeout.Duration, cfg.TokenExchangeMaxTTL,
+			)
 		}
 	}
 	if spec.Resources != nil {

@@ -1,4 +1,4 @@
-# Users of ImageBuild (and optional ImageRegistry). With
+# Users of ImageBuild and ImageBuildTemplate. With
 # rbac.aggregateToDefaultRoles the rules are added to the built-in edit/admin
 # and view ClusterRoles; additional custom aggregation labels can be supplied
 # via rbac.extraEditAggregationLabels / rbac.extraViewAggregationLabels.
@@ -36,27 +36,6 @@ rules:
   - imagebuildtemplates/status
   verbs:
   - get
-{{- $reg := .Values.registry | default dict }}
-{{- if $reg.enabled }}
-- apiGroups:
-  - imgbuild.scclabs.dev
-  resources:
-  - imageregistries
-  verbs:
-  - create
-  - delete
-  - get
-  - list
-  - patch
-  - update
-  - watch
-- apiGroups:
-  - imgbuild.scclabs.dev
-  resources:
-  - imageregistries/status
-  verbs:
-  - get
-{{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -87,23 +66,6 @@ rules:
   - imagebuildtemplates/status
   verbs:
   - get
-{{- $reg := .Values.registry | default dict }}
-{{- if $reg.enabled }}
-- apiGroups:
-  - imgbuild.scclabs.dev
-  resources:
-  - imageregistries
-  verbs:
-  - get
-  - list
-  - watch
-- apiGroups:
-  - imgbuild.scclabs.dev
-  resources:
-  - imageregistries/status
-  verbs:
-  - get
-{{- end }}
 ---
 # Bind it in a build namespace (<namespace>-build) to let users read the Jobs,
 # pods and logs of their builds without the registry Secrets there.

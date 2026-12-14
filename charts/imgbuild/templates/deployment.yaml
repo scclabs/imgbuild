@@ -35,12 +35,13 @@ spec:
       {{- end }}
     spec:
       {{- $metrics := .Values.metrics | default dict }}
-      {{- $reg := .Values.registry | default dict }}
-      {{- $harbor := $reg.harbor | default dict }}
+      {{- $pushAuthMode := .Values.config.pushAuthMode | default "build-namespace-secret" }}
+      {{- $tokenExchange := eq $pushAuthMode "token-exchange" }}
       serviceAccountName: {{ include "imgbuild.fullname" . }}
       enableServiceLinks: false
       securityContext:
         runAsNonRoot: true
+        fsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
       {{- with .Values.imagePullSecrets }}
@@ -57,20 +58,6 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
-            {{- $reg := .Values.registry | default dict }}
-            {{- $harbor := $reg.harbor | default dict }}
-            {{- if and $reg.enabled $harbor.existingSecret }}
-            - name: HARBOR_USERNAME
-              valueFrom:
-                secretKeyRef:
-                  name: {{ $harbor.existingSecret }}
-                  key: {{ $harbor.usernameKey | default "username" }}
-            - name: HARBOR_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: {{ $harbor.existingSecret }}
-                  key: {{ $harbor.passwordKey | default "password" }}
-            {{- end }}
           args:
             {{- $metrics := .Values.metrics | default dict }}
             {{- if $metrics.enabled }}
@@ -173,54 +160,19 @@ spec:
             - --build-denied-cidr={{ . }}
             {{- end }}
             {{- end }}
-            {{- $reg := .Values.registry | default dict }}
-            {{- if $reg.enabled }}
-            {{- $harbor := $reg.harbor | default dict }}
-            {{- $autoProv := $reg.autoProvision | default dict }}
-            - --enable-registry-controller=true
-            - --harbor-url={{ $harbor.url }}
-            {{- if $harbor.caSecret }}
-            - --harbor-ca-file=/etc/imgbuild/harbor-ca/{{ $harbor.caKey | default "ca.crt" }}
+            - --push-auth-mode={{ $pushAuthMode }}
+            {{- if $tokenExchange }}
+            {{- if .Values.config.systemPushCredentialsSecret }}
+            - --system-push-credentials-file=/etc/imgbuild/system-push/{{ .Values.config.systemPushCredentialsKey | default ".dockerconfigjson" }}
             {{- end }}
-            - --harbor-insecure={{ $harbor.insecure | default false }}
-            {{- if $harbor.allowInsecureHTTP }}
-            - --harbor-allow-insecure-http=true
+            {{- if .Values.config.tokenExchangeCASecret }}
+            - --token-exchange-ca-file=/etc/imgbuild/token-exchange-ca/{{ .Values.config.tokenExchangeCAKey | default "ca.crt" }}
             {{- end }}
-            {{- with $harbor.clusterName }}
-            - --harbor-cluster-name={{ . }}
+            {{- if hasKey .Values.config "tokenExchangePublicPrefix" }}
+            - --token-exchange-public-prefix={{ .Values.config.tokenExchangePublicPrefix }}
             {{- end }}
-            {{- with $harbor.projectPrefix }}
-            - --harbor-project-prefix={{ . }}
-            {{- end }}
-            {{- if hasKey $harbor "publicProject" }}
-            - --harbor-public-project={{ $harbor.publicProject }}
-            {{- end }}
-            {{- if and $harbor.storageQuotaBytes (ne (int64 $harbor.storageQuotaBytes) 0) }}
-            - --harbor-storage-quota-bytes={{ $harbor.storageQuotaBytes }}
-            {{- end }}
-            {{- with $harbor.robotTTL }}
-            - --harbor-robot-ttl={{ . }}
-            {{- end }}
-            {{- with $harbor.rotationGracePeriod }}
-            - --harbor-rotation-grace-period={{ . }}
-            {{- end }}
-            {{- if $harbor.rotationThreshold }}
-            - --harbor-rotation-threshold={{ $harbor.rotationThreshold }}
-            {{- end }}
-            {{- with $autoProv.selector }}
-            - --registry-auto-provision-selector={{ . }}
-            {{- end }}
-            {{- with $autoProv.pushSecret }}
-            - --registry-auto-provision-push-secret={{ . }}
-            {{- end }}
-            {{- range $reg.reservedNamespaces }}
-            - --registry-reserved-namespace={{ . }}
-            {{- end }}
-            {{- range $reg.reservedProjects }}
-            - --registry-reserved-project={{ . }}
-            {{- end }}
-            {{- if $reg.allowSameNamespacePush }}
-            - --registry-allow-same-namespace-push=true
+            {{- with .Values.config.tokenExchangeMaxTTL }}
+            - --token-exchange-max-ttl={{ . }}
             {{- end }}
             {{- end }}
             {{- with .Values.extraArgs }}
@@ -235,11 +187,18 @@ spec:
               containerPort: {{ $metrics.port | default 8080 }}
               protocol: TCP
             {{- end }}
-          {{- if and $reg.enabled $harbor.caSecret }}
+          {{- if and $tokenExchange (or .Values.config.systemPushCredentialsSecret .Values.config.tokenExchangeCASecret) }}
           volumeMounts:
-            - name: harbor-ca
-              mountPath: /etc/imgbuild/harbor-ca
+            {{- if .Values.config.systemPushCredentialsSecret }}
+            - name: system-push-credentials
+              mountPath: /etc/imgbuild/system-push
               readOnly: true
+            {{- end }}
+            {{- if .Values.config.tokenExchangeCASecret }}
+            - name: token-exchange-ca
+              mountPath: /etc/imgbuild/token-exchange-ca
+              readOnly: true
+            {{- end }}
           {{- end }}
           livenessProbe:
             httpGet:
@@ -261,12 +220,20 @@ spec:
             capabilities:
               drop:
                 - ALL
-      {{- if and $reg.enabled $harbor.caSecret }}
+      {{- if and $tokenExchange (or .Values.config.systemPushCredentialsSecret .Values.config.tokenExchangeCASecret) }}
       volumes:
-        - name: harbor-ca
+        {{- if .Values.config.systemPushCredentialsSecret }}
+        - name: system-push-credentials
           secret:
-            secretName: {{ $harbor.caSecret }}
+            secretName: {{ .Values.config.systemPushCredentialsSecret }}
             defaultMode: 0440
+        {{- end }}
+        {{- if .Values.config.tokenExchangeCASecret }}
+        - name: token-exchange-ca
+          secret:
+            secretName: {{ .Values.config.tokenExchangeCASecret }}
+            defaultMode: 0440
+        {{- end }}
       {{- end }}
       {{- with .Values.topologySpreadConstraints }}
       topologySpreadConstraints:

@@ -1,6 +1,6 @@
 # 架构与安全边界
 
-`imgbuild` 负责 `ImageBuild` CRD 编排与构建 Job 执行，并可选启用基于 Harbor v2 API 的 `ImageRegistry` 控制器（`--enable-registry-controller=true`），按命名空间自动编排 Harbor 项目与双槽位轮转的拉取/推送机器人凭据。
+`imgbuild` 专注于 `ImageBuild` / `ImageBuildTemplate` CRD 编排与零特权构建 Job 执行，不耦合具体仓库厂商（如 Harbor）的私有管理 API，支持静态 `<ns>-build` Secret 与标准 OCI Distribution v2 Bearer Token Exchange 两种推送鉴权模式。
 
 ## 构建流程
 
@@ -48,22 +48,19 @@
 
 ## 凭据
 
-- **推送 Secret**：
-  - 位于 `<ns>-build`，默认名为 `imgbuild-registry`，可用 `spec.destination.credentialsSecretRef` 改名。
-  - 构建开始前读取一次，只校验类型与键。
-  - 缺失时构建保持 `Pending`，并在 `status.message` 中说明所缺的 Secret。
-- **拉取 Secret**：`<ns>-build` 中带 `imgbuild.scclabs.dev/pull-secret=true` 标签的 `dockerconfigjson` Secret，以 `Optional` projected volume 只读挂载。`build` 通过 `--auth-dir` 读取拉取凭据；`push` 通过 `--pull-auth-dir` 仅在拉取未打包基础层时使用拉取凭据，并通过 `--auth-dir` 仅在推送目标镜像时使用推送凭据，两者物理隔离、互不混用。
-- 算子不缓存 Secret，也不复制或合并凭据，对 Secret 只有 `get`/`list` 权限。
+- **静态 Secret 模式（`--push-auth-mode=build-namespace-secret`，默认）**：
+  - 推送 Secret 位于 `<ns>-build`，默认名为 `imgbuild-registry`，可用 `spec.destination.credentialsSecretRef` 改名。构建开始前读取一次，只校验类型与键；算子不写任何 Secret，对 Secret 保持只读（`get`/`list`）。
+- **OCI Token Exchange 模式（`--push-auth-mode=token-exchange`）**：
+  - 控制器在自身发布命名空间只读挂载最小权限 System Robot（仅 `repository: pull, push`），该凭据永不离开系统命名空间、永不挂载进构建 Pod。
+  - 每次构建（以及多架构 `index` Job）启动前，控制器通过标准 OCI Distribution v2 `/v2/` 挑战与 Bearer Token 交换（强制 `pkg/netguard` IP 层校验且禁止重定向），仅对目标单仓库 `<prefix><ns>/<repo>` 换取短效推送 JWT，写入带 `Job` `OwnerReference` 的 `<ns>-build/imgbuild-job-<hash>-push`；若 Dockerfile 引用了同租户或公共前缀私有基础镜像，额外换取严格只读的 `<ns>-build/imgbuild-job-<hash>-pull`（严格禁止跨租户前缀）。
+  - Job 进入终态（含失败与 `retain-job=true`）或被取消/删除时，控制器立即删除对应临时 Token Secret。
+- **拉取 Secret**：`<ns>-build` 中带 `imgbuild.scclabs.dev/pull-secret=true` 标签的 `dockerconfigjson` Secret 始终以 `Optional` projected volume 只读挂载。`build` 通过 `--auth-dir` 读取拉取凭据；`push` 通过 `--pull-auth-dir` 仅在拉取未打包基础层时使用拉取凭据，并通过 `--auth-dir` 仅在推送目标镜像时使用推送凭据，两者物理隔离、互不混用。
 
 ## 控制面
 
-- **两层写操作守卫**：
-  - **构建层（`guardedClient`）**：`ImageBuildReconciler`、`ImageBuildTemplateReconciler` 与 `BuildNamespaceGCReconciler` 的所有写操作都经过 `guardedClient`，只允许写入名称以 `-build` 结尾的命名空间及其中的对象，以及非受保护命名空间中的 `ImageBuild`/`ImageBuildTemplate`。`kube-system`、`default`、算子所在命名空间等受保护命名空间一律拒绝。
-  - **仓库层（`registryGuardedClient`）**：当 `--enable-registry-controller=true` 时，`ImageRegistryReconciler` 与 `RegistryAutoProvisionReconciler` 的所有写操作经过独立的 `registryGuardedClient`，仅允许写入 `ImageRegistry` 对象、`*-build` 命名空间及其 `imgbuild-build` NetworkPolicy 和 `imgbuild-registry`/`imgbuild-registry-pull` Secret，以及非受保护业务命名空间中的 `imgbuild-registry-pull` Secret 与 `ServiceAccount/default`（仅 `Patch` `imagePullSecrets`）。其余所有写操作一律拒绝。
-- **可选 Harbor 仓库编排（`ImageRegistry`）**：
-  - 每个业务命名空间单例（`metadata.name == "default"`），自动创建 Harbor 项目、双槽位轮转拉取/推送机器人、并在默认 `pushSecret=BuildNamespace` 模式下准备 `<ns>-build`、写入推送 Secret `imgbuild-registry` 与带 `imgbuild.scclabs.dev/pull-secret=true` 标签的拉取 Secret `imgbuild-registry-pull`。
-  - 可选自动创建控制器 `RegistryAutoProvisionReconciler` 监听匹配 `--registry-auto-provision-selector` 或带 `imgbuild.scclabs.dev/registry=enabled` 标签的命名空间（排除受保护命名空间、`*-build` 及显式 `imgbuild.scclabs.dev/registry=disabled` 的命名空间），自动创建 `ImageRegistry/default`。
-  - 导出 Prometheus 指标 `imgbuild_registry_robot_expiry_timestamp_seconds` 与 `imgbuild_registry_rotation_failures_total`。
+- **写操作守卫（`guardedClient`）**：
+  - `ImageBuildReconciler`、`ImageBuildTemplateReconciler` 与 `BuildNamespaceGCReconciler` 的所有写操作都经过 `guardedClient`，只允许写入名称以 `-build` 结尾的命名空间及其中的对象，以及非受保护命名空间中的 `ImageBuild`/`ImageBuildTemplate`。`kube-system`、`default`、算子所在命名空间等受保护命名空间一律拒绝。
+  - 默认模式下 `guardedClient` 拒绝一切 `*corev1.Secret` 写操作；仅当 `--push-auth-mode=token-exchange` 时，允许对 `*-build` 命名空间内以 `imgbuild-job-` 开头且带 `app.kubernetes.io/managed-by=imgbuild`、`imgbuild.scclabs.dev/job-auth=true` 标签的临时 Token Secret 执行 `Create`/`Patch`/`Delete`，绝不允许写业务命名空间或任何其他 Secret。
 - **跨命名空间清理**：OwnerReference 不能跨命名空间，所以由 finalizer `imgbuild.scclabs.dev/finalizer` 在删除 `ImageBuild` 时清理 `<ns>-build` 中的 Job。
 - **命名空间回收**：`imgbuild-namespace-gc` 控制器监听命名空间元数据。业务命名空间被删除时，它删除由算子创建且标签匹配的 `<ns>-build`；删除前会先确认业务命名空间确实已不存在。
 - **规模**：
@@ -74,16 +71,16 @@
 
 ## RBAC 角色
 
-- `<fullname>`：算子自身的默认权限，由 `config/rbac/role.yaml` 生成（`registry.enabled=false` 时对 Secret 保持只读）。
+- `<fullname>`：算子自身的默认权限，由 `config/rbac/role.yaml` 生成（默认模式对 Secret 保持纯只读）。
   - `namespaces`：get、list、watch、create、patch、delete。
   - `jobs`：get、list、watch、create、delete。
   - `pods`：只读。
   - `secrets`：get、list。
   - `networkpolicies`：get、list、watch、create、patch。
-  - `imagebuilds` 及其 status：读写。
+  - `imagebuilds`、`imagebuildtemplates` 及其 status：读写。
   - `events`：写。
-- `<fullname>-registry`：仅当 Helm `registry.enabled=true` 时由 `templates/registry-rbac.yaml` 渲染，授予 `imageregistries`、`secrets`（CRUD）与 `serviceaccounts`（`get`、`patch`）。
-- `imgbuild-edit` / `imgbuild-view`：`ImageBuild`、`ImageBuildTemplate`（及 `registry.enabled=true` 时的 `ImageRegistry`）的读写和只读权限，默认聚合到内置 `admin`/`edit`/`view` 角色（`rbac.aggregateToDefaultRoles`），支持通过 `rbac.extraEditAggregationLabels` / `rbac.extraViewAggregationLabels` 扩展自定义聚合标签。
+- `<fullname>-token-exchange`：仅当 Helm `config.pushAuthMode=token-exchange` 时由 `templates/token-exchange-rbac.yaml` 渲染，授予 `secrets` 的 `create`、`patch`、`delete`（配合 `guardedClient` 严格限定为 `*-build` 下的 `imgbuild-job-*` 临时 Secret）。
+- `imgbuild-edit` / `imgbuild-view`：`ImageBuild`、`ImageBuildTemplate` 的读写和只读权限，默认聚合到内置 `admin`/`edit`/`view` 角色（`rbac.aggregateToDefaultRoles`），支持通过 `rbac.extraEditAggregationLabels` / `rbac.extraViewAggregationLabels` 扩展自定义聚合标签。
 - `imgbuild-build-view`：在 `<ns>-build` 中绑定给需要查看构建日志的用户，只读 `jobs`、`pods` 与 `pods/log`，不含 Secret。
 
 ## 相关文档

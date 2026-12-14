@@ -79,6 +79,9 @@ type ImageBuildReconciler struct {
 	Recorder events.EventRecorder
 	// Config is the registry and builder configuration the operator runs with.
 	Config imagebuild.Config
+	// TokenExchanger, when Config.PushAuthMode is token-exchange, mints
+	// short-lived per-Job OCI Bearer tokens using the controller-local System Robot.
+	TokenExchanger TokenExchanger
 	// NetworkPolicy, when set, is applied in every build namespace.
 	NetworkPolicy *NetworkPolicyConfig
 	// MaxConcurrentReconciles configures controller worker concurrency.
@@ -119,6 +122,9 @@ func (r *ImageBuildReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		}
 		// Jobs live in another namespace, so the finalizer deletes them.
 		if err := r.deleteAllBuildJobs(ctx, b.Name, bns); err != nil {
+			return ctrl.Result{}, err
+		}
+		if err := r.deleteBuildJobAuthSecrets(ctx, b.Name, bns); err != nil {
 			return ctrl.Result{}, err
 		}
 		return ctrl.Result{}, r.patchFinalizer(ctx, b, false)
@@ -175,6 +181,9 @@ func (r *ImageBuildReconciler) cancelBuild(ctx context.Context, b *v1.ImageBuild
 	if err := r.deleteAllBuildJobs(ctx, b.Name, bns); err != nil {
 		return err
 	}
+	if err := r.deleteBuildJobAuthSecrets(ctx, b.Name, bns); err != nil {
+		return err
+	}
 	now := metav1.Now()
 	b.Status.CompletionTime = &now
 	failBuildWithReason(b, "Cancelled", "build cancelled via annotation")
@@ -183,6 +192,11 @@ func (r *ImageBuildReconciler) cancelBuild(ctx context.Context, b *v1.ImageBuild
 
 func (r *ImageBuildReconciler) reconcileTerminal(ctx context.Context, b *v1.ImageBuild, bns string) (ctrl.Result, error) {
 	r.releaseConcurrencySlot(bns, b.Name)
+	// Always remove ephemeral per-Job Bearer token Secrets immediately upon terminal
+	// phase, even when the build failed or carries retain-job=true.
+	if err := r.deleteBuildJobAuthSecrets(ctx, b.Name, bns); err != nil {
+		return ctrl.Result{}, err
+	}
 	jobRes, err := r.collectJob(ctx, b, bns)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -345,21 +359,23 @@ func (r *ImageBuildReconciler) prepareBuildPrerequisites(
 	if err := r.ensureBuildNamespace(ctx, b.Namespace, bns); err != nil {
 		return "", nil, nil, err
 	}
-	pushName = strings.TrimSpace(b.Spec.Destination.CredentialsSecretRef)
-	if pushName == "" {
-		pushName = naming.DefaultPushSecretName
-	}
-	found, err := r.pushSecretReady(ctx, bns, pushName)
-	if err != nil {
-		return "", nil, nil, err
-	}
-	if !found {
-		msg := "waiting for the push Secret " + pushName + " of type " +
-			string(corev1.SecretTypeDockerConfigJson) + " in namespace " + bns
-		setBuildCondition(&b.Status.Conditions, b.Generation, v1.ConditionCredentialsReady,
-			metav1.ConditionFalse, "MissingPushSecret", msg)
-		res := waitBuild(b, msg)
-		return "", nil, &res, nil
+	if !r.usesTokenExchange(b) {
+		pushName = strings.TrimSpace(b.Spec.Destination.CredentialsSecretRef)
+		if pushName == "" {
+			pushName = naming.DefaultPushSecretName
+		}
+		found, err := r.pushSecretReady(ctx, bns, pushName)
+		if err != nil {
+			return "", nil, nil, err
+		}
+		if !found {
+			msg := "waiting for the push Secret " + pushName + " of type " +
+				string(corev1.SecretTypeDockerConfigJson) + " in namespace " + bns
+			setBuildCondition(&b.Status.Conditions, b.Generation, v1.ConditionCredentialsReady,
+				metav1.ConditionFalse, "MissingPushSecret", msg)
+			res := waitBuild(b, msg)
+			return "", nil, &res, nil
+		}
 	}
 	if srcSec := sourceCredentialsSecretRef(b.Spec.Source); srcSec != "" {
 		waitMsg, failMsg, serr := r.checkSourceSecret(ctx, bns, pushName, srcSec)
@@ -395,8 +411,10 @@ func (r *ImageBuildReconciler) prepareBuildPrerequisites(
 			return "", nil, &res, nil
 		}
 	}
-	setBuildCondition(&b.Status.Conditions, b.Generation, v1.ConditionCredentialsReady,
-		metav1.ConditionTrue, "Ready", "all required credentials are ready")
+	if !r.usesTokenExchange(b) {
+		setBuildCondition(&b.Status.Conditions, b.Generation, v1.ConditionCredentialsReady,
+			metav1.ConditionTrue, "Ready", "all required credentials are ready")
+	}
 
 	pulls, err = r.pullSecretNames(ctx, bns, pushName)
 	if err != nil {
@@ -416,17 +434,43 @@ func (r *ImageBuildReconciler) startBuild(ctx context.Context, b *v1.ImageBuild,
 	if waitRes != nil {
 		return *waitRes, nil
 	}
+	var ephPush, ephPull string
+	if r.usesTokenExchange(b) {
+		ephPush, ephPull, waitRes, err = r.prepareJobAuthSecrets(ctx, b, bns, b.Name, true)
+		if err != nil {
+			r.releaseConcurrencySlot(bns, b.Name)
+			return ctrl.Result{}, err
+		}
+		if waitRes != nil {
+			r.releaseConcurrencySlot(bns, b.Name)
+			return *waitRes, nil
+		}
+		pushName = ephPush
+		if ephPull != "" {
+			pulls = append(slices.Clone(pulls), ephPull)
+		}
+	}
 	opts.PushSecretName = pushName
 	opts.PullSecretNames = pulls
 	job, err := imagebuild.Job(opts)
 	if err != nil {
+		r.deleteJobAuthSecretsByNames(ctx, bns, ephPush, ephPull)
 		r.releaseConcurrencySlot(bns, b.Name)
 		failBuildWithReason(b, "RenderFailed", err.Error())
 		return ctrl.Result{}, nil
 	}
-	if err := r.Create(ctx, job); err != nil && !apierrors.IsAlreadyExists(err) {
-		r.releaseConcurrencySlot(bns, b.Name)
-		return ctrl.Result{}, err
+	if err := r.Create(ctx, job); err != nil {
+		if !apierrors.IsAlreadyExists(err) {
+			r.deleteJobAuthSecretsByNames(ctx, bns, ephPush, ephPull)
+			r.releaseConcurrencySlot(bns, b.Name)
+			return ctrl.Result{}, err
+		}
+		_ = r.Get(ctx, types.NamespacedName{Namespace: bns, Name: job.Name}, job)
+	}
+	if ephPush != "" || ephPull != "" {
+		if oerr := r.attachJobOwnerRef(ctx, b, bns, job, ephPush, ephPull); oerr != nil {
+			return ctrl.Result{}, oerr
+		}
 	}
 	b.Status.Phase = v1.ImageBuildPending
 	b.Status.Message = ""
@@ -460,7 +504,7 @@ func (r *ImageBuildReconciler) pushSecretReady(ctx context.Context, bns, name st
 }
 
 func (r *ImageBuildReconciler) checkSourceSecret(ctx context.Context, bns, pushName, name string) (waitMsg, failMsg string, err error) {
-	if name == pushName || name == naming.DefaultPushSecretName {
+	if name == pushName || name == naming.DefaultPushSecretName || strings.HasPrefix(name, naming.JobAuthSecretPrefix) {
 		return "", fmt.Sprintf("source credentials Secret %q cannot reference the push Secret", name), nil
 	}
 	s := &corev1.Secret{}
@@ -488,7 +532,8 @@ func (r *ImageBuildReconciler) checkBuildSecrets(
 	refs []v1.ImageBuildSecretRef,
 ) (waitMsg, failMsg string, err error) {
 	for _, ref := range refs {
-		if ref.SecretName == pushName || ref.SecretName == naming.DefaultPushSecretName {
+		if ref.SecretName == pushName || ref.SecretName == naming.DefaultPushSecretName ||
+			strings.HasPrefix(ref.SecretName, naming.JobAuthSecretPrefix) {
 			return "", fmt.Sprintf("build secret %q cannot reference the push Secret", ref.SecretName), nil
 		}
 		s := &corev1.Secret{}

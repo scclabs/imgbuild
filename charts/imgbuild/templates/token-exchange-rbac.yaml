@@ -1,0 +1,37 @@
+{{- if eq (.Values.config.pushAuthMode | default "build-namespace-secret") "token-exchange" }}
+# Rendered only when config.pushAuthMode=token-exchange.
+# Grants the controller write access strictly needed to manage ephemeral per-Job
+# OCI Bearer token Secrets (imgbuild-job-*) inside *-build namespaces.
+# In addition, the controller enforces a hard write guard refusing any Secret
+# outside *-build or without the imgbuild-job- prefix and managed labels.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "imgbuild.fullname" . }}-token-exchange
+  labels:
+    {{- include "imgbuild.labels" . | nindent 4 }}
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - create
+  - patch
+  - delete
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "imgbuild.fullname" . }}-token-exchange
+  labels:
+    {{- include "imgbuild.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "imgbuild.fullname" . }}-token-exchange
+subjects:
+- kind: ServiceAccount
+  name: {{ include "imgbuild.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+{{- end }}
