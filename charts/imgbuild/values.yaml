@@ -72,14 +72,14 @@ metrics:
 
 # The build configuration, passed to the manager as flags.
 config:
-  # Override the imgbuild-executor image with its tag. Empty uses
-  # executorImage.repository:(executorImage.tag|Chart.AppVersion).
-  executorImage: ""
   # Optional Pod RuntimeClassName for build pods (e.g. "gvisor" or "kata").
   runtimeClassName: ""
   # Registry the images are pushed to, as a domain with an optional path,
   # e.g. harbor.example.com. Empty makes every build fail with a message that says so.
   registry: ""
+  # Allow individual ImageBuilds to override config.registry via spec.destination.registry.
+  # Disabled by default in multi-tenant platforms to keep pushed images scoped to config.registry.
+  allowCustomDestinationRegistry: false
   # Optional prefix prepended to the namespace in the default repository path
   # <registry>/<prefix><namespace>/<repository>.
   defaultRepositoryPrefix: ""
@@ -108,6 +108,17 @@ config:
     memoryLimit: 4Gi
   # Size limit of each scratch volume of a build pod.
   buildStorageLimit: 10Gi
+  # Optional StorageClass for Generic Ephemeral scratch volumes (work and oci) instead of emptyDir.
+  buildScratchStorageClass: ""
+  # Optional /tmp emptyDir size limit (defaults to buildStorageLimit when empty).
+  buildTmpLimit: ""
+  # Memory limit of the push and copy containers.
+  pushMemoryLimit: 2Gi
+  # Compression format for newly built layers ("gzip" or "zstd").
+  layerCompression: gzip
+  # Optional build-time-only environment variables injected into RUN steps (never persisted to image ENV),
+  # e.g. PIP_INDEX_URL, DEBIAN_FRONTEND, HF_ENDPOINT.
+  buildRunEnv: {}
   # Optional ConfigMap name in each <ns>-build holding ca-certificates.crt.
   customCAConfigMapName: ""
   # Optional HTTP/HTTPS proxy settings for build containers (SSRF-guarded by netguard).
@@ -115,25 +126,28 @@ config:
     httpProxy: ""
     httpsProxy: ""
     noProxy: ""
-  # Optional list of allowed FROM base image prefixes (empty allows any registry).
+  # Optional list of allowed FROM / source.image prefixes (empty allows any registry).
   allowedBaseImagePrefixes: []
-  # How long a failed build Job is kept for its logs. Successful Jobs are
-  # deleted right away unless succeededJobTTL > 0.
+  # How long a failed build Job is kept for its logs.
   jobTTL: 1h
-  # How long a successful build Job is kept for its logs before deletion (0 deletes immediately).
-  succeededJobTTL: 0s
+  # How long a successful build Job is kept for log collectors to flush before deletion (0s deletes immediately).
+  succeededJobTTL: 5m
   # Optional TTL after which terminal ImageBuild CRs are deleted (0 disables).
   completedBuildTTL: 0s
   # Optional concurrency limits across cluster and per source namespace (0 disables).
   concurrency:
     maxBuilds: 0
     maxBuildsPerNamespace: 0
-  # Optional hard caps on per-build spec.timeout / spec.resources / spec.storageLimit overrides.
+  # Optional hard caps on per-build overrides and artifact/extraction sizes.
   limits:
     maxBuildTimeout: 4h
     maxBuildCPULimit: ""
     maxBuildMemoryLimit: ""
     maxBuildStorageLimit: ""
+    maxImageSize: 50Gi
+    maxLayerBytes: ""
+    maxFileBytes: ""
+    maxLayerEntries: 0
   # Optional PersistentVolumeClaim, in each build namespace, that caches base
   # image layers across builds.
   buildCacheClaimName: ""
@@ -172,7 +186,7 @@ config:
   # ImageBuild spec.timeout in token-exchange mode (empty disables).
   tokenExchangeMaxTTL: ""
 
-# RBAC for the users of ImageBuild and ImageBuildTemplate.
+# RBAC for the users of ImageBuild.
 rbac:
   # Aggregate ImageBuild access into the built-in edit and view ClusterRoles,
   # so whoever can edit or view a namespace can manage or read its ImageBuilds.

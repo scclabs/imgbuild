@@ -104,6 +104,7 @@ type ImageBuildReconciler struct {
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list
+// +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
@@ -308,10 +309,6 @@ func (r *ImageBuildReconciler) reconcileBuild(ctx context.Context, b *v1.ImageBu
 		Config:          r.Config,
 	}
 
-	if len(b.Spec.Platforms) > 1 {
-		return r.reconcileMultiArchBuild(ctx, b, bns, opts)
-	}
-
 	job := &batchv1.Job{}
 	err := r.Get(ctx, types.NamespacedName{Namespace: bns, Name: b.Name}, job)
 	switch {
@@ -378,7 +375,7 @@ func (r *ImageBuildReconciler) prepareBuildPrerequisites(
 		}
 	}
 	if srcSec := sourceCredentialsSecretRef(b.Spec.Source); srcSec != "" {
-		waitMsg, failMsg, serr := r.checkSourceSecret(ctx, bns, pushName, srcSec)
+		waitMsg, failMsg, serr := r.checkSourceSecret(ctx, bns, pushName, srcSec, b.Spec.Source.Image != nil)
 		if serr != nil {
 			return "", nil, nil, serr
 		}
@@ -452,6 +449,15 @@ func (r *ImageBuildReconciler) startBuild(ctx context.Context, b *v1.ImageBuild,
 	}
 	opts.PushSecretName = pushName
 	opts.PullSecretNames = pulls
+	if r.Config.CacheClaimName != "" && b.Spec.Source.Image == nil {
+		ready, cerr := r.cachePVCExists(ctx, bns, r.Config.CacheClaimName)
+		if cerr != nil {
+			r.deleteJobAuthSecretsByNames(ctx, bns, ephPush, ephPull)
+			r.releaseConcurrencySlot(bns, b.Name)
+			return ctrl.Result{}, cerr
+		}
+		opts.CachePVCReady = ready
+	}
 	job, err := imagebuild.Job(opts)
 	if err != nil {
 		r.deleteJobAuthSecretsByNames(ctx, bns, ephPush, ephPull)
@@ -487,7 +493,26 @@ func sourceCredentialsSecretRef(src v1.ImageBuildSource) string {
 	if src.Archive != nil {
 		return strings.TrimSpace(src.Archive.CredentialsSecretRef)
 	}
+	if src.Image != nil {
+		return strings.TrimSpace(src.Image.CredentialsSecretRef)
+	}
 	return ""
+}
+
+func (r *ImageBuildReconciler) cachePVCExists(ctx context.Context, bns, claimName string) (bool, error) {
+	if r.APIReader == nil || strings.TrimSpace(claimName) == "" {
+		return false, nil
+	}
+	pvc := &metav1.PartialObjectMetadata{}
+	pvc.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("PersistentVolumeClaim"))
+	err := r.APIReader.Get(ctx, types.NamespacedName{Namespace: bns, Name: claimName}, pvc)
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return pvc.DeletionTimestamp.IsZero(), nil
 }
 
 // pushSecretReady reports whether the named dockerconfigjson Secret is in the build namespace.
@@ -503,7 +528,11 @@ func (r *ImageBuildReconciler) pushSecretReady(ctx context.Context, bns, name st
 	return s.Type == corev1.SecretTypeDockerConfigJson && len(s.Data[corev1.DockerConfigJsonKey]) > 0, nil
 }
 
-func (r *ImageBuildReconciler) checkSourceSecret(ctx context.Context, bns, pushName, name string) (waitMsg, failMsg string, err error) {
+func (r *ImageBuildReconciler) checkSourceSecret(
+	ctx context.Context,
+	bns, pushName, name string,
+	expectDockerConfig bool,
+) (waitMsg, failMsg string, err error) {
 	if name == pushName || name == naming.DefaultPushSecretName || strings.HasPrefix(name, naming.JobAuthSecretPrefix) {
 		return "", fmt.Sprintf("source credentials Secret %q cannot reference the push Secret", name), nil
 	}
@@ -518,6 +547,13 @@ func (r *ImageBuildReconciler) checkSourceSecret(ctx context.Context, bns, pushN
 	if s.Labels[naming.LabelSourceSecret] != labelTrue {
 		return "", fmt.Sprintf("source credentials Secret %s in namespace %s must carry label %s=true",
 			name, bns, naming.LabelSourceSecret), nil
+	}
+	if expectDockerConfig {
+		if s.Type != corev1.SecretTypeDockerConfigJson || len(s.Data[corev1.DockerConfigJsonKey]) == 0 {
+			return "waiting for the source credentials Secret " + name + " of type " +
+				string(corev1.SecretTypeDockerConfigJson) + " in namespace " + bns, "", nil
+		}
+		return "", "", nil
 	}
 	if len(s.Data["password"]) == 0 && len(s.Data["token"]) == 0 {
 		return "waiting for the source credentials Secret " + name +
@@ -710,23 +746,33 @@ func (r *ImageBuildReconciler) observeBuild(ctx context.Context, b *v1.ImageBuil
 		}
 	}
 	if c := jobCondition(job, batchv1.JobComplete); c != nil || job.Status.Succeeded > 0 {
-		digest := ""
+		var result imagebuild.TerminationResult
+		mainContainer := imagebuild.ContainerPush
+		if b.Spec.Source.Image != nil {
+			mainContainer = imagebuild.ContainerCopy
+		}
 		if pod != nil {
-			t := containerTerminated(pod, imagebuild.ContainerPush)
+			t := containerTerminated(pod, mainContainer)
 			if t == nil && time.Since(completionRefTime(c, job, b)) < 10*digestWait {
 				// The pod status lags the Job status; wait briefly for the digest.
 				return ctrl.Result{RequeueAfter: digestWait}
 			}
 			if t != nil && t.ExitCode == 0 {
-				digest = imagebuild.ParseDigest(t.Message)
+				result = imagebuild.ParseTerminationResult(t.Message)
 			}
 			observePodStageMetrics(pod)
+			if durs := extractStageDurations(pod); len(durs) > 0 {
+				b.Status.StageDurations = durs
+			}
 		}
 		b.Status.Phase = v1.ImageBuildSucceeded
 		b.Status.Stage = v1.ImageBuildStageCompleted
 		b.Status.Message = ""
 		b.Status.Images = opts.Config.ImageRefsFor(b.Namespace, b.Spec.Destination)
-		b.Status.Digest = digest
+		b.Status.Digest = result.Digest
+		b.Status.SizeBytes = result.SizeBytes
+		b.Status.LayerCount = result.LayerCount
+		b.Status.Warnings = result.Warnings
 		b.Status.CompletionTime = job.Status.CompletionTime
 		setBuildCondition(&b.Status.Conditions, b.Generation, v1.ConditionReady,
 			metav1.ConditionTrue, "BuildSucceeded", "image built and pushed successfully")
@@ -740,6 +786,9 @@ func (r *ImageBuildReconciler) observeBuild(ctx context.Context, b *v1.ImageBuil
 		reason := reasonBuildFailed
 		if pod != nil {
 			observePodStageMetrics(pod)
+			if durs := extractStageDurations(pod); len(durs) > 0 {
+				b.Status.StageDurations = durs
+			}
 			if detail, failContainer := failureDetailWithContainer(pod); detail != "" {
 				msg += ", " + detail
 				reason = failureReasonForContainer(failContainer)
@@ -782,8 +831,8 @@ func deriveBuildStage(pod *corev1.Pod) v1.ImageBuildStage {
 			stage = v1.ImageBuildStageBuilding
 		case imagebuild.ContainerPush:
 			stage = v1.ImageBuildStagePushing
-		case imagebuild.ContainerIndex:
-			stage = v1.ImageBuildStageIndexing
+		case imagebuild.ContainerCopy:
+			stage = v1.ImageBuildStageCopying
 		default:
 			continue
 		}
@@ -819,6 +868,26 @@ func observePodStageMetrics(pod *corev1.Pod) {
 	}
 }
 
+func extractStageDurations(pod *corev1.Pod) map[string]string {
+	if pod == nil {
+		return nil
+	}
+	var out map[string]string
+	for _, s := range allStatuses(pod) {
+		t := s.State.Terminated
+		if t == nil || t.StartedAt.IsZero() || t.FinishedAt.IsZero() {
+			continue
+		}
+		if dur := t.FinishedAt.Sub(t.StartedAt.Time); dur >= 0 {
+			if out == nil {
+				out = map[string]string{}
+			}
+			out[s.Name] = dur.Round(time.Millisecond).String()
+		}
+	}
+	return out
+}
+
 func (r *ImageBuildReconciler) recordTerminalMetrics(b *v1.ImageBuild) {
 	reason := "Completed"
 	if c := meta.FindStatusCondition(b.Status.Conditions, v1.ConditionReady); c != nil && c.Reason != "" {
@@ -841,8 +910,8 @@ func failureReasonForContainer(container string) string {
 		return reasonBuildFailed
 	case imagebuild.ContainerPush:
 		return "PushFailed"
-	case imagebuild.ContainerIndex:
-		return "IndexFailed"
+	case imagebuild.ContainerCopy:
+		return "CopyFailed"
 	default:
 		return reasonBuildFailed
 	}

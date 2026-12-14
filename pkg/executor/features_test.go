@@ -18,16 +18,20 @@ package executor
 
 import (
 	"archive/tar"
+	"archive/zip"
 	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/pem"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -35,6 +39,8 @@ import (
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/google/go-containerregistry/pkg/v1/empty"
+	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/types"
 )
@@ -310,7 +316,7 @@ func TestRemoteLayerCacheAndPushIndexAndPruneCacheDir(t *testing.T) {
 		t.Fatalf("expected cache hit with 1 remote layer and 0 local layers, got %+v", res2)
 	}
 
-	// Build + Push for arm64, then assemble OCI Image Index.
+	// Seed a multi-arch OCI Image Index in the source repository, then test Copy (single-platform & preserve-all-platforms + size cap).
 	ociArm := t.TempDir()
 	roArm := regOpts
 	roArm.Platform = v1.Platform{OS: "linux", Architecture: "arm64"}
@@ -337,37 +343,62 @@ func TestRemoteLayerCacheAndPushIndexAndPruneCacheDir(t *testing.T) {
 		t.Fatalf("Push arm64: %v", err)
 	}
 
-	idxTerm := filepath.Join(t.TempDir(), "idx-term")
-	idxDigest, err := PushIndex(context.Background(), IndexOptions{
-		RegistryOptions: regOpts,
-		Manifests: []PlatformManifestRef{
-			{Platform: v1.Platform{OS: "linux", Architecture: "amd64"}, Reference: host + "/team/app@" + amd64Digest},
-			{Platform: v1.Platform{OS: "linux", Architecture: "arm64"}, Reference: host + "/team/app@" + arm64Digest},
-		},
-		Destinations:   []string{host + "/team/app:multi", host + "/team/app:latest"},
-		TerminationLog: idxTerm,
+	// Assemble a source multi-arch index directly in test registry to verify Copy(PreserveAllPlatforms).
+	amdRef, _ := name.ParseReference(host+"/team/app@"+amd64Digest, name.Insecure)
+	armRef, _ := name.ParseReference(host+"/team/app@"+arm64Digest, name.Insecure)
+	amdImg, err := remote.Image(amdRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	armImg, err := remote.Image(armRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcIdx := mutate.IndexMediaType(mutate.AppendManifests(empty.Index,
+		mutate.IndexAddendum{Add: amdImg, Descriptor: v1.Descriptor{Platform: &v1.Platform{OS: "linux", Architecture: "amd64"}}},
+		mutate.IndexAddendum{Add: armImg, Descriptor: v1.Descriptor{Platform: &v1.Platform{OS: "linux", Architecture: "arm64"}}},
+	), types.OCIImageIndex)
+	srcIdxRef, _ := name.ParseReference(host+"/ext/multi:v1", name.Insecure)
+	if err := remote.WriteIndex(srcIdxRef, srcIdx); err != nil {
+		t.Fatalf("seed source index: %v", err)
+	}
+	wantIdxDigest, _ := srcIdx.Digest()
+
+	// Copy preserving all platforms must preserve digest and copy all manifests.
+	copyTerm := filepath.Join(t.TempDir(), "copy-term")
+	copyRes, err := Copy(context.Background(), CopyOptions{
+		RegistryOptions:      regOpts,
+		Source:               host + "/ext/multi:v1",
+		Destinations:         []string{host + "/team/imported:v1", host + "/team/imported:latest"},
+		PreserveAllPlatforms: true,
+		TerminationLog:       copyTerm,
 	})
 	if err != nil {
-		t.Fatalf("PushIndex: %v", err)
+		t.Fatalf("Copy(PreserveAllPlatforms): %v", err)
 	}
-	ref, err := name.ParseReference(host+"/team/app:multi", name.Insecure)
+	if copyRes.Digest != wantIdxDigest.String() || copyRes.LayerCount != 2 || copyRes.SizeBytes <= 0 {
+		t.Fatalf("unexpected copy result: %+v (want digest %s)", copyRes, wantIdxDigest)
+	}
+	ref, err := name.ParseReference(host+"/team/imported:latest", name.Insecure)
 	if err != nil {
 		t.Fatal(err)
 	}
 	desc, err := remote.Get(ref)
 	if err != nil {
-		t.Fatalf("fetch pushed index: %v", err)
+		t.Fatalf("fetch copied index: %v", err)
 	}
-	if desc.MediaType != types.OCIImageIndex || desc.Digest.String() != idxDigest {
-		t.Fatalf("index mediaType=%s digest=%s want %s / %s", desc.MediaType, desc.Digest, types.OCIImageIndex, idxDigest)
+	if desc.MediaType != types.OCIImageIndex || desc.Digest != wantIdxDigest {
+		t.Fatalf("copied index mediaType=%s digest=%s want %s / %s", desc.MediaType, desc.Digest, types.OCIImageIndex, wantIdxDigest)
 	}
-	idx, err := desc.ImageIndex()
-	if err != nil {
-		t.Fatal(err)
-	}
-	im, err := idx.IndexManifest()
-	if err != nil || len(im.Manifests) != 2 {
-		t.Fatalf("expected 2 platform manifests in index, got %v (%v)", im, err)
+	// MaxImageBytes hard cap must block before push.
+	if _, err := Copy(context.Background(), CopyOptions{
+		RegistryOptions: regOpts,
+		Source:          host + "/team/app:amd64",
+		Destinations:    []string{host + "/team/too-big:v1"},
+		MaxImageBytes:   10,
+		TerminationLog:  filepath.Join(t.TempDir(), "copy-big-term"),
+	}); err == nil || !strings.Contains(err.Error(), "exceeds maximum allowed size") {
+		t.Fatalf("expected MaxImageBytes error, got: %v", err)
 	}
 
 	// Verify local cache LRU eviction removes oldest files first.
@@ -430,5 +461,304 @@ func TestRunMountSecretAndCacheExcludedFromImage(t *testing.T) {
 	}
 	if !strings.Contains(binds, ":/tmp/mycache") {
 		t.Fatalf("expected cache bind mount, got %v", runner.specs[0].ExtraBinds)
+	}
+}
+
+func TestZstdLayerCompressionAndMaxImageSizeAndWarnings(t *testing.T) {
+	regSrv := httptest.NewServer(registry.New())
+	defer regSrv.Close()
+	host := strings.TrimPrefix(regSrv.URL, "http://")
+
+	ctxDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ctxDir, "model.txt"), []byte(strings.Repeat("hello-zstd-", 1000)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	df := filepath.Join(ctxDir, "Dockerfile")
+	if err := os.WriteFile(df, []byte("FROM scratch\nCOPY model.txt /model.txt\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ociDir := t.TempDir()
+	regOpts := RegistryOptions{InsecureRegistries: []string{host}, AllowLoopback: true}
+	e, err := New(Options{
+		RegistryOptions:  regOpts,
+		ContextDir:       ctxDir,
+		DockerfilePath:   df,
+		OCILayout:        ociDir,
+		WorkDir:          t.TempDir(),
+		LayerCompression: LayerCompressionZstd,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Build(context.Background()); err != nil {
+		t.Fatalf("Build(zstd): %v", err)
+	}
+
+	// Enforce MaxImageBytes before push.
+	if _, err := Push(context.Background(), PushOptions{
+		RegistryOptions: regOpts,
+		OCILayout:       ociDir,
+		Destinations:    []string{host + "/team/zstd:too-big"},
+		MaxImageBytes:   32,
+		TerminationLog:  filepath.Join(t.TempDir(), "term-big"),
+	}); err == nil || !strings.Contains(err.Error(), "exceeds maximum allowed size") {
+		t.Fatalf("expected MaxImageBytes failure, got: %v", err)
+	}
+
+	termLog := filepath.Join(t.TempDir(), "term-zstd")
+	if _, err := Push(context.Background(), PushOptions{
+		RegistryOptions: regOpts,
+		OCILayout:       ociDir,
+		Destinations:    []string{host + "/team/zstd:v1"},
+		MaxImageBytes:   10 << 20,
+		TerminationLog:  termLog,
+	}); err != nil {
+		t.Fatalf("Push(zstd): %v", err)
+	}
+	ref, _ := name.ParseReference(host+"/team/zstd:v1", name.Insecure)
+	img, err := remote.Image(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mt, _ := img.MediaType()
+	m, _ := img.Manifest()
+	if mt != types.OCIManifestSchema1 || len(m.Layers) != 1 || m.Layers[0].MediaType != types.OCILayerZStd {
+		t.Fatalf("expected OCI manifest + zstd layer, got mt=%s layers=%+v", mt, m.Layers)
+	}
+	data, _ := os.ReadFile(termLog)
+	var tr TerminationResult
+	if err := json.Unmarshal(data, &tr); err != nil || tr.SizeBytes <= 0 || tr.LayerCount != 1 {
+		t.Fatalf("unexpected termination JSON: %s (%v)", string(data), err)
+	}
+
+	// Static NVIDIA driver warning: ignore /stubs/, warn outside /stubs/.
+	msStub := NewMetaStore()
+	msStub.Set("usr/local/cuda/lib64/stubs/libcuda.so", FileMeta{Type: tar.TypeReg})
+	if ws := detectImageWarnings(msStub); len(ws) != 0 {
+		t.Fatalf("stub libcuda.so must not trigger warning, got %v", ws)
+	}
+	msDriver := NewMetaStore()
+	msDriver.Set("usr/lib/x86_64-linux-gnu/libcuda.so.550.54", FileMeta{Type: tar.TypeReg})
+	if ws := detectImageWarnings(msDriver); len(ws) != 1 {
+		t.Fatalf("expected NVIDIA driver library warning, got %v", ws)
+	}
+}
+
+func TestPreserveBaseUserAndBuildRunEnv(t *testing.T) {
+	regSrv := httptest.NewServer(registry.New())
+	defer regSrv.Close()
+	host := strings.TrimPrefix(regSrv.URL, "http://")
+
+	// Seed a base image with USER 1000:1000 and stale parent provenance labels.
+	baseImg := empty.Image
+	cf, _ := baseImg.ConfigFile()
+	cf = cf.DeepCopy()
+	cf.Config.User = "1000:1000"
+	cf.Config.Labels = map[string]string{
+		"org.opencontainers.image.base.name": "stale-grandparent:v0",
+		"org.opencontainers.image.created":   "2020-01-01T00:00:00Z",
+	}
+	baseImg, err := mutate.ConfigFile(baseImg, cf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseRef, _ := name.ParseReference(host+"/base/jovyan:v1", name.Insecure)
+	if err := remote.Write(baseRef, baseImg); err != nil {
+		t.Fatal(err)
+	}
+
+	ctxDir := t.TempDir()
+	df := filepath.Join(ctxDir, "Dockerfile")
+	if err := os.WriteFile(df, []byte("FROM "+host+"/base/jovyan:v1\nUSER root\nRUN echo ok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	runner := &capturePRootRunner{}
+	ociDir := t.TempDir()
+	e, err := NewWithDeps(Options{
+		RegistryOptions: RegistryOptions{
+			InsecureRegistries: []string{host},
+			AllowLoopback:      true,
+		},
+		ContextDir:       ctxDir,
+		DockerfilePath:   df,
+		OCILayout:        ociDir,
+		WorkDir:          t.TempDir(),
+		PreserveBaseUser: true,
+		RunEnv: map[string]string{
+			"PIP_INDEX_URL": "https://pypi.internal/simple",
+			"DOCKER_CONFIG": "/should-be-blocked",
+		},
+	}, nil, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Build(context.Background()); err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if len(runner.specs) != 1 {
+		t.Fatalf("expected 1 PRoot run, got %d", len(runner.specs))
+	}
+	if !slices.Contains(runner.specs[0].Env, "PIP_INDEX_URL=https://pypi.internal/simple") {
+		t.Fatalf("RUN env missing PIP_INDEX_URL: %v", runner.specs[0].Env)
+	}
+	for _, kv := range runner.specs[0].Env {
+		if strings.HasPrefix(kv, "DOCKER_CONFIG=") {
+			t.Fatalf("blocked key DOCKER_CONFIG leaked into RUN env: %v", runner.specs[0].Env)
+		}
+	}
+
+	// Verify final image restored USER 1000:1000 and did NOT persist PIP_INDEX_URL into Config.Env.
+	img, err := loadLayout(context.Background(), ociDir, DefaultMaxLayoutBytes, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = img.Close() }()
+	outCF, err := img.ConfigFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if outCF.Config.User != "1000:1000" {
+		t.Fatalf("final Config.User = %q, want 1000:1000", outCF.Config.User)
+	}
+	if got := outCF.Config.Labels["org.opencontainers.image.base.name"]; got != host+"/base/jovyan:v1" {
+		t.Fatalf("org.opencontainers.image.base.name = %q, want refreshed parent %q", got, host+"/base/jovyan:v1")
+	}
+	if got := outCF.Config.Labels["org.opencontainers.image.created"]; got == "2020-01-01T00:00:00Z" || got == "" {
+		t.Fatalf("org.opencontainers.image.created was not refreshed: %q", got)
+	}
+	for _, kv := range outCF.Config.Env {
+		if strings.HasPrefix(kv, "PIP_INDEX_URL=") {
+			t.Fatalf("build-time RunEnv leaked into final image Config.Env: %v", outCF.Config.Env)
+		}
+	}
+}
+
+func TestFetchZipArchiveAndZipSlipProtection(t *testing.T) {
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	w, err := zw.Create("repo-main/Dockerfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = w.Write([]byte("FROM scratch\n"))
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	payload := buf.Bytes()
+	sum := sha256.Sum256(payload)
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	caFile := filepath.Join(t.TempDir(), "ca.pem")
+	_ = os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600)
+
+	dest := t.TempDir()
+	if err := FetchArchive(context.Background(), ArchiveOptions{
+		URL:             srv.URL + "/src.zip",
+		SHA256:          hex.EncodeToString(sum[:]),
+		Dest:            dest,
+		StripComponents: 1,
+		CAFile:          caFile,
+		AllowLoopback:   true,
+	}); err != nil {
+		t.Fatalf("FetchArchive(zip): %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(dest, "Dockerfile"))
+	if err != nil || string(got) != "FROM scratch\n" {
+		t.Fatalf("extracted zip Dockerfile = %q (%v)", string(got), err)
+	}
+
+	// Malicious zip with escaping symlink must be blocked.
+	var badBuf bytes.Buffer
+	bzw := zip.NewWriter(&badBuf)
+	hdr := &zip.FileHeader{Name: "escape"}
+	hdr.SetMode(os.ModeSymlink | 0o777)
+	bw, err := bzw.CreateHeader(hdr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = bw.Write([]byte("../../../etc/passwd"))
+	_ = bzw.Close()
+	badZipPath := filepath.Join(t.TempDir(), "bad.zip")
+	_ = os.WriteFile(badZipPath, badBuf.Bytes(), 0o600)
+	if err := extractArchiveFile(badZipPath, t.TempDir(), 0, DefaultLimits()); err == nil {
+		t.Fatal("expected escaping symlink in zip archive to be rejected")
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestBlobRetryTransport(t *testing.T) {
+	calls := 0
+	tr := &blobRetryTransport{
+		base: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			calls++
+			if calls < 3 {
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					ContentLength: 0,
+					Body:          io.NopCloser(strings.NewReader("")),
+				}, nil
+			}
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				ContentLength: 5,
+				Body:          io.NopCloser(strings.NewReader("hello")),
+			}, nil
+		}),
+		maxAttempts: 4,
+		baseDelay:   time.Millisecond,
+	}
+
+	req, _ := http.NewRequestWithContext(
+		context.Background(),
+		http.MethodGet,
+		"https://mirror.example/v2/proxy/docker.io/library/alpine/blobs/sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		nil,
+	)
+	resp, err := tr.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("RoundTrip: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if calls != 3 || string(body) != "hello" {
+		t.Fatalf("expected retry to succeed on 3rd attempt with body 'hello', got calls=%d body=%q", calls, string(body))
+	}
+
+	// Zero-byte blob digest must NOT be retried.
+	emptyCalls := 0
+	trEmpty := &blobRetryTransport{
+		base: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			emptyCalls++
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				ContentLength: 0,
+				Body:          io.NopCloser(strings.NewReader("")),
+			}, nil
+		}),
+		maxAttempts: 4,
+		baseDelay:   time.Millisecond,
+	}
+	emptyReq, _ := http.NewRequestWithContext(
+		context.Background(),
+		http.MethodGet,
+		"https://mirror.example/v2/repo/blobs/"+emptyBlobSHA256,
+		nil,
+	)
+	emptyResp, err := trEmpty.RoundTrip(emptyReq)
+	if err != nil {
+		t.Fatalf("RoundTrip(empty): %v", err)
+	}
+	_ = emptyResp.Body.Close()
+	if emptyCalls != 1 {
+		t.Fatalf("empty blob digest should not retry, got %d calls", emptyCalls)
 	}
 }

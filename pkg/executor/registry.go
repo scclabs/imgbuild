@@ -18,6 +18,7 @@ package executor
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"net"
@@ -27,6 +28,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
@@ -120,8 +122,8 @@ func NewRegistryClient(opts RegistryOptions) (*RegistryClient, error) {
 		policy:                 policy,
 		platform:               opts.Platform,
 		keychain:               kc,
-		secure:                 policy.Transport(false),
-		insecureT:              policy.Transport(true),
+		secure:                 newBlobRetryTransport(policy.Transport(false), opts.Logger),
+		insecureT:              newBlobRetryTransport(policy.Transport(true), opts.Logger),
 		logger:                 opts.Logger,
 		sources:                map[string]LayerSource{},
 		pullers:                map[bool]*remote.Puller{},
@@ -147,16 +149,91 @@ func (c *RegistryClient) isInsecure(registry string) bool {
 	return false
 }
 
+const (
+	// maxRegistryJobs bounds concurrent OCI blob transfers per executor process so
+	// large multi-core nodes do not overwhelm registry proxy caches or memory limits.
+	maxRegistryJobs = 4
+	// emptyBlobSHA256 is the digest of a zero-byte blob; any other sha256 blob
+	// returning HTTP 200 with Content-Length: 0 indicates a truncated proxy response.
+	emptyBlobSHA256 = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+)
+
+type blobRetryTransport struct {
+	base        http.RoundTripper
+	logger      func(format string, args ...any)
+	maxAttempts int
+	baseDelay   time.Duration
+}
+
+func newBlobRetryTransport(base http.RoundTripper, logger func(format string, args ...any)) http.RoundTripper {
+	return &blobRetryTransport{
+		base:        base,
+		logger:      logger,
+		maxAttempts: 4,
+		baseDelay:   time.Second,
+	}
+}
+
+func isNonEmptySHA256BlobPath(p string) bool {
+	idx := strings.LastIndex(p, "/blobs/sha256:")
+	if idx < 0 {
+		return false
+	}
+	digest := strings.ToLower(p[idx+len("/blobs/"):])
+	return digest != emptyBlobSHA256
+}
+
+func (t *blobRetryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method != http.MethodGet || req.URL == nil || !isNonEmptySHA256BlobPath(req.URL.Path) {
+		return t.base.RoundTrip(req)
+	}
+	attempts := max(t.maxAttempts, 1)
+	delay := t.baseDelay
+	if delay <= 0 {
+		delay = time.Second
+	}
+	var resp *http.Response
+	var err error
+	for attempt := 1; attempt <= attempts; attempt++ {
+		reqCopy := req
+		if attempt > 1 {
+			reqCopy = req.Clone(req.Context())
+		}
+		resp, err = t.base.RoundTrip(reqCopy)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode != http.StatusOK || resp.ContentLength != 0 || attempt == attempts {
+			return resp, nil
+		}
+		_ = resp.Body.Close()
+		if t.logger != nil {
+			t.logger("Registry returned empty 200 blob response, retrying host=%s path=%s attempt=%d/%d",
+				req.URL.Host, req.URL.Path, attempt, attempts)
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-req.Context().Done():
+			timer.Stop()
+			return nil, req.Context().Err()
+		case <-timer.C:
+		}
+		delay *= 2
+	}
+	return resp, err
+}
+
 func (c *RegistryClient) options(ctx context.Context, insecure bool) []remote.Option {
 	tr := c.secure
 	if insecure {
 		tr = c.insecureT
 	}
+	jobs := min(max(runtime.GOMAXPROCS(0), 1), maxRegistryJobs)
 	return []remote.Option{
 		remote.WithContext(ctx),
 		remote.WithAuthFromKeychain(c.keychain),
 		remote.WithTransport(tr),
-		remote.WithJobs(runtime.GOMAXPROCS(0)),
+		remote.WithJobs(jobs),
 	}
 }
 
@@ -406,8 +483,64 @@ func containsRepo(list []name.Repository, r name.Repository) bool {
 	return false
 }
 
-// WriteTerminationLog writes "<digest>\n" to terminationLogPath when non-empty.
-func WriteTerminationLog(terminationLogPath, digest string) error {
+// FetchDescriptor fetches the remote descriptor (image or image index) for rawRef,
+// trying any configured pull-only mirror first and falling back to upstream.
+func (c *RegistryClient) FetchDescriptor(ctx context.Context, rawRef string) (*remote.Descriptor, error) {
+	origRef, insecure, err := c.parseReference(rawRef)
+	if err != nil {
+		return nil, fmt.Errorf("parse image reference %q: %w", rawRef, err)
+	}
+	regHost := strings.ToLower(origRef.Context().RegistryStr())
+	if mirrorSpec, ok := c.mirrors[regHost]; ok {
+		if desc, merr := c.fetchDescriptorFromMirror(ctx, origRef, mirrorSpec); merr == nil {
+			return desc, nil
+		} else {
+			c.logger("Mirror fetch failed, falling back to upstream registry image=%s mirror=%s err=%v",
+				origRef.Name(), mirrorSpec, merr)
+		}
+	}
+	desc, err := remote.Get(origRef, c.options(ctx, insecure)...)
+	if err != nil {
+		return nil, fmt.Errorf("fetch image descriptor %q: %w", rawRef, err)
+	}
+	return desc, nil
+}
+
+func (c *RegistryClient) fetchDescriptorFromMirror(
+	ctx context.Context,
+	origRef name.Reference,
+	mirrorSpec string,
+) (*remote.Descriptor, error) {
+	cleanMirror := mirrorSpec
+	var insecure bool
+	switch {
+	case strings.HasPrefix(mirrorSpec, "http://"):
+		cleanMirror, insecure = strings.TrimPrefix(mirrorSpec, "http://"), true
+	case strings.HasPrefix(mirrorSpec, "https://"):
+		cleanMirror = strings.TrimPrefix(mirrorSpec, "https://")
+	default:
+		insecure = c.isInsecure(mirrorHost(mirrorSpec))
+	}
+	cleanMirror = strings.TrimRight(cleanMirror, "/")
+	if cleanMirror == "" {
+		return nil, fmt.Errorf("empty mirror host in %q", mirrorSpec)
+	}
+	refStr := buildMirrorRef(cleanMirror, origRef)
+	var ref name.Reference
+	var err error
+	if insecure {
+		ref, err = name.ParseReference(refStr, name.Insecure)
+	} else {
+		ref, err = name.ParseReference(refStr)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return remote.Get(ref, c.options(ctx, insecure)...)
+}
+
+// WriteTerminationLog writes "<text>\n" to terminationLogPath when non-empty.
+func WriteTerminationLog(terminationLogPath, text string) error {
 	trimmed := strings.TrimSpace(terminationLogPath)
 	if trimmed == "" {
 		return nil
@@ -418,8 +551,29 @@ func WriteTerminationLog(terminationLogPath, digest string) error {
 			return fmt.Errorf("create termination log dir %q: %w", dir, err)
 		}
 	}
-	if err := os.WriteFile(trimmed, []byte(digest+"\n"), defaultRegPerm); err != nil {
+	if err := os.WriteFile(trimmed, []byte(text+"\n"), defaultRegPerm); err != nil {
 		return fmt.Errorf("write termination log %q: %w", trimmed, err)
 	}
 	return nil
+}
+
+// WriteTerminationResult writes a structured JSON TerminationResult to terminationLogPath.
+// Warnings are trimmed if needed so the payload always fits inside the 4 KiB Kubernetes limit.
+func WriteTerminationResult(terminationLogPath string, res TerminationResult) error {
+	if strings.TrimSpace(terminationLogPath) == "" {
+		return nil
+	}
+	const maxTerminationBytes = 3800
+	data, err := json.Marshal(res)
+	if err != nil {
+		return fmt.Errorf("marshal termination result: %w", err)
+	}
+	for len(data) > maxTerminationBytes && len(res.Warnings) > 0 {
+		res.Warnings = res.Warnings[:len(res.Warnings)-1]
+		data, err = json.Marshal(res)
+		if err != nil {
+			return fmt.Errorf("marshal termination result: %w", err)
+		}
+	}
+	return WriteTerminationLog(terminationLogPath, string(data))
 }

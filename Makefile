@@ -47,8 +47,7 @@ help: ## Display this help.
 .PHONY: manifests
 manifests: controller-gen ## Generate the ClusterRole and CustomResourceDefinitions, and sync them into the Helm chart.
 	"$(CONTROLLER_GEN)" rbac:roleName=manager-role crd paths="./..." output:crd:artifacts:config=config/crd/bases
-	{ cat config/crd/bases/imgbuild.scclabs.dev_imagebuilds.yaml; \
-	  cat config/crd/bases/imgbuild.scclabs.dev_imagebuildtemplates.yaml; } > charts/imgbuild/templates/crd.yaml
+	cp config/crd/bases/imgbuild.scclabs.dev_imagebuilds.yaml charts/imgbuild/templates/crd.yaml
 	{ printf '%s\n' '# Generated from config/rbac/role.yaml by make manifests. Do not edit.' \
 		'apiVersion: rbac.authorization.k8s.io/v1' 'kind: ClusterRole' 'metadata:' \
 		'  name: {{ include "imgbuild.fullname" . }}' '  labels:' \
@@ -170,7 +169,7 @@ HELM_NAMESPACE ?= imgbuild-system
 deploy: manifests ## Deploy the operator with the Helm chart. Set IMG, EXECUTOR_IMG and HELM_ARGS.
 	$(HELM) upgrade --install $(HELM_RELEASE) $(CHART_DIR) --namespace $(HELM_NAMESPACE) --create-namespace \
 		--set image.repository=$(firstword $(subst :, ,$(IMG))) --set image.tag=$(lastword $(subst :, ,$(IMG))) \
-		--set config.executorImage=$(EXECUTOR_IMG) $(HELM_ARGS)
+		--set executorImage.repository=$(firstword $(subst :, ,$(EXECUTOR_IMG))) --set executorImage.tag=$(lastword $(subst :, ,$(EXECUTOR_IMG))) $(HELM_ARGS)
 
 .PHONY: undeploy
 undeploy: ## Uninstall the Helm release of the operator.

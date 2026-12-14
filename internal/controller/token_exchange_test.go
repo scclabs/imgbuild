@@ -316,9 +316,10 @@ func TestImageBuildTokenExchangeDeniedAndCustomRegistryFallback(t *testing.T) {
 		APIReader:      rawClient,
 		TokenExchanger: ex,
 		Config: imagebuild.Config{
-			Registry:            "cr.example.com",
-			PushAuthMode:        imagebuild.PushAuthModeTokenExchange,
-			TokenExchangeMaxTTL: time.Hour,
+			Registry:                       "cr.example.com",
+			AllowCustomDestinationRegistry: true,
+			PushAuthMode:                   imagebuild.PushAuthModeTokenExchange,
+			TokenExchangeMaxTTL:            time.Hour,
 		},
 	}
 
@@ -368,17 +369,18 @@ func TestImageBuildTokenExchangeDeniedAndCustomRegistryFallback(t *testing.T) {
 	}
 }
 
-func TestImageBuildTokenExchangeMultiArchMintsFreshIndexToken(t *testing.T) {
+func TestImageBuildTokenExchangeExternalImageImportWithMirror(t *testing.T) {
 	ctx := context.Background()
 	scheme := testScheme(t)
 	build := &v1.ImageBuild{
-		ObjectMeta: metav1.ObjectMeta{Name: "multi", Namespace: "team-a"},
+		ObjectMeta: metav1.ObjectMeta{Name: "import-alpine", Namespace: "team-a"},
 		Spec: v1.ImageBuildSpec{
-			Source:    v1.ImageBuildSource{Dockerfile: "FROM alpine:3.20"},
-			Platforms: []v1.ImageBuildPlatform{"linux/amd64", "linux/arm64"},
+			Source: v1.ImageBuildSource{
+				Image: &v1.ImageSource{Ref: "alpine:3.20"},
+			},
 			Destination: v1.ImageBuildDestination{
-				Repository: "app",
-				Tags:       []v1.ImageBuildTag{"v1"},
+				Repository: "mirrors/alpine",
+				Tags:       []v1.ImageBuildTag{"3.20"},
 			},
 		},
 	}
@@ -400,64 +402,56 @@ func TestImageBuildTokenExchangeMultiArchMintsFreshIndexToken(t *testing.T) {
 		APIReader:      rawClient,
 		TokenExchanger: ex,
 		Config: imagebuild.Config{
-			Registry:     "cr.example.com",
-			PushAuthMode: imagebuild.PushAuthModeTokenExchange,
+			Registry:                  "cr.example.com",
+			PushAuthMode:              imagebuild.PushAuthModeTokenExchange,
+			TokenExchangePublicPrefix: "public/,proxy/",
+			RegistryMirrors:           map[string]string{"docker.io": "cr.example.com/proxy/docker.io"},
 		},
 	}
-	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "team-a", Name: "multi"}}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "team-a", Name: "import-alpine"}}
 	if _, err := rec.Reconcile(ctx, req); err != nil {
-		t.Fatalf("Reconcile start multi-arch: %v", err)
+		t.Fatalf("Reconcile start import: %v", err)
 	}
+	// Expect 2 token exchanges: push token (target + mirrored pull) and read-only pull token (proxy/docker.io/library/alpine).
 	if len(ex.calls) != 2 {
-		t.Fatalf("expected 2 token exchanges (one per platform), got %d", len(ex.calls))
+		t.Fatalf("expected 2 token exchanges (push + pull), got %d: %+v", len(ex.calls), ex.calls)
 	}
-
-	// Simulate both platform Jobs completing with manifest digests.
-	for _, plat := range []string{"linux/amd64", "linux/arm64"} {
-		jn := imagebuild.PlatformJobName("multi", plat)
-		j := &batchv1.Job{}
-		if err := rawClient.Get(ctx, types.NamespacedName{Namespace: "team-a-build", Name: jn}, j); err != nil {
-			t.Fatalf("missing platform job %s: %v", jn, err)
-		}
-		j.Status.Succeeded = 1
-		j.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
-		if err := rawClient.Status().Update(ctx, j); err != nil {
-			t.Fatal(err)
-		}
-		pod := &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      jn + "-pod",
-				Namespace: "team-a-build",
-				Labels:    map[string]string{naming.LabelImageBuild: "multi", "job-name": jn},
-			},
-			Status: corev1.PodStatus{
-				ContainerStatuses: []corev1.ContainerStatus{{
-					Name:  imagebuild.ContainerPush,
-					State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0, Message: testDigest}},
-				}},
-			},
-		}
-		if err := rawClient.Create(ctx, pod); err != nil {
-			t.Fatal(err)
-		}
+	if len(ex.calls[1]) != 1 || ex.calls[1][0].Repository != "proxy/docker.io/library/alpine" {
+		t.Fatalf("expected read-only pull token for mirrored source image, got %+v", ex.calls[1])
 	}
-
+	j := &batchv1.Job{}
+	if err := rawClient.Get(ctx, types.NamespacedName{Namespace: "team-a-build", Name: "import-alpine"}, j); err != nil {
+		t.Fatalf("missing copy Job: %v", err)
+	}
+	// Simulate completion and verify ephemeral Secrets are deleted immediately.
+	j.Status.Succeeded = 1
+	j.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
+	if err := rawClient.Status().Update(ctx, j); err != nil {
+		t.Fatal(err)
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "import-alpine-pod",
+			Namespace: "team-a-build",
+			Labels:    map[string]string{naming.LabelImageBuild: "import-alpine", "job-name": "import-alpine"},
+		},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name:  imagebuild.ContainerCopy,
+				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0, Message: testDigest}},
+			}},
+		},
+	}
+	if err := rawClient.Create(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := rec.Reconcile(ctx, req); err != nil {
-		t.Fatalf("Reconcile index creation: %v", err)
+		t.Fatalf("Reconcile finish: %v", err)
 	}
-	// Expect a 3rd fresh token minted for the index Job!
-	if len(ex.calls) != 3 {
-		t.Fatalf("expected 3rd fresh token for index Job, got %d calls", len(ex.calls))
-	}
-	idxJob := &batchv1.Job{}
-	if err := rawClient.Get(ctx, types.NamespacedName{Namespace: "team-a-build", Name: imagebuild.IndexJobName("multi")}, idxJob); err != nil {
-		t.Fatalf("expected index Job created: %v", err)
-	}
-	// Platform ephemeral Secrets should already be cleaned up while index Secret exists.
-	for _, plat := range []string{"linux/amd64", "linux/arm64"} {
-		ps := ephemeralAuthSecretName(imagebuild.PlatformJobName("multi", plat), "push")
-		if err := rawClient.Get(ctx, types.NamespacedName{Namespace: "team-a-build", Name: ps}, &corev1.Secret{}); !apierrors.IsNotFound(err) {
-			t.Fatalf("expected platform ephemeral Secret %s deleted, err=%v", ps, err)
+	for _, kind := range []string{"push", "pull"} {
+		secName := ephemeralAuthSecretName("import-alpine", kind)
+		if err := rawClient.Get(ctx, types.NamespacedName{Namespace: "team-a-build", Name: secName}, &corev1.Secret{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected ephemeral %s Secret %s deleted, err=%v", kind, secName, err)
 		}
 	}
 }

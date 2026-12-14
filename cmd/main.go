@@ -73,10 +73,14 @@ func (l *stringList) Set(v string) error {
 // managerFlags are the flags of the manager that configure the builds.
 type managerFlags struct {
 	executorImage, runtimeClassName, registry, repositoryPrefix string
+	allowCustomDestinationRegistry                              bool
 	registryInsecure                                            bool
 	registryMirrors, allowedHosts, allowedCIDRs, nodeSelector   stringList
 	tolerations                                                 string
 	cpuRequest, memoryRequest, cpuLimit, memoryLimit, storage   string
+	scratchStorageClass, tmpLimit, pushMemoryLimit              string
+	layerCompression                                            string
+	buildRunEnv                                                 stringList
 	customCAConfigMap                                           string
 	httpProxy, httpsProxy, noProxy                              string
 	allowedBaseImagePrefixes                                    stringList
@@ -87,6 +91,8 @@ type managerFlags struct {
 	maxConcurrentBuildsPerNamespace                             int
 	maxBuildTimeout                                             time.Duration
 	maxBuildCPULimit, maxBuildMemoryLimit, maxBuildStorageLimit string
+	maxImageSize, maxLayerBytes, maxFileBytes                   string
+	maxLayerEntries                                             int
 	cacheClaimName                                              string
 	cacheMaxBytes                                               int64
 	networkPolicy                                               bool
@@ -111,6 +117,8 @@ func bindManagerFlags(fs *flag.FlagSet, f *managerFlags) {
 		"Optional Pod RuntimeClassName for build Pods (e.g. gvisor or kata).")
 	fs.StringVar(&f.registry, "registry", "",
 		"The registry, as a domain with an optional path, the builds push to. Builds fail without it.")
+	fs.BoolVar(&f.allowCustomDestinationRegistry, "allow-custom-destination-registry", false,
+		"Allow ImageBuild spec.destination.registry to override --registry (disabled by default in multi-tenant mode).")
 	fs.StringVar(&f.repositoryPrefix, "default-repository-prefix", "",
 		"Optional prefix prepended to the namespace in the default repository path "+
 			"<registry>/<prefix><namespace>/<repository>.")
@@ -131,6 +139,16 @@ func bindManagerFlags(fs *flag.FlagSet, f *managerFlags) {
 	fs.StringVar(&f.memoryLimit, "build-memory-limit", "4Gi", "The memory limit of the build container. Empty for none.")
 	fs.StringVar(&f.storage, "build-storage-limit", "10Gi",
 		"The size limit of each scratch volume of a build pod (source, root file system, OCI layout). Empty for none.")
+	fs.StringVar(&f.scratchStorageClass, "build-scratch-storage-class", "",
+		"Optional StorageClass for Kubernetes Generic Ephemeral scratch volumes (work and oci) instead of emptyDir.")
+	fs.StringVar(&f.tmpLimit, "build-tmp-limit", "",
+		"Optional /tmp emptyDir size limit for build pods (defaults to --build-storage-limit when empty).")
+	fs.StringVar(&f.pushMemoryLimit, "push-memory-limit", "2Gi",
+		"The memory limit of the push and copy containers.")
+	fs.StringVar(&f.layerCompression, "layer-compression", imagebuild.LayerCompressionGzip,
+		"Compression format for newly built layers: gzip or zstd.")
+	fs.Var(&f.buildRunEnv, "build-run-env",
+		"Build-time-only environment variable injected into RUN steps as K=V (never written to image ENV). Can be repeated.")
 	fs.StringVar(&f.customCAConfigMap, "custom-ca-configmap", "",
 		"Optional ConfigMap in each <ns>-build holding ca-certificates.crt mounted read-only into build pods.")
 	fs.StringVar(&f.httpProxy, "http-proxy", "", "Optional HTTP proxy URL for builds.")
@@ -156,6 +174,14 @@ func bindManagerFlags(fs *flag.FlagSet, f *managerFlags) {
 		"Optional upper bound for per-build spec.resources memory requests/limits.")
 	fs.StringVar(&f.maxBuildStorageLimit, "max-build-storage-limit", "",
 		"Optional upper bound for per-build spec.storageLimit overrides.")
+	fs.StringVar(&f.maxImageSize, "max-image-size", "50Gi",
+		"Optional maximum total compressed size of a pushed or imported image (empty disables).")
+	fs.StringVar(&f.maxLayerBytes, "max-layer-bytes", "",
+		"Optional override for maximum bytes extracted from one layer or archive.")
+	fs.StringVar(&f.maxFileBytes, "max-file-bytes", "",
+		"Optional override for maximum size of one extracted file.")
+	fs.IntVar(&f.maxLayerEntries, "max-layer-entries", 0,
+		"Optional override for maximum entries extracted from one layer or archive (0 uses executor default).")
 	fs.StringVar(&f.cacheClaimName, "build-cache-claim-name", "",
 		"Optional PersistentVolumeClaim, in each build namespace, that caches base image layers across builds.")
 	fs.Int64Var(&f.cacheMaxBytes, "build-cache-max-bytes", 0,
@@ -209,11 +235,14 @@ func (f *managerFlags) buildConfig() (imagebuild.Config, error) {
 		ExecutorImage:                   f.executorImage,
 		RuntimeClassName:                f.runtimeClassName,
 		Registry:                        f.registry,
+		AllowCustomDestinationRegistry:  f.allowCustomDestinationRegistry,
 		RepositoryPrefix:                f.repositoryPrefix,
 		RegistryInsecure:                f.registryInsecure,
 		RegistryMirrors:                 map[string]string{},
 		AllowedHosts:                    f.allowedHosts,
 		AllowedCIDRs:                    f.allowedCIDRs,
+		ScratchStorageClass:             f.scratchStorageClass,
+		LayerCompression:                f.layerCompression,
 		CustomCAConfigMapName:           f.customCAConfigMap,
 		HTTPProxy:                       f.httpProxy,
 		HTTPSProxy:                      f.httpsProxy,
@@ -225,6 +254,7 @@ func (f *managerFlags) buildConfig() (imagebuild.Config, error) {
 		MaxConcurrentBuilds:             f.maxConcurrentBuilds,
 		MaxConcurrentBuildsPerNamespace: f.maxConcurrentBuildsPerNamespace,
 		MaxBuildTimeout:                 f.maxBuildTimeout,
+		MaxLayerEntries:                 f.maxLayerEntries,
 		CacheClaimName:                  f.cacheClaimName,
 		CacheMaxBytes:                   f.cacheMaxBytes,
 		PushAuthMode:                    f.pushAuthMode,
@@ -234,6 +264,17 @@ func (f *managerFlags) buildConfig() (imagebuild.Config, error) {
 			Requests: corev1.ResourceList{},
 			Limits:   corev1.ResourceList{},
 		},
+	}
+	for _, kv := range f.buildRunEnv {
+		k, v, ok := strings.Cut(kv, "=")
+		k = strings.TrimSpace(k)
+		if !ok || k == "" {
+			return c, fmt.Errorf("--build-run-env %q is not <key>=<value>", kv)
+		}
+		if c.BuildRunEnv == nil {
+			c.BuildRunEnv = map[string]string{}
+		}
+		c.BuildRunEnv[k] = v
 	}
 	for _, m := range f.registryMirrors {
 		host, mirror, ok := strings.Cut(m, "=")
@@ -280,6 +321,12 @@ func (f *managerFlags) buildConfig() (imagebuild.Config, error) {
 		return c, err
 	}
 	c.StorageLimit = storage
+	if c.TmpLimit, err = parseQuantity("build-tmp-limit", f.tmpLimit); err != nil {
+		return c, err
+	}
+	if c.PushMemoryLimit, err = parseQuantity("push-memory-limit", f.pushMemoryLimit); err != nil {
+		return c, err
+	}
 	if c.MaxBuildCPULimit, err = parseQuantity("max-build-cpu-limit", f.maxBuildCPULimit); err != nil {
 		return c, err
 	}
@@ -287,6 +334,15 @@ func (f *managerFlags) buildConfig() (imagebuild.Config, error) {
 		return c, err
 	}
 	if c.MaxBuildStorageLimit, err = parseQuantity("max-build-storage-limit", f.maxBuildStorageLimit); err != nil {
+		return c, err
+	}
+	if c.MaxImageSize, err = parseQuantity("max-image-size", f.maxImageSize); err != nil {
+		return c, err
+	}
+	if c.MaxLayerBytes, err = parseQuantity("max-layer-bytes", f.maxLayerBytes); err != nil {
+		return c, err
+	}
+	if c.MaxFileBytes, err = parseQuantity("max-file-bytes", f.maxFileBytes); err != nil {
 		return c, err
 	}
 	return c, c.Validate()
@@ -478,16 +534,6 @@ func main() {
 		ShardTotal: mf.shardTotal,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "imgbuild-namespace-gc")
-		os.Exit(1)
-	}
-	if err := (&controller.ImageBuildTemplateReconciler{
-		Client:     guarded,
-		Scheme:     mgr.GetScheme(),
-		Recorder:   mgr.GetEventRecorder("imgbuild-template"),
-		ShardIndex: mf.shardIndex,
-		ShardTotal: mf.shardTotal,
-	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "Failed to create controller", "controller", "imgbuild-template")
 		os.Exit(1)
 	}
 	// +kubebuilder:scaffold:builder

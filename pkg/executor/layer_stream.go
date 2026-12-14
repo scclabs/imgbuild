@@ -35,15 +35,15 @@ import (
 )
 
 // layerWriter streams an uncompressed layer tar once: the bytes are hashed for
-// the DiffID, parallel gzip-compressed, hashed again for the digest, counted
-// and written to a temp file in the OCI layout blob directory. Commit renames
-// the file to its digest, so no layer is ever buffered in memory or stored
-// uncompressed.
+// the DiffID, compressed with parallel gzip or zstd, hashed again for the digest,
+// counted and written to a temp file in the OCI layout blob directory. Commit
+// renames the file to its digest, so no layer is ever buffered in memory or
+// stored uncompressed.
 type layerWriter struct {
 	blobDir string
 	f       *os.File
 	bw      *bufio.Writer
-	gz      *pgzip.Writer
+	comp    io.WriteCloser
 	diff    hash.Hash
 	digest  hash.Hash
 	size    countingWriter
@@ -58,7 +58,7 @@ func (c *countingWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func newLayerWriter(blobDir string) (*layerWriter, error) {
+func newLayerWriter(blobDir, compression string) (*layerWriter, error) {
 	if err := os.MkdirAll(blobDir, defaultDirPerm); err != nil {
 		return nil, fmt.Errorf("create blob dir %q: %w", blobDir, err)
 	}
@@ -73,21 +73,35 @@ func newLayerWriter(blobDir string) (*layerWriter, error) {
 		digest:  sha256.New(),
 	}
 	lw.bw = bufio.NewWriterSize(f, 1<<20)
-	gz, err := pgzip.NewWriterLevel(io.MultiWriter(lw.bw, lw.digest, &lw.size), pgzip.BestSpeed)
-	if err != nil {
-		_ = f.Close()
-		_ = os.Remove(f.Name())
-		return nil, err
-	}
+	sink := io.MultiWriter(lw.bw, lw.digest, &lw.size)
 	concurrency := min(max(runtime.GOMAXPROCS(0), 1), 4)
-	if err := gz.SetConcurrency(256<<10, concurrency); err != nil {
-		_ = gz.Close()
-		_ = f.Close()
-		_ = os.Remove(f.Name())
-		return nil, err
+	if compression == LayerCompressionZstd {
+		zw, zerr := zstd.NewWriter(sink,
+			zstd.WithEncoderLevel(zstd.SpeedFastest),
+			zstd.WithEncoderConcurrency(concurrency),
+		)
+		if zerr != nil {
+			_ = f.Close()
+			_ = os.Remove(f.Name())
+			return nil, zerr
+		}
+		lw.comp = zw
+	} else {
+		gz, gerr := pgzip.NewWriterLevel(sink, pgzip.BestSpeed)
+		if gerr != nil {
+			_ = f.Close()
+			_ = os.Remove(f.Name())
+			return nil, gerr
+		}
+		if serr := gz.SetConcurrency(256<<10, concurrency); serr != nil {
+			_ = gz.Close()
+			_ = f.Close()
+			_ = os.Remove(f.Name())
+			return nil, serr
+		}
+		lw.comp = gz
 	}
-	lw.gz = gz
-	lw.w = io.MultiWriter(lw.diff, gz)
+	lw.w = io.MultiWriter(lw.diff, lw.comp)
 	return lw, nil
 }
 
@@ -102,7 +116,7 @@ func (lw *layerWriter) Commit(mediaType types.MediaType) (*blobLayer, error) {
 		return nil, fmt.Errorf("layer writer already finished")
 	}
 	lw.done = true
-	err := lw.gz.Close()
+	err := lw.comp.Close()
 	if err == nil {
 		err = lw.bw.Flush()
 	}
@@ -134,7 +148,7 @@ func (lw *layerWriter) Abort() {
 		return
 	}
 	lw.done = true
-	_ = lw.gz.Close()
+	_ = lw.comp.Close()
 	_ = lw.f.Close()
 	_ = os.Remove(lw.f.Name())
 }
@@ -216,8 +230,12 @@ type readCloser struct {
 
 func (r *readCloser) Close() error { return r.close() }
 
-// layerMediaType returns the layer media type matching the manifest format of img.
-func layerMediaType(img v1.Image) types.MediaType {
+// layerMediaType returns the layer media type matching the manifest format and
+// configured compression algorithm.
+func layerMediaType(img v1.Image, compression string) types.MediaType {
+	if compression == LayerCompressionZstd {
+		return types.OCILayerZStd
+	}
 	mt, err := img.MediaType()
 	if err == nil && mt == types.OCIManifestSchema1 {
 		return types.OCILayer

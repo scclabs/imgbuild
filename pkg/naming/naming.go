@@ -24,14 +24,12 @@ const (
 	// to be mounted read-only into the build container via spec.build.secrets (value = "true").
 	LabelBuildSecret = "imgbuild.scclabs.dev/build-secret"
 	// LabelSourceSecret marks a Secret in a build namespace explicitly allowed
-	// to be mounted read-only into the clone container for Git or archive auth (value = "true").
+	// to be mounted read-only into clone/copy containers for Git, archive, or source image auth (value = "true").
 	LabelSourceSecret = "imgbuild.scclabs.dev/source-secret"
-	// LabelPlatform records the target platform slug on multi-arch platform sub-Jobs.
+	// LabelPlatform records the target platform slug on build Jobs when spec.platform is set.
 	LabelPlatform = "imgbuild.scclabs.dev/platform"
-	// LabelJobRole distinguishes build jobs ("build", "platform", "index").
+	// LabelJobRole distinguishes build jobs ("build", "copy").
 	LabelJobRole = "imgbuild.scclabs.dev/job-role"
-	// LabelTemplate marks ImageBuilds instantiated by an ImageBuildTemplate.
-	LabelTemplate = "imgbuild.scclabs.dev/template"
 	// LabelJobAuth marks ephemeral per-Job OCI bearer token Secrets created in
 	// <ns>-build under token-exchange push auth mode (value = "true").
 	LabelJobAuth = "imgbuild.scclabs.dev/job-auth"
@@ -41,8 +39,6 @@ const (
 	AnnotationRetainJob = "imgbuild.scclabs.dev/retain-job"
 	// AnnotationCancel on an ImageBuild gracefully cancels an active or queued build (value = "true").
 	AnnotationCancel = "imgbuild.scclabs.dev/cancel"
-	// AnnotationTrigger on an ImageBuildTemplate triggers an immediate build run when changed.
-	AnnotationTrigger = "imgbuild.scclabs.dev/trigger"
 	// AnnotationDockerfile carries the inline Dockerfile on the build pod. It is
 	// projected into the build container with the downward API, so no
 	// ConfigMap has to be created and garbage collected.

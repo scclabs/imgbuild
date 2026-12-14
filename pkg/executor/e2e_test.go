@@ -18,6 +18,7 @@ package executor
 
 import (
 	"archive/tar"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -50,8 +51,9 @@ func TestE2E_MultiTagPush(t *testing.T) {
 			t.Errorf("%s digest = %s (err=%v), want %s", d, got, err, res.Digest)
 		}
 	}
-	if data, _ := os.ReadFile(termLog); string(data) != res.Digest+"\n" {
-		t.Errorf("termination log = %q", data)
+	var termRes TerminationResult
+	if data, err := os.ReadFile(termLog); err != nil || json.Unmarshal(data, &termRes) != nil || termRes.Digest != res.Digest || termRes.SizeBytes <= 0 {
+		t.Errorf("termination log = %q (err=%v, parsed=%+v)", data, err, termRes)
 	}
 }
 

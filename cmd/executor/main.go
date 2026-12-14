@@ -19,10 +19,10 @@ limitations under the License.
 // It has isolated subcommands that run as separate containers of one build pod:
 //
 //	clone          fetches the git build context (optionally with git-only credentials)
-//	fetch-archive  downloads and extracts a SHA-256 verified HTTPS tar/tar.gz context
+//	fetch-archive  downloads and extracts a SHA-256 verified HTTPS tar/tar.gz/zip context
 //	build          executes the Dockerfile and writes an OCI image layout, never pushing
 //	push           validates the OCI image layout and pushes it to every destination
-//	index          assembles and pushes a multi-arch OCI Image Index from pushed manifests
+//	copy           imports an existing OCI image (or index) directly across registries
 package main
 
 import (
@@ -40,13 +40,13 @@ import (
 	"github.com/scclabs/imgbuild/pkg/netguard"
 )
 
-const usage = `Usage: imgbuild-executor <clone|fetch-archive|build|push|index> [flags]
+const usage = `Usage: imgbuild-executor <clone|fetch-archive|build|push|copy> [flags]
 
   clone          Clone one revision of an https git repository
-  fetch-archive  Download and extract a SHA-256 verified https archive
+  fetch-archive  Download and extract a SHA-256 verified https archive (tar/tar.gz/zip)
   build          Build a Dockerfile into an OCI image layout
   push           Push an OCI image layout to registries
-  index          Assemble and push a multi-platform OCI Image Index
+  copy           Import an existing OCI image or index directly across registries
 
 Run "imgbuild-executor <command> -h" for the flags of a command.
 `
@@ -214,7 +214,7 @@ func parseFetchArchive(args []string) (executor.ArchiveOptions, error) {
 		o   executor.ArchiveOptions
 		net networkFlags
 	)
-	fs.StringVar(&o.URL, "url", "", "https tar/tar.gz archive URL (required)")
+	fs.StringVar(&o.URL, "url", "", "https tar/tar.gz/zip archive URL (required)")
 	fs.StringVar(&o.SHA256, "sha256", "", "Expected lowercase hex SHA-256 digest (required)")
 	fs.StringVar(&o.Dest, "dest", "", "Directory to extract into (required)")
 	fs.StringVar(&o.AuthDir, "auth-dir", "", "Optional read-only directory containing archive auth credentials")
@@ -224,6 +224,12 @@ func parseFetchArchive(args []string) (executor.ArchiveOptions, error) {
 		"Maximum size of archive download")
 	fs.DurationVar(&o.DownloadTimeout, "download-timeout", executor.DefaultDownloadTimeout,
 		"Timeout of archive download")
+	fs.Int64Var(&o.Limits.MaxFileBytes, "max-file-bytes", executor.DefaultMaxFileBytes,
+		"Maximum size of one extracted file")
+	fs.Int64Var(&o.Limits.MaxLayerBytes, "max-layer-bytes", executor.DefaultMaxLayerBytes,
+		"Maximum total bytes extracted from archive")
+	fs.IntVar(&o.Limits.MaxLayerEntries, "max-layer-entries", executor.DefaultMaxLayerEntries,
+		"Maximum entries extracted from archive")
 	net.register(fs)
 	if err := fs.Parse(args); err != nil {
 		return o, err
@@ -257,6 +263,7 @@ func parseBuild(args []string) (executor.Options, error) {
 		annotations       stringList
 		allowedBasePrefix stringList
 		secrets           stringList
+		runEnvs           stringList
 		cacheFrom         stringList
 		platformStr       string
 		cacheMaxBytes     int64
@@ -275,6 +282,11 @@ func parseBuild(args []string) (executor.Options, error) {
 	fs.StringVar(&platformStr, "platform", "", "Target OCI platform such as linux/amd64 or linux/arm64")
 	fs.Var(&allowedBasePrefix, "allowed-base-image-prefix", "Allowed FROM base image prefix (repeatable)")
 	fs.Var(&secrets, "secret", "Read-only build secret binding id=path for RUN --mount=type=secret (repeatable)")
+	fs.Var(&runEnvs, "run-env", "Build-time-only RUN environment variable K=V (repeatable)")
+	fs.StringVar(&o.LayerCompression, "layer-compression", executor.LayerCompressionGzip,
+		"Compression format for built layers: gzip or zstd")
+	fs.BoolVar(&o.PreserveBaseUser, "preserve-base-user", false,
+		"Restore the final stage's base image USER after stage execution")
 	fs.Var(&cacheFrom, "cache-from", "Remote OCI layer cache reference to consult (repeatable)")
 	fs.BoolVar(&o.WriteCacheMetadata, "write-cache-metadata", false,
 		"Write imgbuild-cache.json into OCI layout for push --cache-to")
@@ -343,6 +355,9 @@ func parseBuild(args []string) (executor.Options, error) {
 	if o.SecretFiles, err = parseKVList("secret", secrets); err != nil {
 		return o, err
 	}
+	if o.RunEnv, err = parseKVList("run-env", runEnvs); err != nil {
+		return o, err
+	}
 	if err := o.Validate(); err != nil {
 		return o, err
 	}
@@ -360,8 +375,10 @@ func parsePush(args []string) (executor.PushOptions, error) {
 	fs.StringVar(&o.OCILayout, "oci-layout", executor.DefaultOCILayout, "OCI image layout directory to push")
 	fs.Var(&dst, "destination", "Full OCI image reference to push (repeatable, >=1 required)")
 	fs.StringVar(&o.TerminationLog, "termination-log", executor.DefaultTerminationLog,
-		"Path to write the pushed manifest digest on success")
+		"Path to write the pushed manifest result on success")
 	fs.StringVar(&o.CacheTo, "cache-to", "", "Optional OCI reference to push layer cache metadata to")
+	fs.Int64Var(&o.MaxImageBytes, "max-image-bytes", 0,
+		"Optional maximum total compressed image size in bytes (0 disables)")
 	fs.Var(&pullAuths, "pull-auth-dir",
 		"Directory with pull-only dockerconfigjson files for remote base layers (repeatable)")
 	reg.register(fs)
@@ -384,18 +401,28 @@ func parsePush(args []string) (executor.PushOptions, error) {
 	return o, nil
 }
 
-func parseIndex(args []string) (executor.IndexOptions, error) {
-	fs := newFlagSet("index")
+func parseCopy(args []string) (executor.CopyOptions, error) {
+	fs := newFlagSet("copy")
 	var (
-		o         executor.IndexOptions
-		reg       registryFlags
-		dst       stringList
-		manifests stringList
+		o                 executor.CopyOptions
+		reg               registryFlags
+		dst               stringList
+		pullAuths         stringList
+		allowedBasePrefix stringList
+		platformStr       string
 	)
-	fs.Var(&manifests, "manifest", "Platform manifest mapping <os>/<arch>[/<variant>]=<ref> (repeatable)")
-	fs.Var(&dst, "destination", "Full OCI image index reference to push (repeatable, >=1 required)")
+	fs.StringVar(&o.Source, "source", "", "Source OCI image reference to import (required)")
+	fs.Var(&dst, "destination", "Full OCI image reference to push (repeatable, >=1 required)")
+	fs.BoolVar(&o.PreserveAllPlatforms, "preserve-all-platforms", false,
+		"Copy a multi-platform OCI Image Index verbatim instead of selecting one platform")
+	fs.StringVar(&platformStr, "platform", "", "Target OCI platform such as linux/amd64 or linux/arm64")
+	fs.Var(&allowedBasePrefix, "allowed-base-image-prefix", "Allowed source image prefix (repeatable)")
+	fs.Int64Var(&o.MaxImageBytes, "max-image-bytes", 0,
+		"Optional maximum total compressed image size in bytes (0 disables)")
 	fs.StringVar(&o.TerminationLog, "termination-log", executor.DefaultTerminationLog,
-		"Path to write the pushed index digest on success")
+		"Path to write the copied image result on success")
+	fs.Var(&pullAuths, "pull-auth-dir",
+		"Directory with pull-only dockerconfigjson files for Source (repeatable)")
 	reg.register(fs)
 	if err := fs.Parse(args); err != nil {
 		return o, err
@@ -407,22 +434,17 @@ func parseIndex(args []string) (executor.IndexOptions, error) {
 	if err != nil {
 		return o, err
 	}
-	o.RegistryOptions = ro
-	o.Destinations = dst
-	for _, m := range manifests {
-		platRaw, ref, ok := strings.Cut(m, "=")
-		if !ok || strings.TrimSpace(platRaw) == "" || strings.TrimSpace(ref) == "" {
-			return o, fmt.Errorf("invalid --manifest %q: expected <platform>=<ref>", m)
-		}
-		plat, perr := executor.ParsePlatform(platRaw)
+	if strings.TrimSpace(platformStr) != "" {
+		plat, perr := executor.ParsePlatform(platformStr)
 		if perr != nil {
 			return o, perr
 		}
-		o.Manifests = append(o.Manifests, executor.PlatformManifestRef{
-			Platform:  plat,
-			Reference: strings.TrimSpace(ref),
-		})
+		ro.Platform = plat
 	}
+	o.RegistryOptions = ro
+	o.PullAuthDirs = pullAuths
+	o.Destinations = dst
+	o.AllowedBaseImagePrefixes = allowedBasePrefix
 	if err := o.Validate(); err != nil {
 		return o, err
 	}
@@ -479,12 +501,12 @@ func run(ctx context.Context, args []string) error {
 		}
 		_, err = executor.Push(ctx, o)
 		return err
-	case "index":
-		o, err := parseIndex(rest)
+	case "copy":
+		o, err := parseCopy(rest)
 		if err != nil {
 			return err
 		}
-		_, err = executor.PushIndex(ctx, o)
+		_, err = executor.Copy(ctx, o)
 		return err
 	case "-h", "--help", "help":
 		fmt.Fprint(os.Stderr, usage)

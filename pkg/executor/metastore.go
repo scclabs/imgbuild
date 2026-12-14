@@ -170,6 +170,21 @@ func (m *MetaStore) ClearDir(dirRel string) {
 	}
 }
 
+// HasMatchingPath reports whether any recorded path satisfies fn.
+func (m *MetaStore) HasMatchingPath(fn func(relPath string) bool) bool {
+	if m == nil || fn == nil {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for k := range m.entries {
+		if fn(k) {
+			return true
+		}
+	}
+	return false
+}
+
 // Clone returns an independent copy of the MetaStore.
 func (m *MetaStore) Clone() *MetaStore {
 	m.mu.RLock()

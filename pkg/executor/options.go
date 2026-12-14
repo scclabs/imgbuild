@@ -64,6 +64,13 @@ const (
 	DefaultMaxLayerEntries = 500000
 	// DefaultMaxLayoutBytes bounds the local blobs of an OCI layout accepted by push.
 	DefaultMaxLayoutBytes int64 = 64 << 30
+	// WarningsFile stores optional non-blocking build advisories inside OCILayout.
+	WarningsFile = "imgbuild-warnings.json"
+
+	// LayerCompressionGzip compresses built layers with parallel gzip.
+	LayerCompressionGzip = "gzip"
+	// LayerCompressionZstd compresses built layers with zstd (OCI 1.1).
+	LayerCompressionZstd = "zstd"
 
 	// PRootNoSeccompAuto probes/falls back to PROOT_NO_SECCOMP=1 when seccomp errors occur.
 	PRootNoSeccompAuto = "auto"
@@ -228,6 +235,14 @@ type Options struct {
 	AllowedBaseImagePrefixes []string
 	// SecretFiles maps RUN --mount=type=secret,id=<id> to read-only mounted secret files.
 	SecretFiles map[string]string
+	// RunEnv supplies platform-managed build-time environment variables injected into RUN
+	// subprocesses only (never persisted to image Config.Env; image ENV/ARG take precedence).
+	RunEnv map[string]string
+	// LayerCompression selects the compression format for newly created layers ("gzip" or "zstd").
+	LayerCompression string
+	// PreserveBaseUser restores the final stage's base image Config.User after stage execution
+	// (used when synthesizing root-executed baseImage script/packages Dockerfiles).
+	PreserveBaseUser bool
 	// CacheFrom lists remote OCI cache image references to read cached layers from.
 	CacheFrom []string
 	// WriteCacheMetadata enables writing imgbuild-cache.json into OCILayout for push --cache-to.
@@ -311,6 +326,14 @@ func (o *Options) Validate() error {
 	default:
 		return fmt.Errorf("invalid proot-no-seccomp value %q (want auto, true, or false)", o.PRootNoSeccomp)
 	}
+	switch strings.ToLower(strings.TrimSpace(o.LayerCompression)) {
+	case "", LayerCompressionGzip:
+		o.LayerCompression = LayerCompressionGzip
+	case LayerCompressionZstd:
+		o.LayerCompression = LayerCompressionZstd
+	default:
+		return fmt.Errorf("invalid layer-compression value %q (want gzip or zstd)", o.LayerCompression)
+	}
 	if err := o.normalize(); err != nil {
 		return err
 	}
@@ -341,6 +364,55 @@ type PushOptions struct {
 	CacheTo string
 	// MaxLayoutBytes bounds the local blobs accepted from the layout.
 	MaxLayoutBytes int64
+	// MaxImageBytes optionally caps the total compressed image size (manifest + config + all layers).
+	MaxImageBytes int64
+}
+
+// CopyOptions configures direct remote OCI image (or multi-arch index) import
+// without unpacking layers or running user code.
+type CopyOptions struct {
+	RegistryOptions
+
+	// PullAuthDirs hold dockerconfigjson files used only to pull Source.
+	PullAuthDirs []string
+
+	Source                   string
+	Destinations             []string
+	PreserveAllPlatforms     bool
+	AllowedBaseImagePrefixes []string
+	MaxImageBytes            int64
+	TerminationLog           string
+}
+
+// Validate normalizes defaults and checks required fields for CopyOptions.
+func (o *CopyOptions) Validate() error {
+	o.Source = strings.TrimSpace(o.Source)
+	if o.Source == "" {
+		return fmt.Errorf("source image reference is required")
+	}
+	if len(o.Destinations) == 0 {
+		return fmt.Errorf("at least one destination reference is required")
+	}
+	for _, dst := range o.Destinations {
+		if strings.TrimSpace(dst) == "" {
+			return fmt.Errorf("destination reference must not be empty")
+		}
+	}
+	if strings.TrimSpace(o.TerminationLog) == "" {
+		o.TerminationLog = DefaultTerminationLog
+	}
+	if o.MaxImageBytes < 0 {
+		return fmt.Errorf("max-image-bytes must not be negative")
+	}
+	return o.normalize()
+}
+
+// TerminationResult is the structured JSON payload written to TerminationLog by push and copy.
+type TerminationResult struct {
+	Digest     string   `json:"digest"`
+	SizeBytes  int64    `json:"sizeBytes,omitempty"`
+	LayerCount int32    `json:"layerCount,omitempty"`
+	Warnings   []string `json:"warnings,omitempty"`
 }
 
 // ParsePlatform parses an OCI platform string such as "linux/amd64" or "linux/arm/v7".

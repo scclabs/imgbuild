@@ -18,6 +18,7 @@ package executor
 
 import (
 	"archive/tar"
+	"archive/zip"
 	"bufio"
 	"context"
 	"crypto/sha256"
@@ -40,7 +41,7 @@ import (
 	"github.com/scclabs/imgbuild/pkg/netguard"
 )
 
-// ArchiveOptions configures downloading and extracting an HTTPS tar/tar.gz build context.
+// ArchiveOptions configures downloading and extracting an HTTPS tar, tar.gz, or zip build context.
 type ArchiveOptions struct {
 	URL              string
 	SHA256           string
@@ -60,7 +61,7 @@ type ArchiveOptions struct {
 	Limits           Limits
 }
 
-// FetchArchive downloads a SHA-256 verified tar or tar.gz archive over HTTPS and
+// FetchArchive downloads a SHA-256 verified tar, tar.gz, or zip archive over HTTPS and
 // extracts it safely into Dest under netguard and archive extraction Limits.
 func FetchArchive(ctx context.Context, o ArchiveOptions) error {
 	if strings.TrimSpace(o.Dest) == "" {
@@ -209,12 +210,15 @@ func extractArchiveFile(archivePath, dest string, strip int, limits Limits) erro
 	defer func() { _ = f.Close() }()
 
 	br := bufio.NewReader(f)
-	magic, err := br.Peek(2)
+	magic, err := br.Peek(4)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return fmt.Errorf("peek archive header: %w", err)
 	}
+	if len(magic) >= 2 && magic[0] == 'P' && magic[1] == 'K' {
+		return extractZipFile(archivePath, dest, strip, limits)
+	}
 	var r io.Reader = br
-	if len(magic) == 2 && magic[0] == 0x1f && magic[1] == 0x8b {
+	if len(magic) >= 2 && magic[0] == 0x1f && magic[1] == 0x8b {
 		gz, gerr := pgzip.NewReader(br)
 		if gerr != nil {
 			return fmt.Errorf("open gzip stream: %w", gerr)
@@ -263,6 +267,111 @@ func extractArchiveFile(archivePath, dest string, strip int, limits Limits) erro
 	return nil
 }
 
+func extractZipFile(archivePath, dest string, strip int, limits Limits) error {
+	zr, err := zip.OpenReader(archivePath)
+	if err != nil {
+		return fmt.Errorf("open zip archive: %w", err)
+	}
+	defer func() { _ = zr.Close() }()
+
+	if len(zr.File) > limits.MaxLayerEntries {
+		return fmt.Errorf("archive exceeds max entries limit (%d)", limits.MaxLayerEntries)
+	}
+
+	root, err := os.OpenRoot(dest)
+	if err != nil {
+		return fmt.Errorf("open archive destination %q: %w", dest, err)
+	}
+	defer func() { _ = root.Close() }()
+
+	var totalBytes int64
+	for _, zf := range zr.File {
+		rel, ok := cleanArchiveRelPath(zf.Name, strip)
+		if !ok {
+			continue
+		}
+		if err := ensureNoParentSymlinkInRoot(root, rel); err != nil {
+			return fmt.Errorf("archive entry %q: %w", zf.Name, err)
+		}
+		mode := zf.Mode()
+		switch {
+		case zf.FileInfo().IsDir() || strings.HasSuffix(zf.Name, "/"):
+			if err := mkdirAllInRoot(root, rel); err != nil {
+				return err
+			}
+		case mode&os.ModeSymlink != 0:
+			if err := extractZipSymlink(root, dest, rel, zf); err != nil {
+				return err
+			}
+		default:
+			if err := extractZipRegFile(root, rel, zf, limits, &totalBytes); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func extractZipRegFile(root *os.Root, rel string, zf *zip.File, limits Limits, totalBytes *int64) error {
+	if zf.UncompressedSize64 > uint64(limits.MaxFileBytes) {
+		return fmt.Errorf("archive file %q exceeds max file size %d", zf.Name, limits.MaxFileBytes)
+	}
+	rc, err := zf.Open()
+	if err != nil {
+		return fmt.Errorf("open zip entry %q: %w", zf.Name, err)
+	}
+	defer func() { _ = rc.Close() }()
+
+	if parent := path.Dir(rel); parent != "." && parent != "" {
+		if err := mkdirAllInRoot(root, parent); err != nil {
+			return err
+		}
+	}
+	perm := zf.Mode().Perm()
+	if perm == 0 {
+		perm = defaultRegPerm
+	}
+	perm |= 0o600
+	out, oerr := root.OpenFile(filepath.FromSlash(rel), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
+	if oerr != nil {
+		return oerr
+	}
+	remain := max(limits.MaxLayerBytes-*totalBytes, 0)
+	readCap := min(limits.MaxFileBytes, remain)
+	written, cerr := io.Copy(out, io.LimitReader(rc, readCap+1))
+	if clErr := out.Close(); cerr == nil {
+		cerr = clErr
+	}
+	if cerr != nil {
+		return cerr
+	}
+	if written > limits.MaxFileBytes {
+		return fmt.Errorf("archive file %q exceeds max file size %d", zf.Name, limits.MaxFileBytes)
+	}
+	*totalBytes += written
+	if *totalBytes > limits.MaxLayerBytes {
+		return fmt.Errorf("archive exceeds max extracted size %d", limits.MaxLayerBytes)
+	}
+	return nil
+}
+
+func extractZipSymlink(root *os.Root, dest, rel string, zf *zip.File) error {
+	rc, err := zf.Open()
+	if err != nil {
+		return fmt.Errorf("open zip symlink %q: %w", zf.Name, err)
+	}
+	defer func() { _ = rc.Close() }()
+	targetBytes, err := io.ReadAll(io.LimitReader(rc, 4096+1))
+	if err != nil {
+		return fmt.Errorf("read zip symlink %q: %w", zf.Name, err)
+	}
+	if len(targetBytes) > 4096 {
+		return fmt.Errorf("archive symlink %q target too long", zf.Name)
+	}
+	hdr := &tar.Header{Name: zf.Name, Linkname: string(targetBytes)}
+	return extractArchiveSymlink(root, dest, rel, hdr)
+}
+
 func extractArchiveEntry(
 	root *os.Root,
 	dest, rel string,
@@ -277,7 +386,7 @@ func extractArchiveEntry(
 	}
 	switch hdr.Typeflag {
 	case tar.TypeDir:
-		return mkdirAllInRoot(root, rel, defaultDirPerm)
+		return mkdirAllInRoot(root, rel)
 	case tar.TypeReg:
 		return extractArchiveRegFile(root, rel, hdr, tr, limits, totalBytes)
 	case tar.TypeSymlink:
@@ -302,7 +411,7 @@ func extractArchiveRegFile(
 		return fmt.Errorf("archive exceeds max extracted size %d", limits.MaxLayerBytes)
 	}
 	if parent := path.Dir(rel); parent != "." && parent != "" {
-		if err := mkdirAllInRoot(root, parent, defaultDirPerm); err != nil {
+		if err := mkdirAllInRoot(root, parent); err != nil {
 			return err
 		}
 	}
@@ -342,7 +451,7 @@ func extractArchiveSymlink(root *os.Root, dest, rel string, hdr *tar.Header) err
 		return fmt.Errorf("archive symlink %q escapes destination", hdr.Name)
 	}
 	if parentRel != "" {
-		if err := mkdirAllInRoot(root, parentRel, defaultDirPerm); err != nil {
+		if err := mkdirAllInRoot(root, parentRel); err != nil {
 			return err
 		}
 	}
@@ -379,7 +488,7 @@ func ensureNoParentSymlinkInRoot(root *os.Root, rel string) error {
 	return nil
 }
 
-func mkdirAllInRoot(root *os.Root, rel string, perm os.FileMode) error {
+func mkdirAllInRoot(root *os.Root, rel string) error {
 	parts := strings.Split(rel, "/")
 	cur := ""
 	for _, p := range parts {
@@ -404,7 +513,7 @@ func mkdirAllInRoot(root *os.Root, rel string, perm os.FileMode) error {
 		if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		if err := root.Mkdir(filepath.FromSlash(cur), perm); err != nil && !errors.Is(err, os.ErrExist) {
+		if err := root.Mkdir(filepath.FromSlash(cur), defaultDirPerm); err != nil && !errors.Is(err, os.ErrExist) {
 			return err
 		}
 	}

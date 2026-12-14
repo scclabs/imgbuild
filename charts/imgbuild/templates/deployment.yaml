@@ -52,7 +52,7 @@ spec:
         - name: manager
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          {{- $executorImage := .Values.config.executorImage | default (printf "%s:%s" .Values.executorImage.repository (.Values.executorImage.tag | default .Chart.AppVersion)) }}
+          {{- $executorImage := printf "%s:%s" .Values.executorImage.repository (.Values.executorImage.tag | default .Chart.AppVersion) }}
           env:
             - name: POD_NAMESPACE
               valueFrom:
@@ -80,6 +80,9 @@ spec:
             - --runtime-class-name={{ . }}
             {{- end }}
             - --registry={{ .Values.config.registry }}
+            {{- if .Values.config.allowCustomDestinationRegistry }}
+            - --allow-custom-destination-registry=true
+            {{- end }}
             - --default-repository-prefix={{ .Values.config.defaultRepositoryPrefix }}
             - --registry-insecure={{ .Values.config.registryInsecure }}
             {{- range $host, $mirror := .Values.config.registryMirrors }}
@@ -102,6 +105,21 @@ spec:
             - --build-cpu-limit={{ .Values.config.buildResources.cpuLimit }}
             - --build-memory-limit={{ .Values.config.buildResources.memoryLimit }}
             - --build-storage-limit={{ .Values.config.buildStorageLimit }}
+            {{- with .Values.config.buildScratchStorageClass }}
+            - --build-scratch-storage-class={{ . }}
+            {{- end }}
+            {{- with .Values.config.buildTmpLimit }}
+            - --build-tmp-limit={{ . }}
+            {{- end }}
+            {{- with .Values.config.pushMemoryLimit }}
+            - --push-memory-limit={{ . }}
+            {{- end }}
+            {{- with .Values.config.layerCompression }}
+            - --layer-compression={{ . }}
+            {{- end }}
+            {{- range $k, $v := .Values.config.buildRunEnv }}
+            - --build-run-env={{ $k }}={{ $v }}
+            {{- end }}
             {{- with .Values.config.customCAConfigMapName }}
             - --custom-ca-configmap={{ . }}
             {{- end }}
@@ -144,6 +162,18 @@ spec:
             {{- end }}
             {{- with $lims.maxBuildStorageLimit }}
             - --max-build-storage-limit={{ . }}
+            {{- end }}
+            {{- with $lims.maxImageSize }}
+            - --max-image-size={{ . }}
+            {{- end }}
+            {{- with $lims.maxLayerBytes }}
+            - --max-layer-bytes={{ . }}
+            {{- end }}
+            {{- with $lims.maxFileBytes }}
+            - --max-file-bytes={{ . }}
+            {{- end }}
+            {{- if and $lims.maxLayerEntries (gt (int $lims.maxLayerEntries) 0) }}
+            - --max-layer-entries={{ $lims.maxLayerEntries }}
             {{- end }}
             {{- with .Values.config.buildCacheClaimName }}
             - --build-cache-claim-name={{ . }}

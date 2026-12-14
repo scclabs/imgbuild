@@ -467,23 +467,6 @@ func TestSecurity_NetworkPolicyBlocksPrivateCIDRsAndRestrictsDNS(t *testing.T) {
 	}
 }
 
-func TestBug_CronImpossibleDateAndVixieOR(t *testing.T) {
-	if _, err := parseCronSchedule("0 0 31 2 *"); err == nil {
-		t.Fatal("expected Feb 31 cron schedule to be rejected")
-	}
-	// Standard Vixie cron: when both DOM (15) and DOW (Mon=1) are restricted, EITHER matches.
-	sched, err := parseCronSchedule("0 0 15 * 1")
-	if err != nil {
-		t.Fatalf("parseCronSchedule: %v", err)
-	}
-	// 2026-01-04 is Sunday; next match must be Monday 2026-01-05 (DOW=1), NOT waiting for 15th.
-	got := sched.next(time.Date(2026, 1, 4, 12, 0, 0, 0, time.UTC))
-	want := time.Date(2026, 1, 5, 0, 0, 0, 0, time.UTC)
-	if !got.Equal(want) {
-		t.Fatalf("Vixie OR next = %v, want %v", got, want)
-	}
-}
-
 func TestBug_ConcurrencyLimiterAtomicSlots(t *testing.T) {
 	r := &ImageBuildReconciler{
 		activeSeeded: true,

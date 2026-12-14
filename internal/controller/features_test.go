@@ -50,22 +50,6 @@ func newTestScheme(t *testing.T) *runtime.Scheme {
 	return s
 }
 
-func TestCronScheduleNext(t *testing.T) {
-	sched, err := parseCronSchedule("30 2 * * *")
-	if err != nil {
-		t.Fatalf("parseCronSchedule: %v", err)
-	}
-	base := time.Date(2026, 6, 1, 2, 0, 0, 0, time.UTC)
-	got := sched.next(base)
-	want := time.Date(2026, 6, 1, 2, 30, 0, 0, time.UTC)
-	if !got.Equal(want) {
-		t.Fatalf("next = %s, want %s", got, want)
-	}
-	if _, err := parseCronSchedule("bad cron"); err == nil {
-		t.Fatal("expected invalid cron error")
-	}
-}
-
 func TestImageBuildGracefulCancelAndConcurrencyAndTTL(t *testing.T) {
 	s := newTestScheme(t)
 	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team-a"}}
@@ -152,83 +136,119 @@ func TestImageBuildGracefulCancelAndConcurrencyAndTTL(t *testing.T) {
 	}
 }
 
-func TestImageBuildTemplateTriggerAndHistoryPruning(t *testing.T) {
+func TestImageBuildExternalImageCopyAndStatusMetadata(t *testing.T) {
 	s := newTestScheme(t)
-	keepOne := int32(1)
-	tpl := &v1.ImageBuildTemplate{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:        "nightly",
-			Namespace:   "team-a",
-			Annotations: map[string]string{naming.AnnotationTrigger: "run-1"},
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team-a"}}
+	bns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+		Name: "team-a-build",
+		Labels: map[string]string{
+			naming.LabelManagedBy:       naming.ManagedBy,
+			naming.LabelSourceNamespace: "team-a",
+			podSecurityEnforce:          imagebuild.PodSecurityLevel,
 		},
-		Spec: v1.ImageBuildTemplateSpec{
-			Schedule:                     "0 2 * * *",
-			SuccessfulBuildsHistoryLimit: &keepOne,
-			Template: v1.ImageBuildSpec{
-				Source:      v1.ImageBuildSource{Dockerfile: "FROM scratch\n"},
-				Destination: v1.ImageBuildDestination{Repository: "app", Tags: []v1.ImageBuildTag{"v1"}},
+	}}
+	pushSec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: naming.DefaultPushSecretName, Namespace: "team-a-build"},
+		Type:       corev1.SecretTypeDockerConfigJson,
+		Data:       map[string][]byte{corev1.DockerConfigJsonKey: []byte(`{"auths":{}}`)},
+	}
+	srcSec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "ngc-creds",
+			Namespace: "team-a-build",
+			Labels:    map[string]string{naming.LabelSourceSecret: "true"},
+		},
+		Type: corev1.SecretTypeDockerConfigJson,
+		Data: map[string][]byte{corev1.DockerConfigJsonKey: []byte(`{"auths":{"nvcr.io":{"auth":"dTp0"}}}`)},
+	}
+	ib := &v1.ImageBuild{
+		ObjectMeta: metav1.ObjectMeta{Name: "import-img", Namespace: "team-a"},
+		Spec: v1.ImageBuildSpec{
+			Source: v1.ImageBuildSource{
+				Image: &v1.ImageSource{
+					Ref:                  "nvcr.io/nvidia/pytorch:24.08-py3",
+					CredentialsSecretRef: "ngc-creds",
+					PreserveAllPlatforms: true,
+				},
 			},
+			Destination: v1.ImageBuildDestination{Repository: "base/pytorch", Tags: []v1.ImageBuildTag{"24.08"}},
 		},
-	}
-	old1 := &v1.ImageBuild{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "nightly-1",
-			Namespace:         "team-a",
-			Labels:            map[string]string{naming.LabelTemplate: "nightly"},
-			CreationTimestamp: metav1.NewTime(time.Now().Add(-2 * time.Hour)),
-		},
-		Status: v1.ImageBuildStatus{Phase: v1.ImageBuildSucceeded},
-	}
-	old2 := &v1.ImageBuild{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "nightly-2",
-			Namespace:         "team-a",
-			Labels:            map[string]string{naming.LabelTemplate: "nightly"},
-			CreationTimestamp: metav1.NewTime(time.Now().Add(-1 * time.Hour)),
-		},
-		Status: v1.ImageBuildStatus{Phase: v1.ImageBuildSucceeded},
 	}
 
 	c := fake.NewClientBuilder().
 		WithScheme(s).
-		WithStatusSubresource(&v1.ImageBuildTemplate{}).
-		WithObjects(tpl, old1, old2).
+		WithStatusSubresource(&v1.ImageBuild{}).
+		WithObjects(ns, bns, pushSec, srcSec, ib).
+		WithIndex(&corev1.Pod{}, indexPodBuildKey, func(o client.Object) []string {
+			return []string{podBuildKey(o.GetNamespace(), o.GetLabels()[naming.LabelImageBuild])}
+		}).
 		Build()
 
-	fixedNow := time.Date(2026, 6, 1, 1, 0, 0, 0, time.UTC)
-	r := &ImageBuildTemplateReconciler{
-		Client: NewGuardedClient(c, "imgbuild-system"),
-		Scheme: s,
-		Now:    func() time.Time { return fixedNow },
+	r := &ImageBuildReconciler{
+		Client:    NewGuardedClient(c, "imgbuild-system"),
+		APIReader: c,
+		Config:    imagebuild.Config{Registry: "harbor.example.com"},
 	}
-	res, err := r.Reconcile(context.Background(), ctrl.Request{
-		NamespacedName: types.NamespacedName{Namespace: "team-a", Name: "nightly"},
-	})
-	if err != nil {
-		t.Fatalf("template reconcile: %v", err)
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "team-a", Name: "import-img"}}
+
+	// Step 1: creates copy Job.
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("reconcile step 1: %v", err)
 	}
-	if res.RequeueAfter <= 0 {
-		t.Fatal("expected RequeueAfter until next cron run")
+	var j batchv1.Job
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "team-a-build", Name: "import-img"}, &j); err != nil {
+		t.Fatalf("expected copy Job: %v", err)
 	}
-	var updated v1.ImageBuildTemplate
-	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "team-a", Name: "nightly"}, &updated); err != nil {
-		t.Fatal(err)
-	}
-	if updated.Status.LastTriggerNonce != "run-1" || updated.Status.LastBuildName == "" {
-		t.Fatalf("unexpected template status: %+v", updated.Status)
+	if len(j.Spec.Template.Spec.Containers) != 1 || j.Spec.Template.Spec.Containers[0].Name != imagebuild.ContainerCopy {
+		t.Fatalf("expected single copy container, got %+v", j.Spec.Template.Spec.Containers)
 	}
 
-	// Verify old1 was pruned while old2 + newly created build remain.
-	var list v1.ImageBuildList
-	if err := c.List(context.Background(), &list, client.InNamespace("team-a")); err != nil {
+	// Step 2: simulate copy Job completion with structured JSON termination payload.
+	wantDigest := "sha256:" + strings.Repeat("d", 64)
+	t0 := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	t1 := t0.Add(12 * time.Second)
+	j.Status.Succeeded = 1
+	j.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
+	if err := c.Status().Update(context.Background(), &j); err != nil {
 		t.Fatal(err)
 	}
-	if len(list.Items) != 2 {
-		t.Fatalf("expected 2 builds after pruning (old2 + new), got %d", len(list.Items))
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "import-img-pod",
+			Namespace: "team-a-build",
+			Labels:    map[string]string{naming.LabelImageBuild: "import-img", "job-name": "import-img"},
+		},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: imagebuild.ContainerCopy,
+				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+					ExitCode:   0,
+					StartedAt:  metav1.NewTime(t0),
+					FinishedAt: metav1.NewTime(t1),
+					Message:    `{"digest":"` + wantDigest + `","sizeBytes":2048,"layerCount":2,"warnings":["sample advisory"]}`,
+				}},
+			}},
+		},
+	}
+	if err := c.Create(context.Background(), pod); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("reconcile step 2: %v", err)
+	}
+	var finalIB v1.ImageBuild
+	if err := c.Get(context.Background(), req.NamespacedName, &finalIB); err != nil {
+		t.Fatal(err)
+	}
+	if finalIB.Status.Phase != v1.ImageBuildSucceeded || finalIB.Status.Digest != wantDigest ||
+		finalIB.Status.SizeBytes != 2048 || finalIB.Status.LayerCount != 2 ||
+		len(finalIB.Status.Warnings) != 1 || finalIB.Status.StageDurations["copy"] != "12s" {
+		t.Fatalf("unexpected final status: %+v", finalIB.Status)
 	}
 }
 
-func TestMultiArchBuildOrchestration(t *testing.T) {
+func TestImageBuildCachePVCExistsCheck(t *testing.T) {
 	s := newTestScheme(t)
 	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team-a"}}
 	bns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
@@ -245,11 +265,10 @@ func TestMultiArchBuildOrchestration(t *testing.T) {
 		Data:       map[string][]byte{corev1.DockerConfigJsonKey: []byte(`{"auths":{}}`)},
 	}
 	ib := &v1.ImageBuild{
-		ObjectMeta: metav1.ObjectMeta{Name: "multi", Namespace: "team-a"},
+		ObjectMeta: metav1.ObjectMeta{Name: "no-pvc-build", Namespace: "team-a"},
 		Spec: v1.ImageBuildSpec{
 			Source:      v1.ImageBuildSource{Dockerfile: "FROM scratch\n"},
 			Destination: v1.ImageBuildDestination{Repository: "app", Tags: []v1.ImageBuildTag{"v1"}},
-			Platforms:   []v1.ImageBuildPlatform{"linux/amd64", "linux/arm64"},
 		},
 	}
 
@@ -265,88 +284,20 @@ func TestMultiArchBuildOrchestration(t *testing.T) {
 	r := &ImageBuildReconciler{
 		Client:    NewGuardedClient(c, "imgbuild-system"),
 		APIReader: c,
-		Config:    imagebuild.Config{Registry: "harbor.example.com"},
+		Config:    imagebuild.Config{Registry: "harbor.example.com", CacheClaimName: "imgbuild-cache"},
 	}
-	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "team-a", Name: "multi"}}
-
-	// Step 1: creates per-platform sub-Jobs.
-	if _, err := r.Reconcile(context.Background(), req); err != nil {
-		t.Fatalf("reconcile step 1: %v", err)
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: types.NamespacedName{Namespace: "team-a", Name: "no-pvc-build"},
+	}); err != nil {
+		t.Fatalf("reconcile: %v", err)
 	}
-	for _, plat := range []string{"linux/amd64", "linux/arm64"} {
-		jn := imagebuild.PlatformJobName("multi", plat)
-		var j batchv1.Job
-		if err := c.Get(context.Background(), types.NamespacedName{Namespace: "team-a-build", Name: jn}, &j); err != nil {
-			t.Fatalf("expected platform job %s: %v", jn, err)
-		}
-		j.Status.Succeeded = 1
-		j.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
-		if err := c.Status().Update(context.Background(), &j); err != nil {
-			t.Fatal(err)
-		}
-		dg := "sha256:" + strings.Repeat("a", 64)
-		if plat == "linux/arm64" {
-			dg = "sha256:" + strings.Repeat("b", 64)
-		}
-		pod := &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      jn + "-pod",
-				Namespace: "team-a-build",
-				Labels:    map[string]string{naming.LabelImageBuild: "multi", "job-name": jn},
-			},
-			Status: corev1.PodStatus{
-				ContainerStatuses: []corev1.ContainerStatus{{
-					Name:  imagebuild.ContainerPush,
-					State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0, Message: dg}},
-				}},
-			},
-		}
-		if err := c.Create(context.Background(), pod); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	// Step 2: creates IndexJob once all platforms complete.
-	if _, err := r.Reconcile(context.Background(), req); err != nil {
-		t.Fatalf("reconcile step 2: %v", err)
-	}
-	idxName := imagebuild.IndexJobName("multi")
-	var idxJob batchv1.Job
-	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "team-a-build", Name: idxName}, &idxJob); err != nil {
-		t.Fatalf("expected index job %s: %v", idxName, err)
-	}
-	idxDigest := "sha256:" + strings.Repeat("c", 64)
-	idxJob.Status.Succeeded = 1
-	idxJob.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
-	if err := c.Status().Update(context.Background(), &idxJob); err != nil {
+	var j batchv1.Job
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "team-a-build", Name: "no-pvc-build"}, &j); err != nil {
 		t.Fatal(err)
 	}
-	idxPod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      idxName + "-pod",
-			Namespace: "team-a-build",
-			Labels:    map[string]string{naming.LabelImageBuild: "multi", "job-name": idxName},
-		},
-		Status: corev1.PodStatus{
-			ContainerStatuses: []corev1.ContainerStatus{{
-				Name:  imagebuild.ContainerIndex,
-				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0, Message: idxDigest}},
-			}},
-		},
-	}
-	if err := c.Create(context.Background(), idxPod); err != nil {
-		t.Fatal(err)
-	}
-
-	// Step 3: marks ImageBuild Succeeded with Index digest.
-	if _, err := r.Reconcile(context.Background(), req); err != nil {
-		t.Fatalf("reconcile step 3: %v", err)
-	}
-	var finalIB v1.ImageBuild
-	if err := c.Get(context.Background(), req.NamespacedName, &finalIB); err != nil {
-		t.Fatal(err)
-	}
-	if finalIB.Status.Phase != v1.ImageBuildSucceeded || finalIB.Status.Digest != idxDigest || finalIB.Status.Stage != v1.ImageBuildStageCompleted {
-		t.Fatalf("unexpected final multi-arch status: %+v", finalIB.Status)
+	for _, v := range j.Spec.Template.Spec.Volumes {
+		if v.PersistentVolumeClaim != nil {
+			t.Fatalf("missing cache PVC must not be mounted: %+v", v)
+		}
 	}
 }

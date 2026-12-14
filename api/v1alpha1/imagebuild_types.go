@@ -33,8 +33,9 @@ const (
 // ImageBuildSpec defines the desired state of ImageBuild. The spec is immutable:
 // a different build is a new ImageBuild.
 // +kubebuilder:validation:XValidation:rule="self == oldSelf",message="spec is immutable"
+// +kubebuilder:validation:XValidation:rule="!has(self.source.image) || !has(self.source.image.preserveAllPlatforms) || !self.source.image.preserveAllPlatforms || !has(self.platform)",message="source.image.preserveAllPlatforms cannot be combined with spec.platform"
 type ImageBuildSpec struct {
-	// source is the build context and the Dockerfile.
+	// source is the build context, Dockerfile, or external image to import.
 	Source ImageBuildSource `json:"source"`
 	// destination is the repository and the tags the image is pushed to.
 	Destination ImageBuildDestination `json:"destination"`
@@ -45,12 +46,10 @@ type ImageBuildSpec struct {
 	// cache optionally configures OCI registry layer caching.
 	// +optional
 	Cache *ImageBuildCache `json:"cache,omitempty"`
-	// platforms optionally selects one or more target platforms (e.g. "linux/amd64", "linux/arm64").
+	// platform optionally selects the target OCI platform ("linux/amd64" or "linux/arm64").
 	// When omitted, builds run for the node's native platform.
 	// +optional
-	// +kubebuilder:validation:MaxItems=4
-	// +listType=set
-	Platforms []ImageBuildPlatform `json:"platforms,omitempty"`
+	Platform ImageBuildPlatform `json:"platform,omitempty"`
 	// timeout optionally overrides the default build timeout (1h), capped by operator --max-build-timeout.
 	// +optional
 	Timeout *metav1.Duration `json:"timeout,omitempty"`
@@ -69,8 +68,8 @@ type ImageBuildSpec struct {
 	TTLSecondsAfterFinished *int32 `json:"ttlSecondsAfterFinished,omitempty"`
 }
 
-// ImageBuildPlatform identifies an OCI build target platform such as linux/amd64 or linux/arm64.
-// +kubebuilder:validation:Pattern=`^linux/(amd64|arm64|arm/v7|ppc64le|s390x|riscv64)$`
+// ImageBuildPlatform identifies an OCI build target platform ("linux/amd64" or "linux/arm64").
+// +kubebuilder:validation:Pattern=`^linux/(amd64|arm64)$`
 type ImageBuildPlatform string
 
 // ImageBuildOptions customizes Dockerfile execution and OCI image metadata.
@@ -132,31 +131,82 @@ type ImageBuildCache struct {
 	ExtraSources []string `json:"extraSources,omitempty"`
 }
 
-// ImageBuildSource is where the build context and the Dockerfile come from.
-// +kubebuilder:validation:XValidation:rule="has(self.git) || has(self.archive) || has(self.dockerfile) || (has(self.baseImage) && has(self.script))",message="a git repository, an archive, a Dockerfile, or baseImage with script is required"
+// ImageBuildSource is where the build context, Dockerfile, or imported image comes from.
+// +kubebuilder:validation:XValidation:rule="has(self.git) || has(self.archive) || has(self.image) || has(self.dockerfile) || (has(self.baseImage) && (has(self.script) || has(self.packages)))",message="a git repository, an archive, an image, a Dockerfile, or baseImage with script/packages is required"
 // +kubebuilder:validation:XValidation:rule="!(has(self.git) && has(self.archive))",message="git and archive cannot both be set"
-// +kubebuilder:validation:XValidation:rule="has(self.baseImage) == has(self.script)",message="baseImage and script must be set together"
+// +kubebuilder:validation:XValidation:rule="!has(self.image) || (!has(self.git) && !has(self.archive) && !has(self.dockerfile) && !has(self.baseImage) && !has(self.script) && !has(self.packages) && !has(self.shell))",message="source.image cannot be combined with other source fields"
+// +kubebuilder:validation:XValidation:rule="(!has(self.script) && !has(self.packages) && !has(self.shell)) || has(self.baseImage)",message="baseImage is required when script, packages, or shell is set"
+// +kubebuilder:validation:XValidation:rule="!has(self.baseImage) || has(self.script) || has(self.packages)",message="script or packages is required when baseImage is set"
 type ImageBuildSource struct {
 	// git is the repository the build context is cloned from. Without it (or archive),
 	// the context is empty and the Dockerfile must not copy files from it.
 	// +optional
 	Git *GitSource `json:"git,omitempty"`
-	// archive downloads and unpacks an HTTPS tar/tar.gz build context verified by sha256.
+	// archive downloads and unpacks an HTTPS tar, tar.gz, or zip build context verified by sha256.
 	// +optional
 	Archive *ArchiveSource `json:"archive,omitempty"`
+	// image imports an existing OCI image (or multi-platform index) directly from an external
+	// registry into the destination repository without unpacking or executing user code.
+	// +optional
+	Image *ImageSource `json:"image,omitempty"`
 	// dockerfile is the Dockerfile content. When set it is used instead of the
 	// Dockerfile of the repository or archive.
 	// +optional
 	// +kubebuilder:validation:MaxLength=65536
 	Dockerfile string `json:"dockerfile,omitempty"`
-	// baseImage is the base image reference used with script when no Dockerfile is provided.
+	// baseImage is the base image reference used with script and/or packages when no Dockerfile is provided.
 	// +optional
 	// +kubebuilder:validation:MaxLength=512
 	BaseImage string `json:"baseImage,omitempty"`
-	// script is a POSIX shell script run as root on top of baseImage when no Dockerfile is set.
+	// script is a shell script run as root on top of baseImage when no Dockerfile is set.
+	// The base image's original USER is restored on the resulting image.
 	// +optional
 	// +kubebuilder:validation:MaxLength=65536
 	Script string `json:"script,omitempty"`
+	// packages installs structured apt, pip, and/or conda packages on top of baseImage
+	// (before script when both are provided), automatically cleaning package caches.
+	// +optional
+	Packages *ImageBuildPackages `json:"packages,omitempty"`
+	// shell selects the interpreter for baseImage script/packages ("auto", "bash", or "sh").
+	// Defaults to "auto" (prefers bash when present in the base image, falling back to sh).
+	// +optional
+	// +kubebuilder:validation:Enum=auto;bash;sh
+	Shell string `json:"shell,omitempty"`
+}
+
+// ImageSource imports an existing OCI image directly into the destination registry.
+type ImageSource struct {
+	// ref is the source OCI image reference (for example "nvcr.io/nvidia/pytorch:24.08-py3").
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=512
+	Ref string `json:"ref"`
+	// credentialsSecretRef optionally names a kubernetes.io/dockerconfigjson Secret in
+	// <namespace>-build carrying label imgbuild.scclabs.dev/source-secret=true, used only
+	// to pull the source image.
+	// +optional
+	// +kubebuilder:validation:MaxLength=253
+	CredentialsSecretRef string `json:"credentialsSecretRef,omitempty"`
+	// preserveAllPlatforms copies a multi-platform OCI Image Index / Docker Manifest List
+	// verbatim instead of selecting a single platform. Cannot be combined with spec.platform.
+	// +optional
+	PreserveAllPlatforms bool `json:"preserveAllPlatforms,omitempty"`
+}
+
+// ImageBuildPackages declares structured system and Python packages installed on top of baseImage.
+// +kubebuilder:validation:XValidation:rule="(has(self.apt) && size(self.apt) > 0) || (has(self.pip) && size(self.pip) > 0) || (has(self.conda) && size(self.conda) > 0)",message="at least one apt, pip, or conda package is required"
+type ImageBuildPackages struct {
+	// apt lists Debian/Ubuntu packages installed via apt-get with cache cleanup.
+	// +optional
+	// +kubebuilder:validation:MaxItems=128
+	Apt []string `json:"apt,omitempty"`
+	// pip lists Python packages installed via pip (--no-cache-dir).
+	// +optional
+	// +kubebuilder:validation:MaxItems=128
+	Pip []string `json:"pip,omitempty"`
+	// conda lists Conda packages installed via conda install with cache cleanup.
+	// +optional
+	// +kubebuilder:validation:MaxItems=128
+	Conda []string `json:"conda,omitempty"`
 }
 
 // GitSource is a repository cloned over HTTPS for the build.
@@ -202,12 +252,12 @@ type GitSource struct {
 	Submodules bool `json:"submodules,omitempty"`
 }
 
-// ArchiveSource fetches a SHA-256 verified tar/tar.gz build context over HTTPS.
+// ArchiveSource fetches a SHA-256 verified tar, tar.gz, or zip build context over HTTPS.
 // +kubebuilder:validation:XValidation:rule="!self.url.contains('@')",message="archive url must not contain embedded credentials"
 // +kubebuilder:validation:XValidation:rule="!has(self.contextPath) || (!self.contextPath.startsWith('/') && !self.contextPath.split('/').exists(s, s == '..'))",message="contextPath must be a relative path without '..'"
 // +kubebuilder:validation:XValidation:rule="!has(self.dockerfilePath) || (!self.dockerfilePath.startsWith('/') && !self.dockerfilePath.split('/').exists(s, s == '..'))",message="dockerfilePath must be a relative path without '..'"
 type ArchiveSource struct {
-	// url is the HTTPS address of the tar or tar.gz archive.
+	// url is the HTTPS address of the tar, tar.gz, or zip archive.
 	// +kubebuilder:validation:Pattern=`^https://[^\s]+$`
 	// +kubebuilder:validation:MaxLength=1024
 	URL string `json:"url"`
@@ -276,14 +326,14 @@ const (
 )
 
 // ImageBuildStage reports the active or last container stage of a build.
-// +kubebuilder:validation:Enum=Cloning;Building;Pushing;Indexing;Completed
+// +kubebuilder:validation:Enum=Cloning;Building;Pushing;Copying;Completed
 type ImageBuildStage string
 
 const (
 	ImageBuildStageCloning   ImageBuildStage = "Cloning"
 	ImageBuildStageBuilding  ImageBuildStage = "Building"
 	ImageBuildStagePushing   ImageBuildStage = "Pushing"
-	ImageBuildStageIndexing  ImageBuildStage = "Indexing"
+	ImageBuildStageCopying   ImageBuildStage = "Copying"
 	ImageBuildStageCompleted ImageBuildStage = "Completed"
 )
 
@@ -303,16 +353,24 @@ type ImageBuildStatus struct {
 	// images are the pushed references, one per tag.
 	// +optional
 	Images []string `json:"images,omitempty"`
-	// digest is the digest of the pushed image (or OCI Image Index for multi-arch builds).
+	// digest is the digest of the pushed image (or imported OCI Image Index).
 	// +optional
 	Digest string `json:"digest,omitempty"`
 	// commit is the resolved 40-char Git commit SHA when built from source.git.
 	// +optional
 	Commit string `json:"commit,omitempty"`
-	// platformDigests maps each built platform (e.g. "linux/amd64") to its manifest digest
-	// for multi-platform builds.
+	// sizeBytes is the total compressed byte size of the pushed OCI image (manifest, config, and layers).
 	// +optional
-	PlatformDigests map[string]string `json:"platformDigests,omitempty"`
+	SizeBytes int64 `json:"sizeBytes,omitempty"`
+	// layerCount is the number of layers in the pushed image (or manifests in an imported index).
+	// +optional
+	LayerCount int32 `json:"layerCount,omitempty"`
+	// stageDurations records the observed wall-clock duration of each executed container stage.
+	// +optional
+	StageDurations map[string]string `json:"stageDurations,omitempty"`
+	// warnings lists non-blocking advisories detected during build (for example bundled NVIDIA driver libraries).
+	// +optional
+	Warnings []string `json:"warnings,omitempty"`
 	// startTime is when the build pod started.
 	// +optional
 	StartTime *metav1.Time `json:"startTime,omitempty"`
@@ -332,6 +390,7 @@ type ImageBuildStatus struct {
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="Stage",type=string,JSONPath=`.status.stage`
 // +kubebuilder:printcolumn:name="Repository",type=string,JSONPath=`.spec.destination.repository`
+// +kubebuilder:printcolumn:name="Size",type=integer,JSONPath=`.status.sizeBytes`,priority=1
 // +kubebuilder:printcolumn:name="Digest",type=string,JSONPath=`.status.digest`,priority=1
 // +kubebuilder:printcolumn:name="Commit",type=string,JSONPath=`.status.commit`,priority=1
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
