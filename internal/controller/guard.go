@@ -19,7 +19,6 @@ package controller
 import (
 	"context"
 	"fmt"
-	"slices"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -31,19 +30,13 @@ import (
 	"github.com/scclabs/imgbuild/pkg/naming"
 )
 
-const kubeSystemNamespace = "kube-system"
-
-// protectedNamespaces are never written to, even if a build namespace guard bug
-// or a crafted ImageBuild namespace would otherwise point there.
-var protectedNamespaces = []string{kubeSystemNamespace, "kube-public", "kube-node-lease", "default"}
-
 // guardedClient refuses every write outside the build namespaces, except to
 // ImageBuild objects. The operator holds cluster-wide write verbs for Jobs and
 // namespaces, so this is a second line of defence against a logic error
 // turning it into a confused deputy.
 type guardedClient struct {
 	client.Client
-	protected                    []string
+	operatorNamespace            string
 	allowEphemeralJobAuthSecrets bool
 }
 
@@ -58,13 +51,9 @@ func NewGuardedClient(c client.Client, operatorNamespace string) client.Client {
 // per-Job OCI Bearer token Secrets (prefix imgbuild-job- with managed labels)
 // inside *-build namespaces only.
 func NewGuardedClientWithOptions(c client.Client, operatorNamespace string, allowEphemeralJobAuthSecrets bool) client.Client {
-	p := slices.Clone(protectedNamespaces)
-	if operatorNamespace != "" {
-		p = append(p, operatorNamespace)
-	}
 	return &guardedClient{
 		Client:                       c,
-		protected:                    p,
+		operatorNamespace:            operatorNamespace,
 		allowEphemeralJobAuthSecrets: allowEphemeralJobAuthSecrets,
 	}
 }
@@ -76,16 +65,20 @@ func (g *guardedClient) check(obj client.Object) error {
 	return g.checkOp(obj, false)
 }
 
+func (g *guardedClient) isProtected(ns string) bool {
+	return naming.IsProtectedNamespace(ns, g.operatorNamespace)
+}
+
 func (g *guardedClient) checkOp(obj client.Object, isDelete bool) error {
 	switch obj.(type) {
 	case *v1.ImageBuild:
-		if slices.Contains(g.protected, obj.GetNamespace()) {
+		if g.isProtected(obj.GetNamespace()) {
 			return fmt.Errorf("%w: protected namespace %s", ErrWriteOutsideBuildNamespace, obj.GetNamespace())
 		}
 		return nil
 	case *corev1.Namespace:
 		ns := obj.GetName()
-		if !naming.IsBuildNamespace(ns) || slices.Contains(g.protected, ns) {
+		if !naming.IsBuildNamespace(ns) || g.isProtected(ns) {
 			return fmt.Errorf("%w: %T %s", ErrWriteOutsideBuildNamespace, obj, ns)
 		}
 		return nil
@@ -95,7 +88,7 @@ func (g *guardedClient) checkOp(obj client.Object, isDelete bool) error {
 		switch obj.GetObjectKind().GroupVersionKind().Kind {
 		case "Namespace":
 			ns := obj.GetName()
-			if !naming.IsBuildNamespace(ns) || slices.Contains(g.protected, ns) {
+			if !naming.IsBuildNamespace(ns) || g.isProtected(ns) {
 				return fmt.Errorf("%w: %T %s", ErrWriteOutsideBuildNamespace, obj, ns)
 			}
 			return nil
@@ -104,7 +97,7 @@ func (g *guardedClient) checkOp(obj client.Object, isDelete bool) error {
 		}
 	}
 	ns := obj.GetNamespace()
-	if ns == "" || !naming.IsBuildNamespace(ns) || slices.Contains(g.protected, ns) {
+	if ns == "" || !naming.IsBuildNamespace(ns) || g.isProtected(ns) {
 		return fmt.Errorf("%w: %T %s/%s", ErrWriteOutsideBuildNamespace, obj, obj.GetNamespace(), obj.GetName())
 	}
 	return nil
@@ -117,7 +110,7 @@ func (g *guardedClient) checkSecret(obj client.Object, isDelete bool) error {
 	}
 	ns := obj.GetNamespace()
 	name := obj.GetName()
-	if ns == "" || !naming.IsBuildNamespace(ns) || slices.Contains(g.protected, ns) {
+	if ns == "" || !naming.IsBuildNamespace(ns) || g.isProtected(ns) {
 		return fmt.Errorf("%w: Secret %s/%s", ErrWriteOutsideBuildNamespace, ns, name)
 	}
 	if !strings.HasPrefix(name, naming.JobAuthSecretPrefix) {

@@ -14,11 +14,20 @@ metadata:
 spec:
   selector:
     matchLabels:
-      {{- include "imgbuild.labels" . | nindent 6 }}
+      {{- include "imgbuild.selectorLabels" . | nindent 6 }}
   endpoints:
     - port: metrics
       path: /metrics
       scheme: {{ ternary "https" "http" ($metrics.secure | default false) }}
       interval: {{ $sm.interval | default "30s" }}
       scrapeTimeout: {{ $sm.scrapeTimeout | default "10s" }}
+      {{- if ($metrics.secure | default false) }}
+      bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+      tlsConfig:
+        {{- if $sm.tlsConfig }}
+        {{- toYaml $sm.tlsConfig | nindent 8 }}
+        {{- else }}
+        insecureSkipVerify: true
+        {{- end }}
+      {{- end }}
 {{- end }}

@@ -351,3 +351,105 @@ func TestCopyJobAndBaseImagePackagesAndCustomRegistryPolicy(t *testing.T) {
 		t.Fatalf("JSON termination parse = %+v", jres)
 	}
 }
+
+func TestHardenedValidationAndEphemeralPullPrecedence(t *testing.T) {
+	// 1. Ephemeral pull secret must be mounted separately AFTER user pull secrets.
+	job, err := Job(Options{
+		Name:                    "tok-prec",
+		SourceNamespace:         "team-a",
+		PushSecretName:          "imgbuild-job-1234-push",
+		PullSecretNames:         []string{"zzz-user-pull"},
+		EphemeralPullSecretName: "imgbuild-job-1234-pull",
+		Config: Config{
+			Registry:       "registry.example.com",
+			ProxyStrictDNS: true,
+		},
+		Spec: v1.ImageBuildSpec{
+			Source:      v1.ImageBuildSource{Dockerfile: "FROM scratch\n"},
+			Destination: v1.ImageBuildDestination{Repository: "app", Tags: []v1.ImageBuildTag{"v1"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Job: %v", err)
+	}
+	bc := job.Spec.Template.Spec.InitContainers[0]
+	pullIdx := slices.Index(bc.Args, "--auth-dir="+pullAuthDir)
+	jobPullIdx := slices.Index(bc.Args, "--auth-dir="+jobPullAuthDir)
+	if pullIdx < 0 || jobPullIdx < 0 || jobPullIdx <= pullIdx {
+		t.Fatalf("ephemeral pull auth dir must follow user pull auth dir: args=%v", bc.Args)
+	}
+	if !slices.Contains(bc.Args, "--proxy-strict-dns=true") {
+		t.Fatalf("missing --proxy-strict-dns=true in %v", bc.Args)
+	}
+	// Inline build without git/archive must omit meta volume and use 1Mi src limit.
+	for _, v := range job.Spec.Template.Spec.Volumes {
+		if v.Name == volMeta {
+			t.Fatal("meta volume should not be created when no git/archive source exists")
+		}
+		if v.Name == volSrc && (v.EmptyDir == nil || v.EmptyDir.SizeLimit == nil || v.EmptyDir.SizeLimit.String() != "1Mi") {
+			t.Fatalf("inline build volSrc should have 1Mi limit, got %+v", v.VolumeSource)
+		}
+	}
+
+	// 2. Requests exceeding default limits must fail validation.
+	cfgWithLimits := Config{
+		Registry: "registry.example.com",
+		Resources: corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")},
+		},
+	}
+	reqSpec := v1.ImageBuildSpec{
+		Source:      v1.ImageBuildSource{Dockerfile: "FROM scratch\n"},
+		Destination: v1.ImageBuildDestination{Repository: "app", Tags: []v1.ImageBuildTag{"v1"}},
+		Resources: &corev1.ResourceRequirements{
+			Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8")},
+		},
+	}
+	if err := ValidateWithConfig("req-over-lim", reqSpec, cfgWithLimits); err == nil {
+		t.Fatal("expected error when effective CPU request exceeds limit")
+	}
+
+	// 3. 64 KiB script must fit inside synthesized Dockerfile cap.
+	bigScript := v1.ImageBuildSpec{
+		Source: v1.ImageBuildSource{
+			BaseImage: "ubuntu:22.04",
+			Script:    strings.Repeat("a", 65536),
+		},
+		Destination: v1.ImageBuildDestination{Repository: "app", Tags: []v1.ImageBuildTag{"v1"}},
+	}
+	if err := ValidateWithConfig("big-script", bigScript, Config{Registry: "registry.example.com"}); err != nil {
+		t.Fatalf("64KiB script should pass validation, got: %v", err)
+	}
+
+	// 4. source.image with non-nil cache (even enabled=false) must be rejected.
+	imgWithCache := v1.ImageBuildSpec{
+		Source:      v1.ImageBuildSource{Image: &v1.ImageSource{Ref: "registry.example.com/public/a:v1"}},
+		Destination: v1.ImageBuildDestination{Repository: "app", Tags: []v1.ImageBuildTag{"v1"}},
+		Cache:       &v1.ImageBuildCache{Enabled: false, Tag: "buildcache"},
+	}
+	if err := ValidateWithConfig("img-cache", imgWithCache, Config{Registry: "registry.example.com"}); err == nil {
+		t.Fatal("expected error combining source.image with spec.cache")
+	}
+
+	// 5. AllowedBaseImagePrefixes checked upfront for source.image and source.baseImage.
+	if err := ValidateWithConfig("bad-img-prefix", v1.ImageBuildSpec{
+		Source:      v1.ImageBuildSource{Image: &v1.ImageSource{Ref: "evil.io/a:v1"}},
+		Destination: v1.ImageBuildDestination{Repository: "app", Tags: []v1.ImageBuildTag{"v1"}},
+	}, Config{Registry: "registry.example.com", AllowedBaseImagePrefixes: []string{"registry.example.com/public/"}}); err == nil {
+		t.Fatal("expected source.image prefix rejection")
+	}
+
+	// 6. >57 char source namespace rejected in Job().
+	if _, err := Job(Options{
+		Name:            "long-ns-build",
+		SourceNamespace: strings.Repeat("a", 58),
+		PushSecretName:  "imgbuild-registry",
+		Config:          Config{Registry: "registry.example.com"},
+		Spec: v1.ImageBuildSpec{
+			Source:      v1.ImageBuildSource{Dockerfile: "FROM scratch\n"},
+			Destination: v1.ImageBuildDestination{Repository: "app", Tags: []v1.ImageBuildTag{"v1"}},
+		},
+	}); err == nil {
+		t.Fatal("expected error when <ns>-build exceeds 63 chars")
+	}
+}

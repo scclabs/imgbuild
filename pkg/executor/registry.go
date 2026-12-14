@@ -18,8 +18,12 @@ package executor
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"hash"
+	"io"
 	"maps"
 	"net"
 	"net/http"
@@ -34,7 +38,10 @@ import (
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/cache"
+	"github.com/google/go-containerregistry/pkg/v1/partial"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/v1/types"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/scclabs/imgbuild/pkg/netguard"
 )
@@ -49,20 +56,20 @@ type LayerSource struct {
 // Every connection goes through the network policy, and TLS verification is
 // only skipped for the configured insecure registries.
 type RegistryClient struct {
-	mirrors                map[string]string
-	insecure               map[string]bool
-	insecureMirrorPrefixes []string
-	policy                 *netguard.Policy
-	platform               v1.Platform
-	keychain               authn.Keychain
-	secure                 http.RoundTripper
-	insecureT              http.RoundTripper
-	cache                  cache.Cache
-	logger                 func(format string, args ...any)
+	mirrors   map[string]string
+	insecure  map[string]bool
+	policy    *netguard.Policy
+	platform  v1.Platform
+	keychain  authn.Keychain
+	secure    http.RoundTripper
+	insecureT http.RoundTripper
+	cache     cache.Cache
+	logger    func(format string, args ...any)
 
 	mu      sync.Mutex
 	sources map[string]LayerSource
 	pullers map[bool]*remote.Puller
+	pushers map[bool]*remote.Pusher
 }
 
 // NewRegistryClient constructs a RegistryClient from opts.
@@ -103,38 +110,257 @@ func NewRegistryClient(opts RegistryOptions) (*RegistryClient, error) {
 			insecure[h] = true
 		}
 	}
-	// Record http:// mirror prefixes separately so plain HTTP is scoped only to
-	// pull-time mirror traffic and never downgrades unrelated repositories on
-	// the same host or push destinations.
-	var insecureMirrorPrefixes []string
-	for _, m := range mirrors {
-		if rest, ok := strings.CutPrefix(m, "http://"); ok {
-			if prefix := strings.ToLower(strings.TrimRight(rest, "/")); prefix != "" {
-				insecureMirrorPrefixes = append(insecureMirrorPrefixes, prefix)
-			}
-		}
-	}
 	policy := opts.Policy()
 	c := &RegistryClient{
-		mirrors:                mirrors,
-		insecure:               insecure,
-		insecureMirrorPrefixes: insecureMirrorPrefixes,
-		policy:                 policy,
-		platform:               opts.Platform,
-		keychain:               kc,
-		secure:                 newBlobRetryTransport(policy.Transport(false), opts.Logger),
-		insecureT:              newBlobRetryTransport(policy.Transport(true), opts.Logger),
-		logger:                 opts.Logger,
-		sources:                map[string]LayerSource{},
-		pullers:                map[bool]*remote.Puller{},
+		mirrors:   mirrors,
+		insecure:  insecure,
+		policy:    policy,
+		platform:  opts.Platform,
+		keychain:  kc,
+		secure:    newBlobRetryTransport(policy.Transport(false), opts.Logger),
+		insecureT: newBlobRetryTransport(policy.Transport(true), opts.Logger),
+		logger:    opts.Logger,
+		sources:   map[string]LayerSource{},
+		pullers:   map[bool]*remote.Puller{},
+		pushers:   map[bool]*remote.Pusher{},
 	}
 	if opts.CacheDir != "" {
-		if err := os.MkdirAll(opts.CacheDir, defaultDirPerm); err != nil {
-			return nil, fmt.Errorf("create cache dir %q: %w", opts.CacheDir, err)
+		fc, ferr := newAtomicLayerCache(filepath.Clean(opts.CacheDir))
+		if ferr != nil {
+			return nil, ferr
 		}
-		c.cache = cache.NewFilesystemCache(filepath.Clean(opts.CacheDir))
+		c.cache = fc
 	}
 	return c, nil
+}
+
+// atomicLayerCache implements go-containerregistry's cache.Cache with lazy
+// streaming, atomic temp-file + rename writes, SHA-256 verification, flock
+// concurrency safety across pods sharing an RWX PVC, and true-LRU mtime touches.
+type atomicLayerCache struct {
+	rootDir  string
+	blobsDir string
+}
+
+func newAtomicLayerCache(rootDir string) (*atomicLayerCache, error) {
+	blobsDir := filepath.Join(rootDir, "blobs")
+	if err := os.MkdirAll(blobsDir, defaultDirPerm); err != nil {
+		return nil, fmt.Errorf("create cache dir %q: %w", blobsDir, err)
+	}
+	return &atomicLayerCache{rootDir: rootDir, blobsDir: blobsDir}, nil
+}
+
+func (c *atomicLayerCache) compressedPath(h v1.Hash) string {
+	return filepath.Join(c.blobsDir, "c-"+h.Hex)
+}
+
+func (c *atomicLayerCache) uncompressedPath(h v1.Hash) string {
+	return filepath.Join(c.blobsDir, "u-"+h.Hex)
+}
+
+func validCacheHash(h v1.Hash) bool {
+	return h.Algorithm == sha256Algorithm && len(h.Hex) == 64
+}
+
+func (c *atomicLayerCache) Put(l v1.Layer) (v1.Layer, error) {
+	digest, err := l.Digest()
+	if err != nil {
+		return nil, err
+	}
+	diffID, err := l.DiffID()
+	if err != nil {
+		return nil, err
+	}
+	return &atomicLazyLayer{
+		Layer:  l,
+		c:      c,
+		digest: digest,
+		diffID: diffID,
+	}, nil
+}
+
+func (c *atomicLayerCache) Get(h v1.Hash) (v1.Layer, error) {
+	if !validCacheHash(h) {
+		return nil, cache.ErrNotFound
+	}
+	now := time.Now()
+	if p := c.compressedPath(h); isRegularFile(p) {
+		_ = os.Chtimes(p, now, now)
+		info, err := os.Stat(p)
+		if err != nil {
+			return nil, cache.ErrNotFound
+		}
+		return partial.CompressedToLayer(&cachedCompressedLayer{
+			path:   p,
+			digest: h,
+			size:   info.Size(),
+		})
+	}
+	if p := c.uncompressedPath(h); isRegularFile(p) {
+		_ = os.Chtimes(p, now, now)
+		return partial.UncompressedToLayer(&cachedUncompressedLayer{
+			path:   p,
+			diffID: h,
+		})
+	}
+	return nil, cache.ErrNotFound
+}
+
+func (c *atomicLayerCache) Delete(h v1.Hash) error {
+	if !validCacheHash(h) {
+		return cache.ErrNotFound
+	}
+	removed := false
+	err := withDirLock(c.rootDir, false, func() error {
+		for _, p := range []string{c.compressedPath(h), c.uncompressedPath(h)} {
+			if rerr := os.Remove(p); rerr == nil {
+				removed = true
+			} else if !os.IsNotExist(rerr) {
+				return rerr
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if !removed {
+		return cache.ErrNotFound
+	}
+	return nil
+}
+
+func isRegularFile(p string) bool {
+	info, err := os.Stat(p)
+	return err == nil && info.Mode().IsRegular()
+}
+
+type atomicLazyLayer struct {
+	v1.Layer
+	c      *atomicLayerCache
+	digest v1.Hash
+	diffID v1.Hash
+}
+
+func (l *atomicLazyLayer) Compressed() (io.ReadCloser, error) {
+	rc, err := l.Layer.Compressed()
+	if err != nil {
+		return nil, err
+	}
+	if !validCacheHash(l.digest) {
+		return rc, nil
+	}
+	return l.c.wrapStream(rc, l.c.compressedPath(l.digest), l.digest.Hex)
+}
+
+func (l *atomicLazyLayer) Uncompressed() (io.ReadCloser, error) {
+	rc, err := l.Layer.Uncompressed()
+	if err != nil {
+		return nil, err
+	}
+	if !validCacheHash(l.diffID) {
+		return rc, nil
+	}
+	return l.c.wrapStream(rc, l.c.uncompressedPath(l.diffID), l.diffID.Hex)
+}
+
+func (c *atomicLayerCache) wrapStream(rc io.ReadCloser, target, expectedHex string) (io.ReadCloser, error) {
+	tmp, err := os.CreateTemp(c.blobsDir, ".put-*")
+	if err != nil {
+		return rc, nil
+	}
+	return &atomicCacheReader{
+		rc:          rc,
+		tmp:         tmp,
+		tmpPath:     tmp.Name(),
+		target:      target,
+		rootDir:     c.rootDir,
+		expectedHex: expectedHex,
+		hasher:      sha256.New(),
+	}, nil
+}
+
+type atomicCacheReader struct {
+	rc          io.ReadCloser
+	tmp         *os.File
+	tmpPath     string
+	target      string
+	rootDir     string
+	expectedHex string
+	hasher      hash.Hash
+	writeErr    error
+	committed   bool
+	closed      bool
+}
+
+func (r *atomicCacheReader) Read(p []byte) (int, error) {
+	n, err := r.rc.Read(p)
+	if n > 0 && r.writeErr == nil && r.tmp != nil {
+		if _, werr := r.tmp.Write(p[:n]); werr != nil {
+			r.writeErr = werr
+		} else {
+			_, _ = r.hasher.Write(p[:n])
+		}
+	}
+	if err == io.EOF && !r.committed {
+		r.commit()
+	}
+	return n, err
+}
+
+func (r *atomicCacheReader) commit() {
+	r.committed = true
+	if r.tmp == nil {
+		return
+	}
+	closeErr := r.tmp.Close()
+	r.tmp = nil
+	if r.writeErr != nil || closeErr != nil || hex.EncodeToString(r.hasher.Sum(nil)) != r.expectedHex {
+		_ = os.Remove(r.tmpPath)
+		return
+	}
+	if err := withDirLock(r.rootDir, false, func() error {
+		return os.Rename(r.tmpPath, r.target)
+	}); err != nil {
+		_ = os.Remove(r.tmpPath)
+	}
+}
+
+func (r *atomicCacheReader) Close() error {
+	if r.closed {
+		return nil
+	}
+	r.closed = true
+	if r.tmp != nil {
+		_ = r.tmp.Close()
+		r.tmp = nil
+		_ = os.Remove(r.tmpPath)
+	}
+	return r.rc.Close()
+}
+
+type cachedCompressedLayer struct {
+	path   string
+	digest v1.Hash
+	size   int64
+}
+
+func (l *cachedCompressedLayer) Digest() (v1.Hash, error)            { return l.digest, nil }
+func (l *cachedCompressedLayer) Size() (int64, error)                { return l.size, nil }
+func (l *cachedCompressedLayer) MediaType() (types.MediaType, error) { return types.DockerLayer, nil }
+func (l *cachedCompressedLayer) Compressed() (io.ReadCloser, error) {
+	return openRegularNoFollow(l.path)
+}
+
+type cachedUncompressedLayer struct {
+	path   string
+	diffID v1.Hash
+}
+
+func (l *cachedUncompressedLayer) DiffID() (v1.Hash, error)            { return l.diffID, nil }
+func (l *cachedUncompressedLayer) MediaType() (types.MediaType, error) { return types.DockerLayer, nil }
+func (l *cachedUncompressedLayer) Uncompressed() (io.ReadCloser, error) {
+	return openRegularNoFollow(l.path)
 }
 
 // isInsecure reports whether registry (host or host:port) is configured insecure.
@@ -275,33 +501,35 @@ func (c *RegistryClient) Pull(ctx context.Context, rawRef string) (v1.Image, err
 	return img, nil
 }
 
-func (c *RegistryClient) pullFromMirror(
-	ctx context.Context,
-	origRef name.Reference,
-	mirrorSpec string,
-) (v1.Image, error) {
-	cleanMirror := mirrorSpec
-	var insecure bool
-	switch {
-	case strings.HasPrefix(mirrorSpec, "http://"):
-		cleanMirror, insecure = strings.TrimPrefix(mirrorSpec, "http://"), true
-	case strings.HasPrefix(mirrorSpec, "https://"):
-		cleanMirror = strings.TrimPrefix(mirrorSpec, "https://")
-	default:
-		insecure = c.isInsecure(mirrorHost(mirrorSpec))
+func (c *RegistryClient) parseMirrorRef(origRef name.Reference, mirrorSpec string) (name.Reference, bool, error) {
+	cleanMirror := strings.TrimSpace(mirrorSpec)
+	if strings.HasPrefix(strings.ToLower(cleanMirror), "http://") {
+		return nil, false, fmt.Errorf("mirror %q must not use plain http://", mirrorSpec)
 	}
-	cleanMirror = strings.TrimRight(cleanMirror, "/")
+	cleanMirror = strings.TrimRight(strings.TrimPrefix(cleanMirror, "https://"), "/")
 	if cleanMirror == "" {
-		return nil, fmt.Errorf("empty mirror host in %q", mirrorSpec)
+		return nil, false, fmt.Errorf("empty mirror host in %q", mirrorSpec)
 	}
+	insecure := c.isInsecure(mirrorHost(cleanMirror))
 	refStr := buildMirrorRef(cleanMirror, origRef)
-	var ref name.Reference
-	var err error
+	var (
+		ref name.Reference
+		err error
+	)
 	if insecure {
 		ref, err = name.ParseReference(refStr, name.Insecure)
 	} else {
 		ref, err = name.ParseReference(refStr)
 	}
+	return ref, insecure, err
+}
+
+func (c *RegistryClient) pullFromMirror(
+	ctx context.Context,
+	origRef name.Reference,
+	mirrorSpec string,
+) (v1.Image, error) {
+	ref, insecure, err := c.parseMirrorRef(origRef, mirrorSpec)
 	if err != nil {
 		return nil, err
 	}
@@ -321,8 +549,15 @@ func buildMirrorRef(cleanMirror string, origRef name.Reference) string {
 }
 
 func (c *RegistryClient) pullParsed(ctx context.Context, ref name.Reference, insecure bool) (v1.Image, error) {
-	opts := append(c.options(ctx, insecure), remote.WithPlatform(c.platform))
-	img, err := remote.Image(ref, opts...)
+	p, err := c.puller(insecure)
+	if err != nil {
+		return nil, err
+	}
+	desc, err := p.Get(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	img, err := desc.Image()
 	if err != nil {
 		return nil, err
 	}
@@ -357,18 +592,6 @@ func (c *RegistryClient) Sources() map[string]LayerSource {
 	return maps.Clone(c.sources)
 }
 
-// isInsecureMirrorRepo reports whether repository falls under an explicitly
-// configured http:// mirror prefix.
-func (c *RegistryClient) isInsecureMirrorRepo(repo string) bool {
-	r := strings.ToLower(strings.TrimSpace(repo))
-	for _, p := range c.insecureMirrorPrefixes {
-		if r == p || strings.HasPrefix(r, p+"/") {
-			return true
-		}
-	}
-	return false
-}
-
 // RemoteLayer returns the layer with digest from repository, as a mountable
 // layer so registries can mount it across repositories instead of copying it.
 func (c *RegistryClient) RemoteLayer(ctx context.Context, repository string, digest v1.Hash) (v1.Layer, error) {
@@ -379,7 +602,7 @@ func (c *RegistryClient) RemoteLayer(ctx context.Context, repository string, dig
 	if err := c.policy.CheckHost(repo.RegistryStr()); err != nil {
 		return nil, fmt.Errorf("blocked layer source repository %q: %w", repository, err)
 	}
-	insecure := c.isInsecure(repo.RegistryStr()) || c.isInsecureMirrorRepo(repo.Name())
+	insecure := c.isInsecure(repo.RegistryStr())
 	opts := []name.Option{}
 	if insecure {
 		opts = append(opts, name.Insecure)
@@ -388,15 +611,15 @@ func (c *RegistryClient) RemoteLayer(ctx context.Context, repository string, dig
 	if err != nil {
 		return nil, err
 	}
-	p, err := c.puller(ctx, insecure)
+	p, err := c.puller(insecure)
 	if err != nil {
 		return nil, err
 	}
 	return p.Layer(ctx, ref)
 }
 
-// puller returns a shared puller so layers from one repository reuse one token.
-func (c *RegistryClient) puller(_ context.Context, insecure bool) (*remote.Puller, error) {
+// puller returns a shared Puller so all pulls, descriptors, and layers reuse auth tokens.
+func (c *RegistryClient) puller(insecure bool) (*remote.Puller, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if p, ok := c.pullers[insecure]; ok {
@@ -404,7 +627,8 @@ func (c *RegistryClient) puller(_ context.Context, insecure bool) (*remote.Pulle
 	}
 	// Do not bind a single caller's context into the long-lived shared Puller;
 	// per-request contexts are passed to p.Layer(ctx, ref) / p.Get(ctx, ref).
-	p, err := remote.NewPuller(c.options(context.Background(), insecure)...)
+	opts := append(c.options(context.Background(), insecure), remote.WithPlatform(c.platform))
+	p, err := remote.NewPuller(opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -412,20 +636,31 @@ func (c *RegistryClient) puller(_ context.Context, insecure bool) (*remote.Pulle
 	return p, nil
 }
 
-// Push writes img once to the first destination and tags every other
-// destination in the same repository, returning the manifest digest.
-func (c *RegistryClient) Push(ctx context.Context, img v1.Image, destRefs []string) (string, error) {
-	return c.pushTaggable(ctx, "image", img, destRefs, func(ref name.Reference, opts []remote.Option) error {
-		return remote.Write(ref, img, opts...)
-	})
+// pusher returns a shared Pusher so pushes and concurrent secondary tag writes reuse auth tokens.
+func (c *RegistryClient) pusher(insecure bool) (*remote.Pusher, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if p, ok := c.pushers[insecure]; ok {
+		return p, nil
+	}
+	p, err := remote.NewPusher(c.options(context.Background(), insecure)...)
+	if err != nil {
+		return nil, err
+	}
+	c.pushers[insecure] = p
+	return p, nil
 }
 
-// PushIndex writes an OCI ImageIndex once to the first destination and tags every
-// other destination in the same repository, returning the index digest.
+// Push writes img once to the first destination and concurrently tags every
+// other destination in the same repository, returning the manifest digest.
+func (c *RegistryClient) Push(ctx context.Context, img v1.Image, destRefs []string) (string, error) {
+	return c.pushTaggable(ctx, "image", img, destRefs)
+}
+
+// PushIndex writes an OCI ImageIndex once to the first destination and
+// concurrently tags every other destination in the same repository.
 func (c *RegistryClient) PushIndex(ctx context.Context, idx v1.ImageIndex, destRefs []string) (string, error) {
-	return c.pushTaggable(ctx, "image index", idx, destRefs, func(ref name.Reference, opts []remote.Option) error {
-		return remote.WriteIndex(ref, idx, opts...)
-	})
+	return c.pushTaggable(ctx, "image index", idx, destRefs)
 }
 
 type digestableTaggable interface {
@@ -438,49 +673,67 @@ func (c *RegistryClient) pushTaggable(
 	kind string,
 	item digestableTaggable,
 	destRefs []string,
-	writeFn func(name.Reference, []remote.Option) error,
 ) (string, error) {
 	if len(destRefs) == 0 {
 		return "", fmt.Errorf("at least one destination reference is required")
 	}
-	refs := make([]name.Reference, 0, len(destRefs))
-	insecure := make([]bool, 0, len(destRefs))
+	type parsedDest struct {
+		ref      name.Reference
+		insecure bool
+	}
+	dests := make([]parsedDest, 0, len(destRefs))
 	for _, raw := range destRefs {
 		ref, ins, err := c.parseReference(raw)
 		if err != nil {
 			return "", fmt.Errorf("parse destination %q: %w", raw, err)
 		}
-		refs = append(refs, ref)
-		insecure = append(insecure, ins)
+		dests = append(dests, parsedDest{ref: ref, insecure: ins})
 	}
-	var written []name.Repository
-	for i, ref := range refs {
-		opts := c.options(ctx, insecure[i])
-		if containsRepo(written, ref.Context()) {
-			if err := remote.Put(ref, item, opts...); err != nil {
-				return "", fmt.Errorf("tag %s %q: %w", kind, ref.Name(), err)
-			}
+
+	written := map[string]bool{}
+	var secondary []parsedDest
+	for _, d := range dests {
+		repoKey := d.ref.Context().Name()
+		if written[repoKey] {
+			secondary = append(secondary, d)
 			continue
 		}
-		if err := writeFn(ref, opts); err != nil {
-			return "", fmt.Errorf("push %s %q: %w", kind, ref.Name(), err)
+		pusher, err := c.pusher(d.insecure)
+		if err != nil {
+			return "", err
 		}
-		written = append(written, ref.Context())
+		if err := pusher.Push(ctx, d.ref, item); err != nil {
+			return "", fmt.Errorf("push %s %q: %w", kind, d.ref.Name(), err)
+		}
+		written[repoKey] = true
 	}
+
+	// Tag remaining destinations in already-pushed repositories concurrently.
+	if len(secondary) > 0 {
+		g, gctx := errgroup.WithContext(ctx)
+		g.SetLimit(maxRegistryJobs)
+		for _, d := range secondary {
+			g.Go(func() error {
+				pusher, err := c.pusher(d.insecure)
+				if err != nil {
+					return err
+				}
+				if err := pusher.Put(gctx, d.ref, item); err != nil {
+					return fmt.Errorf("tag %s %q: %w", kind, d.ref.Name(), err)
+				}
+				return nil
+			})
+		}
+		if err := g.Wait(); err != nil {
+			return "", err
+		}
+	}
+
 	digest, err := item.Digest()
 	if err != nil {
 		return "", fmt.Errorf("compute %s digest: %w", kind, err)
 	}
 	return digest.String(), nil
-}
-
-func containsRepo(list []name.Repository, r name.Repository) bool {
-	for _, x := range list {
-		if x.Name() == r.Name() {
-			return true
-		}
-	}
-	return false
 }
 
 // FetchDescriptor fetches the remote descriptor (image or image index) for rawRef,
@@ -499,7 +752,11 @@ func (c *RegistryClient) FetchDescriptor(ctx context.Context, rawRef string) (*r
 				origRef.Name(), mirrorSpec, merr)
 		}
 	}
-	desc, err := remote.Get(origRef, c.options(ctx, insecure)...)
+	p, err := c.puller(insecure)
+	if err != nil {
+		return nil, err
+	}
+	desc, err := p.Get(ctx, origRef)
 	if err != nil {
 		return nil, fmt.Errorf("fetch image descriptor %q: %w", rawRef, err)
 	}
@@ -511,32 +768,15 @@ func (c *RegistryClient) fetchDescriptorFromMirror(
 	origRef name.Reference,
 	mirrorSpec string,
 ) (*remote.Descriptor, error) {
-	cleanMirror := mirrorSpec
-	var insecure bool
-	switch {
-	case strings.HasPrefix(mirrorSpec, "http://"):
-		cleanMirror, insecure = strings.TrimPrefix(mirrorSpec, "http://"), true
-	case strings.HasPrefix(mirrorSpec, "https://"):
-		cleanMirror = strings.TrimPrefix(mirrorSpec, "https://")
-	default:
-		insecure = c.isInsecure(mirrorHost(mirrorSpec))
-	}
-	cleanMirror = strings.TrimRight(cleanMirror, "/")
-	if cleanMirror == "" {
-		return nil, fmt.Errorf("empty mirror host in %q", mirrorSpec)
-	}
-	refStr := buildMirrorRef(cleanMirror, origRef)
-	var ref name.Reference
-	var err error
-	if insecure {
-		ref, err = name.ParseReference(refStr, name.Insecure)
-	} else {
-		ref, err = name.ParseReference(refStr)
-	}
+	ref, insecure, err := c.parseMirrorRef(origRef, mirrorSpec)
 	if err != nil {
 		return nil, err
 	}
-	return remote.Get(ref, c.options(ctx, insecure)...)
+	p, err := c.puller(insecure)
+	if err != nil {
+		return nil, err
+	}
+	return p.Get(ctx, ref)
 }
 
 // WriteTerminationLog writes "<text>\n" to terminationLogPath when non-empty.

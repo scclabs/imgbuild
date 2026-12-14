@@ -50,7 +50,7 @@ func writeTrackedLayer(
 		if err != nil {
 			return false, fmt.Errorf("stat %q: %w", rel, err)
 		}
-		entry, ok := snapshotEntryFor(rel, full, info)
+		entry, ok := snapshotEntryFor(full, info)
 		if !ok {
 			continue
 		}

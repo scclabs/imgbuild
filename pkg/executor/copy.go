@@ -76,14 +76,14 @@ type fastLayerBuilder struct {
 	usr     *mergedUsrResolver
 }
 
-func newFastLayerBuilder(now time.Time, base v1.Image, scratch bool) *fastLayerBuilder {
+func newFastLayerBuilder(now time.Time, base v1.Image, scratch bool, lim Limits) *fastLayerBuilder {
 	b := &fastLayerBuilder{
 		entries: make(map[string]fastEntry),
 		now:     now,
 		scratch: scratch,
 	}
 	if !scratch && base != nil {
-		b.usr = &mergedUsrResolver{img: base}
+		b.usr = &mergedUsrResolver{img: base, limits: lim}
 	}
 	return b
 }
@@ -424,7 +424,7 @@ func (s *rootfsCopySink) WriteFile(
 	if err != nil {
 		return err
 	}
-	if err := replaceExisting(destHost, resolvedRel, s.ms); err != nil {
+	if _, err := replaceExisting(destHost, resolvedRel, s.ms); err != nil {
 		return err
 	}
 
@@ -475,7 +475,7 @@ func (s *rootfsCopySink) WriteSymlink(relPath, target string, uid, gid int, modT
 	if err != nil {
 		return err
 	}
-	if err := replaceExisting(destHost, resolvedRel, s.ms); err != nil {
+	if _, err := replaceExisting(destHost, resolvedRel, s.ms); err != nil {
 		return err
 	}
 	if err := os.Symlink(target, destHost); err != nil {

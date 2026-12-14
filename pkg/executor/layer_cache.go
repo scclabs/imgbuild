@@ -28,8 +28,10 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/name"
@@ -41,15 +43,18 @@ import (
 )
 
 const (
-	// CacheMetadataFile stores deterministic stage cache entries inside OCILayout
+	// CacheMetadataFile stores deterministic stage/step cache entries inside OCILayout
 	// so the push container can publish a cache manifest without running user code.
 	CacheMetadataFile = "imgbuild-cache.json"
-	// cacheAnnotationKey stores JSON-encoded stage cache metadata in a cache image config label.
+	// cacheAnnotationKey stores JSON-encoded stage/step cache metadata in a cache image config label.
 	cacheAnnotationKey = "org.scclabs.imgbuild.cache.v1"
+	// maxCacheRecords bounds the metadata embedded into the cache image config label.
+	maxCacheRecords = 64
 )
 
-// CachedStageRecord describes a cached final stage image keyed by a deterministic
-// hash of its base image digest, platform, Dockerfile commands, and build context inputs.
+// CachedStageRecord describes a cached stage or step-prefix image keyed by a
+// deterministic hash of its base image digest, platform, build options,
+// cumulative Dockerfile commands, and targeted build context inputs.
 type CachedStageRecord struct {
 	Key        string          `json:"key"`
 	MediaType  types.MediaType `json:"mediaType,omitempty"`
@@ -59,9 +64,12 @@ type CachedStageRecord struct {
 }
 
 // CacheMetadata is written to OCILayout/imgbuild-cache.json by build and read by push.
+// Version 2 stores both full-stage entries (Stages) and cumulative per-step prefix
+// entries (Steps), remaining backward-compatible with Version 1 cache images.
 type CacheMetadata struct {
 	Version int                          `json:"version"`
-	Stages  map[string]CachedStageRecord `json:"stages"`
+	Stages  map[string]CachedStageRecord `json:"stages,omitempty"`
+	Steps   map[string]CachedStageRecord `json:"steps,omitempty"`
 }
 
 // loadRemoteCaches pulls cache metadata labels from CacheFrom references using pull credentials.
@@ -102,98 +110,234 @@ func loadRemoteCaches(ctx context.Context, reg *RegistryClient, refs []string) m
 		if repoName == "" {
 			continue
 		}
-		for k, rec := range meta.Stages {
-			if _, exists := out[k]; !exists {
-				// Always bind SourceRepo to the trusted --cache-from reference so a
-				// poisoned cache manifest cannot redirect layer pulls to another repo.
-				rec.SourceRepo = repoName
-				out[k] = rec
+		merge := func(src map[string]CachedStageRecord) {
+			for k, rec := range src {
+				if _, exists := out[k]; !exists {
+					// Always bind SourceRepo to the trusted --cache-from reference so a
+					// poisoned cache manifest cannot redirect layer pulls to another repo.
+					rec.SourceRepo = repoName
+					out[k] = rec
+				}
 			}
+		}
+		merge(meta.Steps)
+		merge(meta.Stages)
+	}
+	return out
+}
+
+type stageCacheInputs struct {
+	baseDigest       string
+	platform         v1.Platform
+	globalArgs       map[string]string
+	buildArgs        map[string]string
+	upstreamDigests  map[int]string
+	labels           map[string]string
+	annotations      map[string]string
+	runEnv           map[string]string
+	secretDigests    map[string]string
+	layerCompression string
+	preserveBaseUser bool
+	onBuildTriggers  []string
+	isFinalStage     bool
+}
+
+// computeSecretFileDigests computes one-way SHA-256 digests of mounted secret files
+// so rotating a secret invalidates stale cache entries without ever storing secret values.
+func computeSecretFileDigests(secretFiles map[string]string) map[string]string {
+	if len(secretFiles) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(secretFiles))
+	for id, p := range secretFiles {
+		h := sha256.New()
+		f, err := openRegularNoFollow(p)
+		if err == nil {
+			_, _ = io.Copy(h, io.LimitReader(f, 4*1024*1024))
+			_ = f.Close()
+			out[id] = hex.EncodeToString(h.Sum(nil))
+		} else {
+			out[id] = "missing:" + p
 		}
 	}
 	return out
 }
 
-// computeStageCacheKey computes a deterministic SHA-256 cache key covering the
-// stage's base image digest, platform, expanded commands, build args, upstream
-// stage digests, labels/annotations, secret metadata, and (when needed) context files.
-func computeStageCacheKey(
-	baseDigest string,
-	platform v1.Platform,
-	ps PlannedStage,
-	globalArgs, buildArgs map[string]string,
-	upstreamDigests map[int]string,
-	labels, annotations, secretFiles map[string]string,
-	getContextHash func() (string, error),
-) (string, error) {
-	h := sha256.New()
-	_, _ = io.WriteString(h, "v2\n")
-	_, _ = io.WriteString(h, baseDigest+"\n")
-	_, _ = io.WriteString(h, platform.OS+"/"+platform.Architecture+"/"+platform.Variant+"\n")
-	for _, k := range slices.Sorted(maps.Keys(globalArgs)) {
-		_, _ = io.WriteString(h, "G:"+k+"="+globalArgs[k]+"\n")
+// computeStepCacheKeys computes cumulative SHA-256 keys for every command index
+// in cmds, plus the final stage key. Context files are hashed selectively only
+// for the files referenced by each COPY/ADD/RUN --mount=type=bind command.
+func computeStepCacheKeys(
+	in stageCacheInputs,
+	cmds []instructions.Command,
+	contextDir string,
+	plan *PlannedDockerfile,
+	fallbackContextHash func() (string, error),
+) (stepKeys []string, stageKey string, err error) {
+	seed := sha256.New()
+	_, _ = io.WriteString(seed, "v3\n")
+	_, _ = io.WriteString(seed, in.baseDigest+"\n")
+	_, _ = io.WriteString(seed, in.platform.OS+"/"+in.platform.Architecture+"/"+in.platform.Variant+"\n")
+	_, _ = fmt.Fprintf(seed, "COMP:%s\nPBU:%t\n", in.layerCompression, in.preserveBaseUser)
+	for _, ob := range in.onBuildTriggers {
+		_, _ = io.WriteString(seed, "OB:"+ob+"\n")
 	}
-	for _, k := range slices.Sorted(maps.Keys(buildArgs)) {
-		_, _ = io.WriteString(h, "B:"+k+"="+buildArgs[k]+"\n")
+	for _, k := range slices.Sorted(maps.Keys(in.globalArgs)) {
+		_, _ = io.WriteString(seed, "G:"+k+"="+in.globalArgs[k]+"\n")
 	}
-	for _, idx := range slices.Sorted(maps.Keys(upstreamDigests)) {
-		_, _ = fmt.Fprintf(h, "U:%d=%s\n", idx, upstreamDigests[idx])
+	for _, k := range slices.Sorted(maps.Keys(in.buildArgs)) {
+		_, _ = io.WriteString(seed, "B:"+k+"="+in.buildArgs[k]+"\n")
 	}
-	for _, k := range slices.Sorted(maps.Keys(labels)) {
-		_, _ = io.WriteString(h, "L:"+k+"="+labels[k]+"\n")
+	for _, idx := range slices.Sorted(maps.Keys(in.upstreamDigests)) {
+		_, _ = fmt.Fprintf(seed, "U:%d=%s\n", idx, in.upstreamDigests[idx])
 	}
-	for _, k := range slices.Sorted(maps.Keys(annotations)) {
-		_, _ = io.WriteString(h, "A:"+k+"="+annotations[k]+"\n")
+	for _, k := range slices.Sorted(maps.Keys(in.runEnv)) {
+		_, _ = io.WriteString(seed, "RE:"+k+"="+in.runEnv[k]+"\n")
 	}
-	for _, k := range slices.Sorted(maps.Keys(secretFiles)) {
-		_, _ = io.WriteString(h, "S:"+k+"="+secretFiles[k]+"\n")
+	for _, k := range slices.Sorted(maps.Keys(in.secretDigests)) {
+		_, _ = io.WriteString(seed, "SD:"+k+"="+in.secretDigests[k]+"\n")
 	}
-	needsContext := false
-	for _, cmd := range ps.Commands {
+	if in.isFinalStage {
+		for _, k := range slices.Sorted(maps.Keys(in.labels)) {
+			_, _ = io.WriteString(seed, "L:"+k+"="+in.labels[k]+"\n")
+		}
+		for _, k := range slices.Sorted(maps.Keys(in.annotations)) {
+			_, _ = io.WriteString(seed, "A:"+k+"="+in.annotations[k]+"\n")
+		}
+	}
+
+	curKey := hex.EncodeToString(seed.Sum(nil))
+	if len(cmds) == 0 {
+		return nil, curKey, nil
+	}
+	stepKeys = make([]string, len(cmds))
+	for i, cmd := range cmds {
+		h := sha256.New()
+		_, _ = io.WriteString(h, curKey+"\n")
 		_, _ = io.WriteString(h, "CMD:"+cmd.Name()+":"+fmt.Sprint(cmd)+"\n")
-		switch c := cmd.(type) {
-		case *instructions.CopyCommand:
-			if strings.TrimSpace(c.From) == "" {
-				needsContext = true
-			}
-		case *instructions.AddCommand:
-			for _, src := range c.SourcePaths {
-				if !isHTTPURL(src) {
-					needsContext = true
-					break
-				}
-			}
-		case *instructions.RunCommand:
-			for _, m := range instructions.GetMounts(c) {
-				if m.Type == instructions.MountTypeBind && strings.TrimSpace(m.From) == "" {
-					needsContext = true
-					break
-				}
+		ctxHash, herr := hashCommandContextInputs(cmd, contextDir, plan, fallbackContextHash)
+		if herr != nil {
+			return nil, "", herr
+		}
+		if ctxHash != "" {
+			_, _ = io.WriteString(h, "CTX:"+ctxHash+"\n")
+		}
+		curKey = hex.EncodeToString(h.Sum(nil))
+		stepKeys[i] = curKey
+	}
+	return stepKeys, curKey, nil
+}
+
+// hashCommandContextInputs hashes only the context paths actually referenced by
+// cmd, falling back to full context hashing only when source patterns contain
+// unexpanded variable references ($VAR).
+func hashCommandContextInputs(
+	cmd instructions.Command,
+	contextDir string,
+	plan *PlannedDockerfile,
+	fallbackContextHash func() (string, error),
+) (string, error) {
+	if strings.TrimSpace(contextDir) == "" {
+		return "", nil
+	}
+	var patterns []string
+	switch c := cmd.(type) {
+	case *instructions.CopyCommand:
+		if strings.TrimSpace(c.From) != "" {
+			return "", nil
+		}
+		patterns = c.SourcePaths
+	case *instructions.AddCommand:
+		for _, src := range c.SourcePaths {
+			if !isHTTPURL(src) {
+				patterns = append(patterns, src)
 			}
 		}
+	case *instructions.RunCommand:
+		for _, m := range instructions.GetMounts(c) {
+			if m.Type == instructions.MountTypeBind && strings.TrimSpace(m.From) == "" {
+				src := strings.TrimSpace(m.Source)
+				if src == "" {
+					src = "."
+				}
+				patterns = append(patterns, src)
+			}
+		}
+	default:
+		return "", nil
 	}
-	if needsContext && getContextHash != nil {
-		ctxHash, err := getContextHash()
+	if len(patterns) == 0 {
+		return "", nil
+	}
+	for _, p := range patterns {
+		if strings.Contains(p, "$") {
+			if fallbackContextHash != nil {
+				return fallbackContextHash()
+			}
+			return computeContextDirHash(contextDir, plan)
+		}
+	}
+	return hashMatchedContextPatterns(contextDir, patterns, plan)
+}
+
+func hashMatchedContextPatterns(contextDir string, patterns []string, plan *PlannedDockerfile) (string, error) {
+	seen := map[string]bool{}
+	var relFiles []string
+	addPath := func(rel string) {
+		if rel == "" || rel == "." || seen[rel] {
+			return
+		}
+		seen[rel] = true
+		relFiles = append(relFiles, rel)
+	}
+	for _, pat := range patterns {
+		matches, err := matchSourcePattern(contextDir, pat, plan, true)
 		if err != nil {
-			return "", err
+			// Fall back to full context hash on unusual patterns.
+			return computeContextDirHash(contextDir, plan)
 		}
-		_, _ = io.WriteString(h, "CTX:"+ctxHash+"\n")
+		for _, m := range matches {
+			if !m.info.IsDir() {
+				addPath(m.rootRel)
+				continue
+			}
+			dirHost := hostPath(contextDir, m.rootRel)
+			_ = filepath.WalkDir(dirHost, func(p string, d fs.DirEntry, werr error) error {
+				if werr != nil {
+					return nil
+				}
+				subOS, rerr := filepath.Rel(dirHost, p)
+				if rerr != nil || subOS == "." {
+					return nil
+				}
+				subRel := filepath.ToSlash(subOS)
+				ctxRel := joinRel(m.relPath, subRel)
+				if ctxRel == ".git" || strings.HasPrefix(ctxRel, ".git/") {
+					if d.IsDir() {
+						return filepath.SkipDir
+					}
+					return nil
+				}
+				if plan != nil {
+					if ignored, ierr := plan.IsIgnored(ctxRel); ierr == nil && ignored {
+						if d.IsDir() && !plan.HasIgnoreExceptions {
+							return filepath.SkipDir
+						}
+						return nil
+					}
+				}
+				addPath(joinRel(m.rootRel, subRel))
+				return nil
+			})
+		}
 	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	slices.Sort(relFiles)
+	return hashFileListParallel(contextDir, relFiles)
 }
 
 func computeContextDirHash(contextDir string, plan *PlannedDockerfile) (string, error) {
 	if strings.TrimSpace(contextDir) == "" {
 		return "", nil
 	}
-	h := sha256.New()
-	if err := hashContextDir(h, contextDir, plan); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
-func hashContextDir(h io.Writer, contextDir string, plan *PlannedDockerfile) error {
 	var paths []string
 	err := filepath.WalkDir(contextDir, func(p string, d fs.DirEntry, werr error) error {
 		if werr != nil {
@@ -222,33 +366,79 @@ func hashContextDir(h io.Writer, contextDir string, plan *PlannedDockerfile) err
 		return nil
 	})
 	if err != nil {
-		return err
+		return "", err
 	}
 	slices.Sort(paths)
-	for _, rel := range paths {
-		full := filepath.Join(contextDir, filepath.FromSlash(rel))
-		info, serr := os.Lstat(full)
-		if serr != nil {
-			continue
+	return hashFileListParallel(contextDir, paths)
+}
+
+// hashFileListParallel hashes each sorted path concurrently with a bounded worker
+// pool and combines the per-file digests in deterministic sorted order.
+func hashFileListParallel(contextDir string, paths []string) (string, error) {
+	if len(paths) == 0 {
+		h := sha256.New()
+		return hex.EncodeToString(h.Sum(nil)), nil
+	}
+	digests := make([][sha256.Size]byte, len(paths))
+	errs := make([]error, len(paths))
+	workers := min(max(runtime.GOMAXPROCS(0), 1), 8)
+	if len(paths) < 16 || workers <= 1 {
+		for i, rel := range paths {
+			digests[i], errs[i] = hashOneContextPath(contextDir, rel)
 		}
-		_, _ = fmt.Fprintf(h, "F:%s:%o:%d\n", rel, info.Mode(), info.Size())
-		if info.Mode().IsRegular() {
-			f, oerr := os.Open(full)
-			if oerr != nil {
-				return oerr
-			}
-			_, cerr := io.Copy(h, f)
-			_ = f.Close()
-			if cerr != nil {
-				return cerr
-			}
-		} else if info.Mode()&os.ModeSymlink != 0 {
-			if target, lerr := os.Readlink(full); lerr == nil {
-				_, _ = io.WriteString(h, "L:"+target+"\n")
-			}
+	} else {
+		jobs := make(chan int, len(paths))
+		for i := range paths {
+			jobs <- i
+		}
+		close(jobs)
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Go(func() {
+				for i := range jobs {
+					digests[i], errs[i] = hashOneContextPath(contextDir, paths[i])
+				}
+			})
+		}
+		wg.Wait()
+	}
+
+	master := sha256.New()
+	for i := range paths {
+		if errs[i] != nil {
+			return "", errs[i]
+		}
+		_, _ = master.Write(digests[i][:])
+	}
+	return hex.EncodeToString(master.Sum(nil)), nil
+}
+
+func hashOneContextPath(contextDir, rel string) ([sha256.Size]byte, error) {
+	h := sha256.New()
+	full := filepath.Join(contextDir, filepath.FromSlash(rel))
+	info, serr := os.Lstat(full)
+	if serr != nil {
+		return [sha256.Size]byte{}, nil
+	}
+	_, _ = fmt.Fprintf(h, "F:%s:%o:%d\n", rel, info.Mode(), info.Size())
+	if info.Mode().IsRegular() {
+		f, oerr := openRegularNoFollow(full)
+		if oerr != nil {
+			return [sha256.Size]byte{}, oerr
+		}
+		_, cerr := io.Copy(h, f)
+		_ = f.Close()
+		if cerr != nil {
+			return [sha256.Size]byte{}, cerr
+		}
+	} else if info.Mode()&os.ModeSymlink != 0 {
+		if target, lerr := os.Readlink(full); lerr == nil {
+			_, _ = io.WriteString(h, "L:"+target+"\n")
 		}
 	}
-	return nil
+	var out [sha256.Size]byte
+	h.Sum(out[:0])
+	return out, nil
 }
 
 // reconstructCachedImage rebuilds a v1.Image from a CachedStageRecord using remote
@@ -281,7 +471,7 @@ func reconstructCachedImage(
 	if err != nil {
 		return nil, err
 	}
-	insecure := reg.isInsecure(repo.RegistryStr()) || reg.isInsecureMirrorRepo(repo.Name())
+	insecure := reg.isInsecure(repo.RegistryStr())
 	for _, desc := range rec.Layers {
 		layer, lerr := reg.RemoteLayer(ctx, rec.SourceRepo, desc.Digest)
 		if lerr != nil {
@@ -321,7 +511,7 @@ func pushCacheManifest(
 		}
 		return err
 	}
-	if len(meta.Stages) == 0 {
+	if len(meta.Stages) == 0 && len(meta.Steps) == 0 {
 		return nil
 	}
 	rawMeta, err := json.Marshal(meta)
@@ -345,55 +535,73 @@ func pushCacheManifest(
 	return err
 }
 
-// pruneCacheDir enforces maxBytes on a local PVC cache directory by evicting
-// oldest regular files by modification time until total size <= maxBytes.
+// pruneCacheDir enforces maxBytes on a local PVC cache directory under an
+// exclusive advisory lock, evicting least-recently-used layer blobs while
+// leaving RUN --mount=type=cache directories ("mounts/") intact.
 func pruneCacheDir(cacheDir string, maxBytes int64, logger func(string, ...any)) {
 	if strings.TrimSpace(cacheDir) == "" || maxBytes <= 0 {
 		return
 	}
-	type cacheFile struct {
-		path    string
-		size    int64
-		modTime time.Time
-	}
-	var files []cacheFile
-	var total int64
-	_ = filepath.WalkDir(cacheDir, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+	_ = withDirLock(cacheDir, true, func() error {
+		type cacheFile struct {
+			path    string
+			size    int64
+			modTime time.Time
+		}
+		var files []cacheFile
+		var total int64
+		_ = filepath.WalkDir(cacheDir, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			rel, rerr := filepath.Rel(cacheDir, p)
+			if rerr == nil && (rel == "mounts" || strings.HasPrefix(rel, "mounts"+string(filepath.Separator))) {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if d.IsDir() {
+				return nil
+			}
+			// Never evict lock files or in-flight atomic temp files.
+			if strings.HasPrefix(d.Name(), ".") {
+				return nil
+			}
+			info, serr := d.Info()
+			if serr != nil || !info.Mode().IsRegular() {
+				return nil
+			}
+			total += info.Size()
+			files = append(files, cacheFile{path: p, size: info.Size(), modTime: info.ModTime()})
+			return nil
+		})
+		if total <= maxBytes {
 			return nil
 		}
-		info, serr := d.Info()
-		if serr != nil || !info.Mode().IsRegular() {
-			return nil
+		slices.SortFunc(files, func(a, b cacheFile) int {
+			if a.modTime.Before(b.modTime) {
+				return -1
+			}
+			if a.modTime.After(b.modTime) {
+				return 1
+			}
+			return strings.Compare(a.path, b.path)
+		})
+		evicted := 0
+		for _, f := range files {
+			if total <= maxBytes {
+				break
+			}
+			if err := os.Remove(f.path); err == nil {
+				total -= f.size
+				evicted++
+			}
 		}
-		total += info.Size()
-		files = append(files, cacheFile{path: p, size: info.Size(), modTime: info.ModTime()})
+		if evicted > 0 && logger != nil {
+			logger("Pruned local build cache dir=%s evicted=%d remainingBytes=%d maxBytes=%d",
+				cacheDir, evicted, total, maxBytes)
+		}
 		return nil
 	})
-	if total <= maxBytes {
-		return
-	}
-	slices.SortFunc(files, func(a, b cacheFile) int {
-		if a.modTime.Before(b.modTime) {
-			return -1
-		}
-		if a.modTime.After(b.modTime) {
-			return 1
-		}
-		return strings.Compare(a.path, b.path)
-	})
-	evicted := 0
-	for _, f := range files {
-		if total <= maxBytes {
-			break
-		}
-		if err := os.Remove(f.path); err == nil {
-			total -= f.size
-			evicted++
-		}
-	}
-	if evicted > 0 && logger != nil {
-		logger("Pruned local build cache dir=%s evicted=%d remainingBytes=%d maxBytes=%d",
-			cacheDir, evicted, total, maxBytes)
-	}
 }

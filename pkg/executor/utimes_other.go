@@ -22,3 +22,7 @@ import "time"
 
 // restoreSymlinkTimes is a no-op where symlink timestamps cannot be set.
 func restoreSymlinkTimes(string, time.Time) {}
+
+func isReadOnlyFS(string) bool { return false }
+
+func withDirLock(_ string, _ bool, fn func() error) error { return fn() }

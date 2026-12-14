@@ -25,15 +25,14 @@ import (
 	"strings"
 	"time"
 
-	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
-	// to ensure that exec-entrypoint and run can make use of them.
-	_ "k8s.io/client-go/plugin/pkg/client/auth"
-
+	batchv1 "k8s.io/api/batch/v1"
+	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
+	eventsv1 "k8s.io/api/events/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
-	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
@@ -54,8 +53,11 @@ var (
 )
 
 func init() {
-	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
-
+	utilruntime.Must(corev1.AddToScheme(scheme))
+	utilruntime.Must(batchv1.AddToScheme(scheme))
+	utilruntime.Must(networkingv1.AddToScheme(scheme))
+	utilruntime.Must(eventsv1.AddToScheme(scheme))
+	utilruntime.Must(coordinationv1.AddToScheme(scheme))
 	utilruntime.Must(imgbuildv1alpha1.AddToScheme(scheme))
 	// +kubebuilder:scaffold:scheme
 }
@@ -83,6 +85,7 @@ type managerFlags struct {
 	buildRunEnv                                                 stringList
 	customCAConfigMap                                           string
 	httpProxy, httpsProxy, noProxy                              string
+	proxyStrictDNS                                              bool
 	allowedBaseImagePrefixes                                    stringList
 	jobTTL                                                      time.Duration
 	succeededJobTTL                                             time.Duration
@@ -154,8 +157,10 @@ func bindManagerFlags(fs *flag.FlagSet, f *managerFlags) {
 	fs.StringVar(&f.httpProxy, "http-proxy", "", "Optional HTTP proxy URL for builds.")
 	fs.StringVar(&f.httpsProxy, "https-proxy", "", "Optional HTTPS proxy URL for builds.")
 	fs.StringVar(&f.noProxy, "no-proxy", "", "Optional comma-separated NO_PROXY list for builds.")
+	fs.BoolVar(&f.proxyStrictDNS, "proxy-strict-dns", false,
+		"Fail closed if target DNS resolution fails before forwarding through an outbound proxy.")
 	fs.Var(&f.allowedBaseImagePrefixes, "allowed-base-image-prefix",
-		"Allowed FROM base image prefix (e.g. harbor.example.com/base/). Can be repeated.")
+		"Allowed FROM base image prefix (e.g. registry.example.com/base/). Can be repeated.")
 	fs.DurationVar(&f.jobTTL, "job-ttl", imagebuild.DefaultJobTTL,
 		"How long a failed build Job is kept for logs. Successful Jobs are deleted right away unless --succeeded-job-ttl>0.")
 	fs.DurationVar(&f.succeededJobTTL, "succeeded-job-ttl", 0,
@@ -247,6 +252,7 @@ func (f *managerFlags) buildConfig() (imagebuild.Config, error) {
 		HTTPProxy:                       f.httpProxy,
 		HTTPSProxy:                      f.httpsProxy,
 		NoProxy:                         f.noProxy,
+		ProxyStrictDNS:                  f.proxyStrictDNS,
 		AllowedBaseImagePrefixes:        f.allowedBaseImagePrefixes,
 		JobTTL:                          f.jobTTL,
 		SucceededJobTTL:                 f.succeededJobTTL,
@@ -373,7 +379,7 @@ func main() {
 	flag.BoolVar(&enableHTTP2, "enable-http2", false, "If set, HTTP/2 will be enabled for the metrics server")
 	bindManagerFlags(flag.CommandLine, &mf)
 	opts := zap.Options{
-		Development: true,
+		Development: false,
 	}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
@@ -463,23 +469,13 @@ func main() {
 	restCfg.Burst = mf.burst
 
 	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
-		Scheme:                 scheme,
-		Cache:                  controller.CacheOptions(),
-		Metrics:                metricsServerOptions,
-		HealthProbeBindAddress: probeAddr,
-		LeaderElection:         enableLeaderElection,
-		LeaderElectionID:       "imgbuild.scclabs.dev",
-		// LeaderElectionReleaseOnCancel defines if the leader should step down voluntarily
-		// when the Manager ends. This requires the binary to immediately end when the
-		// Manager is stopped, otherwise, this setting is unsafe. Setting this significantly
-		// speeds up voluntary leader transitions as the new leader don't have to wait
-		// LeaseDuration time first.
-		//
-		// In the default scaffold provided, the program ends immediately after
-		// the manager stops, so would be fine to enable this option. However,
-		// if you are doing or is intended to do any operation such as perform cleanups
-		// after the manager stops then its usage might be unsafe.
-		// LeaderElectionReleaseOnCancel: true,
+		Scheme:                        scheme,
+		Cache:                         controller.CacheOptionsForShard(mf.shardIndex, mf.shardTotal),
+		Metrics:                       metricsServerOptions,
+		HealthProbeBindAddress:        probeAddr,
+		LeaderElection:                enableLeaderElection,
+		LeaderElectionID:              "imgbuild.scclabs.dev",
+		LeaderElectionReleaseOnCancel: true,
 	})
 	if err != nil {
 		setupLog.Error(err, "Failed to start manager")
@@ -500,6 +496,10 @@ func main() {
 			Insecure:        buildConfig.RegistryInsecure,
 			AllowedHosts:    buildConfig.AllowedHosts,
 			AllowedCIDRs:    buildConfig.AllowedCIDRs,
+			HTTPProxy:       buildConfig.HTTPProxy,
+			HTTPSProxy:      buildConfig.HTTPSProxy,
+			NoProxy:         buildConfig.NoProxy,
+			StrictProxyDNS:  buildConfig.ProxyStrictDNS,
 		})
 		if err != nil {
 			setupLog.Error(err, "Invalid token-exchange configuration")
@@ -518,6 +518,7 @@ func main() {
 		APIReader:               mgr.GetAPIReader(),
 		Recorder:                mgr.GetEventRecorder("imgbuild"),
 		Config:                  buildConfig,
+		OperatorNamespace:       operatorNS,
 		TokenExchanger:          tokenExchanger,
 		NetworkPolicy:           netpol,
 		MaxConcurrentReconciles: mf.maxConcurrentReconciles,

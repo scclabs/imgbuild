@@ -242,12 +242,27 @@ func TestImageBuildTokenExchangeSingleArchLifecycle(t *testing.T) {
 		t.Fatalf("unexpected push dockerconfigjson: %+v", pushDockerCfg)
 	}
 
-	// Mark Job complete and reconcile -> ephemeral Secrets MUST be deleted even with retain-job=true!
+	// Mark Job complete (with terminated push pod) and reconcile -> ephemeral Secrets MUST be deleted even with retain-job=true!
 	now := metav1.Now()
 	job.Status.Succeeded = 1
 	job.Status.CompletionTime = &now
 	job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
 	if err := rawClient.Status().Update(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawClient.Create(ctx, &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "demo-build-pod",
+			Namespace: "team-a-build",
+			Labels:    map[string]string{naming.LabelImageBuild: "demo-build"},
+		},
+		Status: corev1.PodStatus{
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name:  imagebuild.ContainerPush,
+				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0, Message: testDigest}},
+			}},
+		},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := rec.Reconcile(ctx, req); err != nil {

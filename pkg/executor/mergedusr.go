@@ -39,10 +39,11 @@ const maxMergedUsrHops = 8
 // directory. The base layers are only scanned, headers only, when a write
 // touches a candidate path.
 type mergedUsrResolver struct {
-	img      v1.Image
-	resolved map[string]bool
-	links    map[string]string
-	err      error
+	img        v1.Image
+	limits     Limits
+	scannedAll bool
+	links      map[string]string
+	err        error
 }
 
 func (r *mergedUsrResolver) rewrite(norm string) (string, error) {
@@ -76,35 +77,27 @@ func (r *mergedUsrResolver) resolveCandidate(cand string) (string, bool, error) 
 	if r.err != nil {
 		return "", false, r.err
 	}
-	if r.resolved[cand] {
-		t, ok := r.links[cand]
-		return t, ok, nil
+	if !r.scannedAll {
+		// Scan ALL merged-usr candidates in a single pass on the first hit so
+		// writing to /bin and /lib never downloads/decompresses base layers twice.
+		found, err := scanBaseSymlinks(r.img, mergedUsrCandidates, r.limits)
+		if err != nil {
+			r.err = err
+			return "", false, err
+		}
+		r.links = found
+		r.scannedAll = true
 	}
-	// Scan only the specific candidate needed by this destination so layers stop
-	// as soon as that single path is resolved (instead of scanning all layers for
-	// rarely-present candidates like lib32/libx32).
-	found, err := scanBaseSymlinks(r.img, []string{cand})
-	if err != nil {
-		r.err = err
-		return "", false, err
-	}
-	if r.resolved == nil {
-		r.resolved = make(map[string]bool, 4)
-		r.links = make(map[string]string, 4)
-	}
-	r.resolved[cand] = true
-	if t, ok := found[cand]; ok {
-		r.links[cand] = t
-		return t, true, nil
-	}
-	return "", false, nil
+	t, ok := r.links[cand]
+	return t, ok, nil
 }
 
-// scanBaseSymlinks reads the base layers top-down, headers only, and returns
-// the candidates that are symlinks in the final filesystem, mapped to their
-// cleaned target relative to the root. Whiteouts and opaque directories hide
+// scanBaseSymlinks reads the base layers top-down, headers only, bounded by lim,
+// and returns the candidates that are symlinks in the final filesystem, mapped to
+// their cleaned target relative to the root. Whiteouts and opaque directories hide
 // lower layers.
-func scanBaseSymlinks(img v1.Image, candidates []string) (map[string]string, error) {
+func scanBaseSymlinks(img v1.Image, candidates []string, lim Limits) (map[string]string, error) {
+	lim = lim.withDefaults()
 	layers, err := img.Layers()
 	if err != nil {
 		return nil, fmt.Errorf("read base image layers: %w", err)
@@ -120,7 +113,7 @@ func scanBaseSymlinks(img v1.Image, candidates []string) (map[string]string, err
 		if err != nil {
 			return nil, fmt.Errorf("open base layer %d: %w", i, err)
 		}
-		found, hides, err := scanLayerHeaders(rc, isCand, resolved, links)
+		found, hides, err := scanLayerHeaders(rc, isCand, resolved, links, lim)
 		_ = rc.Close()
 		if err != nil {
 			return nil, fmt.Errorf("scan base layer %d: %w", i, err)
@@ -146,10 +139,17 @@ func scanLayerHeaders(
 	r io.Reader,
 	isCand, resolved map[string]bool,
 	links map[string]string,
+	lim Limits,
 ) (map[string]bool, []hide, error) {
+	lim = lim.withDefaults()
+	const tarHeaderOverheadPerEntry = 1024
+	streamLimit := max(lim.MaxLayerBytes+int64(lim.MaxLayerEntries)*tarHeaderOverheadPerEntry, lim.MaxLayerBytes)
+	lr := &io.LimitedReader{R: r, N: streamLimit + 1}
+
 	found := map[string]bool{}
 	var hides []hide
-	tr := tar.NewReader(r)
+	tr := tar.NewReader(lr)
+	entries := 0
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
@@ -157,6 +157,13 @@ func scanLayerHeaders(
 		}
 		if err != nil {
 			return nil, nil, err
+		}
+		if lr.N <= 0 {
+			return nil, nil, fmt.Errorf("%w: base layer stream exceeds %d bytes", ErrLimitExceeded, lim.MaxLayerBytes)
+		}
+		entries++
+		if entries > lim.MaxLayerEntries {
+			return nil, nil, fmt.Errorf("%w: base layer exceeds %d entries", ErrLimitExceeded, lim.MaxLayerEntries)
 		}
 		clean, err := CleanTarPath(hdr.Name)
 		if err != nil || clean == "" {

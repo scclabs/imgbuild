@@ -20,13 +20,11 @@
 - **SSRF 与网络防护**：在 IP 层逐连接校验，覆盖 DNS rebinding、代理路由与重定向。始终拒绝 loopback、link-local 与云元数据地址；私有网段仅对配置的仓库、镜像代理和白名单主机放行。可选为每个构建命名空间创建 NetworkPolicy（默认拒绝 RFC1918/CGNAT/ULA/link-local）。
 - **凭据**：
   - 默认模式（`--push-auth-mode=build-namespace-secret`）：推送 Secret `imgbuild-registry`（或 `credentialsSecretRef`）放在 `<ns>-build` 中，算子对 Secret 保持纯只读。
-  - 平台免常驻推送凭据模式（`--push-auth-mode=token-exchange`）：算子仅在自身系统命名空间持有只读挂载的最小权限 System Robot，按需通过标准 OCI Distribution v2 Bearer Token Exchange 为每次构建换取单仓库短效 JWT 写入 `<ns>-build` 临时 Secret（`imgbuild-job-*`），Job 终态立即删除，零 Harbor 私有 API 依赖。
-  - 拉取凭据为 `<ns>-build` 中带 `imgbuild.scclabs.dev/pull-secret=true` 标签的 Secret（`token-exchange` 模式下还会自动为同租户私有基础镜像、公共前缀及经 `registryMirrors` 改写的代理仓库换取只读短效 pull Token）。
-- **高效推送**：
-  - 基础镜像层跨仓库挂载、不重复上传。
-  - 多 tag 只推送一次 manifest。
-  - 支持 `zstd` 层压缩与成功 Job 延迟回收缓冲（默认 `5m`，便于日志采集落盘）。
-  - 终态 `ImageBuild` 的调谐只读缓存、不写 API。
+  - 平台免常驻推送凭据模式（`--push-auth-mode=token-exchange`）：算子仅在自身系统命名空间持有只读挂载的最小权限 System Robot，按需通过标准 OCI Distribution v2 Bearer Token Exchange 为每次构建换取单仓库短效 JWT 写入 `<ns>-build` 临时 Secret（`imgbuild-job-*`），Job 终态立即删除，零具体仓库厂商私有 API 依赖。
+  - 拉取凭据为 `<ns>-build` 中带 `imgbuild.scclabs.dev/pull-secret=true` 标签的 Secret（`token-exchange` 模式下还会自动为同租户私有基础镜像、公共前缀及经 `registryMirrors` 改写的代理仓库换取只读短效 pull Token，并挂载到独立高优先级凭据目录）。
+- **高性能与大规模扩展**：
+  - **执行器侧**：基础镜像层跨仓库挂载、多 tag 并发推送、OCI 1.1 `zstd` 压缩、按步前缀远端层缓存（`v2` 元数据，向后兼容 `v1`）、`O(subtree)` 目录索引 `MetaStore`、中间阶段 rootfs 用完即毁、原子 flock 安全真 LRU 本地缓存。
+  - **控制面侧**：终态 `ImageBuild` 调谐零 API 读写、水平分片 Informer 内存隔离（`O(N/K)`）、`O(1)` 并发限流与事件驱动排队即时唤醒。
 
 ## CRD 概览
 
@@ -39,12 +37,12 @@
 ```bash
 helm install imgbuild oci://ghcr.io/scclabs/charts/imgbuild \
   --namespace imgbuild-system --create-namespace \
-  --set config.registry=harbor.example.com
+  --set config.registry=registry.example.com
 
 # 为命名空间 team-a 准备推送凭据（首个构建也会自动创建 team-a-build）
 kubectl create namespace team-a-build
 kubectl -n team-a-build create secret docker-registry imgbuild-registry \
-  --docker-server=harbor.example.com --docker-username=robot --docker-password='***'
+  --docker-server=registry.example.com --docker-username=robot --docker-password='***'
 
 kubectl -n team-a apply -f config/samples/imgbuild_v1alpha1_imagebuild.yaml
 kubectl -n team-a get imb -w

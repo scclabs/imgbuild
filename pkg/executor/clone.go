@@ -77,9 +77,10 @@ type CloneOptions struct {
 	// CAFile optionally points to a PEM CA bundle trusted by git.
 	CAFile string
 	// HTTPProxy, HTTPSProxy, and NoProxy optionally configure git's HTTPS proxy.
-	HTTPProxy  string
-	HTTPSProxy string
-	NoProxy    string
+	HTTPProxy      string
+	HTTPSProxy     string
+	NoProxy        string
+	StrictProxyDNS bool
 	// MetaDir optionally receives commit.txt and source.txt metadata after checkout.
 	MetaDir string
 	// TerminationLog optionally receives the resolved 40-char commit SHA on success.
@@ -115,13 +116,14 @@ type cloneTarget struct {
 
 func (o CloneOptions) policy() *netguard.Policy {
 	return &netguard.Policy{
-		AllowedHosts:  o.AllowedHosts,
-		AllowedCIDRs:  o.AllowedCIDRs,
-		AllowLoopback: o.AllowLoopback,
-		Resolver:      o.Resolver,
-		HTTPProxy:     o.HTTPProxy,
-		HTTPSProxy:    o.HTTPSProxy,
-		NoProxy:       o.NoProxy,
+		AllowedHosts:   o.AllowedHosts,
+		AllowedCIDRs:   o.AllowedCIDRs,
+		AllowLoopback:  o.AllowLoopback,
+		Resolver:       o.Resolver,
+		HTTPProxy:      o.HTTPProxy,
+		HTTPSProxy:     o.HTTPSProxy,
+		NoProxy:        o.NoProxy,
+		StrictProxyDNS: o.StrictProxyDNS,
 	}
 }
 
@@ -206,6 +208,10 @@ func (t *cloneTarget) gitConfigArgs(caFile string) []string {
 		"-c", "http.followRedirects=false",
 		"-c", "protocol.allow=never",
 		"-c", "protocol.https.allow=always",
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "core.fsmonitor=false",
+		"-c", "credential.helper=",
+		"-c", "submodule.recurse=false",
 		"-c", "safe.directory=*",
 	)
 	if ca := strings.TrimSpace(caFile); ca != "" {
@@ -263,10 +269,11 @@ func ReadGitCredentials(authDir string) (username, secret string, err error) {
 const GitAuthHostEnv = "IMGBUILD_GIT_AUTH_HOST"
 
 // RunGitAskPass answers git's GIT_ASKPASS prompt by reading credentials from IMGBUILD_GIT_AUTH_DIR.
+// When IMGBUILD_GIT_AUTH_HOST is set, it fails closed if the prompt host is missing or does not match.
 func RunGitAskPass(prompt string, out io.Writer) error {
 	if expectedHost := strings.TrimSpace(os.Getenv(GitAuthHostEnv)); expectedHost != "" {
-		if promptHost := extractHostFromAskPassPrompt(prompt); promptHost != "" &&
-			!strings.EqualFold(promptHost, expectedHost) {
+		promptHost := extractHostFromAskPassPrompt(prompt)
+		if promptHost == "" || !strings.EqualFold(promptHost, expectedHost) {
 			return fmt.Errorf("refusing git credentials for host %q (expected %q)", promptHost, expectedHost)
 		}
 	}
@@ -449,7 +456,15 @@ func Clone(ctx context.Context, o CloneOptions) error {
 		stderr = rwErr
 	}
 
-	cfg := target.gitConfigArgs(o.CAFile)
+	effectiveCA, cleanupCA, err := prepareCloneCABundle(o.CAFile, home)
+	if err != nil {
+		return err
+	}
+	if cleanupCA != nil {
+		defer cleanupCA()
+	}
+
+	cfg := target.gitConfigArgs(effectiveCA)
 	run := func(name string, extraCfg []string, args ...string) error {
 		allArgs := make([]string, 0, len(cfg)+len(extraCfg)+len(args))
 		allArgs = append(allArgs, cfg...)
@@ -467,39 +482,8 @@ func Clone(ctx context.Context, o CloneOptions) error {
 	if err := run("init", nil, "init", "-q", o.Dest); err != nil {
 		return err
 	}
-	attempts, delay := o.FetchAttempts, o.FetchRetryDelay
-	if attempts <= 0 {
-		attempts = DefaultFetchAttempts
-	}
-	if delay <= 0 {
-		delay = DefaultFetchRetryDelay
-	}
-	fetchArgs := []string{"-C", o.Dest, "fetch", "-q"}
-	if !o.FullHistory {
-		depth := o.Depth
-		if depth <= 0 {
-			depth = 1
-		}
-		fetchArgs = append(fetchArgs, "--depth", strconv.Itoa(depth))
-	}
-	fetchArgs = append(fetchArgs, "--no-recurse-submodules", "--", target.url.String(), rev)
-
-	for attempt := 1; ; attempt++ {
-		err = run("fetch", nil, fetchArgs...)
-		if err == nil {
-			break
-		}
-		if attempt >= attempts {
-			return redactSecret(fmt.Errorf("%w (after %d attempts)", err, attempts), secretVal)
-		}
-		_, _ = fmt.Fprintf(stderr, "Retrying the git fetch in %s, attempt %d of %d failed: %v\n",
-			delay, attempt, attempts, err)
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(delay):
-		}
-		delay *= 2
+	if err := runGitFetchWithRetry(ctx, o, target.url.String(), rev, secretVal, stderr, run); err != nil {
+		return err
 	}
 	if err := run("checkout", nil, "-C", o.Dest, "checkout", "-q", "FETCH_HEAD"); err != nil {
 		return err
@@ -517,6 +501,65 @@ func Clone(ctx context.Context, o CloneOptions) error {
 		}
 	}
 	return nil
+}
+
+func prepareCloneCABundle(caFile, home string) (string, func(), error) {
+	effectiveCA := strings.TrimSpace(caFile)
+	if effectiveCA == "" {
+		return "", nil, nil
+	}
+	info, serr := os.Stat(effectiveCA)
+	if serr != nil || !info.Mode().IsRegular() {
+		return effectiveCA, nil, nil
+	}
+	combinedCA, cleanupCA, cerr := buildCombinedCABundle("", effectiveCA, home)
+	if cerr != nil {
+		return "", nil, fmt.Errorf("prepare combined CA bundle for git: %w", cerr)
+	}
+	return combinedCA, cleanupCA, nil
+}
+
+func runGitFetchWithRetry(
+	ctx context.Context,
+	o CloneOptions,
+	repoURL, rev, secretVal string,
+	stderr io.Writer,
+	run func(name string, extraCfg []string, args ...string) error,
+) error {
+	attempts, delay := o.FetchAttempts, o.FetchRetryDelay
+	if attempts <= 0 {
+		attempts = DefaultFetchAttempts
+	}
+	if delay <= 0 {
+		delay = DefaultFetchRetryDelay
+	}
+	fetchArgs := []string{"-C", o.Dest, "fetch", "-q"}
+	if !o.FullHistory {
+		depth := o.Depth
+		if depth <= 0 {
+			depth = 1
+		}
+		fetchArgs = append(fetchArgs, "--depth", strconv.Itoa(depth))
+	}
+	fetchArgs = append(fetchArgs, "--no-recurse-submodules", "--", repoURL, rev)
+
+	for attempt := 1; ; attempt++ {
+		err := run("fetch", nil, fetchArgs...)
+		if err == nil {
+			return nil
+		}
+		if attempt >= attempts {
+			return redactSecret(fmt.Errorf("%w (after %d attempts)", err, attempts), secretVal)
+		}
+		_, _ = fmt.Fprintf(stderr, "Retrying the git fetch in %s, attempt %d of %d failed: %v\n",
+			delay, attempt, attempts, err)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+		delay *= 2
+	}
 }
 
 const maxSubmoduleDepth = 8
@@ -579,11 +622,23 @@ func checkoutSubmodules(
 	if err != nil {
 		return err
 	}
+	root, rerr := os.OpenRoot(repoDir)
+	if rerr != nil {
+		return fmt.Errorf("open submodule root %q: %w", repoDir, rerr)
+	}
+	defer func() { _ = root.Close() }()
+
 	for _, subPath := range pathsOut {
 		cleanSub := path.Clean("/" + strings.ReplaceAll(subPath, "\\", "/"))
 		cleanSub = strings.TrimPrefix(cleanSub, "/")
 		if cleanSub == "" || cleanSub == "." {
 			continue
+		}
+		if err := ensureNoParentSymlinkInRoot(root, cleanSub); err != nil {
+			return fmt.Errorf("submodule path %q rejected: %w", subPath, err)
+		}
+		if info, lerr := root.Lstat(filepath.FromSlash(cleanSub)); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("submodule path %q must not be a symlink", subPath)
 		}
 		childDir := filepath.Join(repoDir, filepath.FromSlash(cleanSub))
 		if !isWithinRoot(repoDir, childDir) {
@@ -640,8 +695,10 @@ func writeCloneMetadata(ctx context.Context, gitBin, dest, repoURL, metaDir, ter
 		if err := os.WriteFile(filepath.Join(metaDir, MetaCommitFile), []byte(sha+"\n"), defaultRegPerm); err != nil {
 			return fmt.Errorf("write commit metadata: %w", err)
 		}
-		if err := os.WriteFile(filepath.Join(metaDir, MetaSourceFile), []byte(repoURL+"\n"), defaultRegPerm); err != nil {
-			return fmt.Errorf("write source metadata: %w", err)
+		if sanitized := netguard.SanitizeSourceURL(repoURL); sanitized != "" {
+			if err := os.WriteFile(filepath.Join(metaDir, MetaSourceFile), []byte(sanitized+"\n"), defaultRegPerm); err != nil {
+				return fmt.Errorf("write source metadata: %w", err)
+			}
 		}
 	}
 	if strings.TrimSpace(termLog) != "" {

@@ -31,7 +31,7 @@ var (
 	stageDurationSeconds = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Name:    "imgbuild_stage_duration_seconds",
-			Help:    "Per-container stage duration (clone, build, push, index) in seconds.",
+			Help:    "Per-container stage duration (clone, build, push, copy) in seconds.",
 			Buckets: []float64{1, 5, 15, 30, 60, 180, 300, 600, 1800},
 		},
 		[]string{"stage"},

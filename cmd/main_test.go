@@ -19,6 +19,7 @@ package main
 import (
 	"flag"
 	"os"
+	"os/exec"
 	"regexp"
 	"strings"
 	"testing"
@@ -47,7 +48,7 @@ func TestHelmValuesAndCLIFlagsParity(t *testing.T) {
 		rendered[m[1]] = true
 	}
 	known := map[string]bool{
-		"metrics-bind-address": true, "metrics-secure": true,
+		"metrics-bind-address": true, "metrics-secure": true, "metrics-cert-path": true,
 		"health-probe-bind-address": true, "leader-elect": true,
 	}
 	fs.VisitAll(func(f *flag.Flag) {
@@ -76,6 +77,8 @@ func TestBuildConfigFromFlags(t *testing.T) {
 		"--build-node-selector=pool=build",
 		`--build-tolerations=[{"key":"build","operator":"Exists","effect":"NoSchedule"}]`,
 		"--build-cpu-limit=",
+		"--max-image-size=",
+		"--proxy-strict-dns=true",
 		"--allowed-cidr=10.1.0.0/16",
 	}); err != nil {
 		t.Fatal(err)
@@ -86,6 +89,12 @@ func TestBuildConfigFromFlags(t *testing.T) {
 	}
 	if c.RegistryMirrors["docker.io"] != "mirror.example.com/docker.io" || c.NodeSelector["pool"] != "build" {
 		t.Fatalf("config = %+v", c)
+	}
+	if !c.ProxyStrictDNS {
+		t.Fatal("expected ProxyStrictDNS=true")
+	}
+	if !c.MaxImageSize.IsZero() {
+		t.Fatalf("empty --max-image-size should disable limit, got %s", c.MaxImageSize.String())
 	}
 	if len(c.Tolerations) != 1 || c.Tolerations[0].Effect != corev1.TaintEffectNoSchedule {
 		t.Fatalf("tolerations = %+v", c.Tolerations)
@@ -99,6 +108,7 @@ func TestBuildConfigFromFlags(t *testing.T) {
 
 	for _, bad := range [][]string{
 		{"--registry-mirror=docker.io"},
+		{"--registry-mirror=docker.io=http://mirror.example.com"},
 		{"--build-node-selector=pool"},
 		{"--build-tolerations=nope"},
 		{"--build-memory-limit=lots"},
@@ -116,4 +126,91 @@ func TestBuildConfigFromFlags(t *testing.T) {
 			t.Errorf("buildConfig(%v) = nil error", bad)
 		}
 	}
+}
+
+func TestHelmChartTemplateModes(t *testing.T) {
+	helmBin, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm binary not in PATH")
+	}
+	render := func(setArgs ...string) string {
+		t.Helper()
+		args := append([]string{"template", "imgbuild", "../charts/imgbuild", "--namespace", "imgbuild-system"}, setArgs...)
+		out, err := exec.Command(helmBin, args...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("helm template %v failed: %v\n%s", setArgs, err, string(out))
+		}
+		return string(out)
+	}
+
+	t.Run("default mode keeps secrets read-only and omits optional RBAC", func(t *testing.T) {
+		out := render()
+		if strings.Contains(out, "imgbuild-token-exchange") {
+			t.Fatal("default mode must not render token-exchange ClusterRole")
+		}
+		if strings.Contains(out, "imgbuild-metrics-auth") {
+			t.Fatal("default mode must not render metrics-auth ClusterRole")
+		}
+		if !strings.Contains(out, "--max-image-size=50Gi") {
+			t.Fatal("default mode must pass --max-image-size=50Gi")
+		}
+	})
+
+	t.Run("empty maxImageSize disables limit explicitly", func(t *testing.T) {
+		out := render("--set", "config.limits.maxImageSize=")
+		if !strings.Contains(out, "- --max-image-size=\n") {
+			t.Fatalf("expected explicit empty --max-image-size= flag when maxImageSize is empty")
+		}
+	})
+
+	t.Run("token-exchange renders secret RBAC and single-key items projection", func(t *testing.T) {
+		out := render(
+			"--set", "config.registry=registry.example.com",
+			"--set", "config.pushAuthMode=token-exchange",
+			"--set", "config.systemPushCredentialsSecret=sys-push",
+			"--set", "config.proxy.strictDNS=true",
+		)
+		for _, want := range []string{
+			"name: imgbuild-token-exchange",
+			"--system-push-credentials-file=/etc/imgbuild/system-push/.dockerconfigjson",
+			"--proxy-strict-dns=true",
+			"items:",
+			"key: .dockerconfigjson",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("token-exchange manifest missing %q", want)
+			}
+		}
+	})
+
+	t.Run("secure metrics renders metrics-auth RBAC, TLS mount, and https ServiceMonitor", func(t *testing.T) {
+		out := render(
+			"--set", "metrics.enabled=true",
+			"--set", "metrics.secure=true",
+			"--set", "metrics.tlsSecret=metrics-tls",
+			"--set", "metrics.serviceMonitor.enabled=true",
+		)
+		for _, want := range []string{
+			"name: imgbuild-metrics-auth",
+			"tokenreviews",
+			"subjectaccessreviews",
+			"--metrics-cert-path=/etc/imgbuild/metrics-certs",
+			"scheme: https",
+			"bearerTokenFile:",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("secure metrics manifest missing %q", want)
+			}
+		}
+	})
+
+	t.Run("operatorNetworkPolicy avoids wide-open egress", func(t *testing.T) {
+		out := render("--set", "operatorNetworkPolicy.enabled=true")
+		if strings.Contains(out, "egress:\n    - {}") {
+			t.Fatal("operatorNetworkPolicy must not default to wide-open egress [{}]")
+		}
+		if !strings.Contains(out, "port: 6443") {
+			t.Fatal("operatorNetworkPolicy default egress should allow Kubernetes API port 6443")
+		}
+	})
 }

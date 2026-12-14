@@ -79,12 +79,13 @@ func (f *prootNoSeccompFlag) IsBoolFlag() bool {
 
 // networkFlags are the network policy flags shared by every subcommand.
 type networkFlags struct {
-	allowHosts stringList
-	allowCIDRs stringList
-	caFile     string
-	httpProxy  string
-	httpsProxy string
-	noProxy    string
+	allowHosts     stringList
+	allowCIDRs     stringList
+	caFile         string
+	httpProxy      string
+	httpsProxy     string
+	noProxy        string
+	proxyStrictDNS bool
 }
 
 func (n *networkFlags) register(fs *flag.FlagSet) {
@@ -94,9 +95,11 @@ func (n *networkFlags) register(fs *flag.FlagSet) {
 	fs.StringVar(&n.httpProxy, "http-proxy", "", "Optional HTTP proxy URL")
 	fs.StringVar(&n.httpsProxy, "https-proxy", "", "Optional HTTPS proxy URL")
 	fs.StringVar(&n.noProxy, "no-proxy", "", "Optional comma-separated NO_PROXY list")
+	fs.BoolVar(&n.proxyStrictDNS, "proxy-strict-dns", false,
+		"Fail closed if target DNS resolution fails before forwarding through an outbound proxy")
 }
 
-// registryFlags are the registry flags shared by build, push, and index.
+// registryFlags are the registry flags shared by build, push, and copy.
 type registryFlags struct {
 	networkFlags
 	insecure stringList
@@ -139,6 +142,7 @@ func (r *registryFlags) options() (executor.RegistryOptions, error) {
 		HTTPProxy:          r.httpProxy,
 		HTTPSProxy:         r.httpsProxy,
 		NoProxy:            r.noProxy,
+		StrictProxyDNS:     r.proxyStrictDNS,
 	}, nil
 }
 
@@ -205,6 +209,7 @@ func parseClone(args []string) (executor.CloneOptions, error) {
 	o.HTTPProxy = net.httpProxy
 	o.HTTPSProxy = net.httpsProxy
 	o.NoProxy = net.noProxy
+	o.StrictProxyDNS = net.proxyStrictDNS
 	return o, nil
 }
 
@@ -250,6 +255,7 @@ func parseFetchArchive(args []string) (executor.ArchiveOptions, error) {
 	o.HTTPProxy = net.httpProxy
 	o.HTTPSProxy = net.httpsProxy
 	o.NoProxy = net.noProxy
+	o.StrictProxyDNS = net.proxyStrictDNS
 	return o, nil
 }
 
@@ -465,7 +471,7 @@ func run(ctx context.Context, args []string) error {
 		if err := executor.Clone(ctx, o); err != nil {
 			return err
 		}
-		log.Printf("Cloned repository url=%s revision=%s dest=%s", o.URL, o.Revision, o.Dest)
+		log.Printf("Cloned repository url=%s revision=%s dest=%s", netguard.SanitizeSourceURL(o.URL), o.Revision, o.Dest)
 		return nil
 	case "git-askpass":
 		prompt := ""
@@ -481,7 +487,7 @@ func run(ctx context.Context, args []string) error {
 		if err := executor.FetchArchive(ctx, o); err != nil {
 			return err
 		}
-		log.Printf("Fetched archive url=%s dest=%s", o.URL, o.Dest)
+		log.Printf("Fetched archive url=%s dest=%s", netguard.SanitizeSourceURL(o.URL), o.Dest)
 		return nil
 	case "build":
 		o, err := parseBuild(rest)

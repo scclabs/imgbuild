@@ -60,11 +60,28 @@ const (
 	BuildViewRole = "imgbuild-build-view"
 	// BuildNamespaceSuffix names the build namespace of a namespace.
 	BuildNamespaceSuffix = "-build"
+	// MaxNamespaceLength is the Kubernetes DNS-1123 label length limit for namespaces.
+	MaxNamespaceLength = 63
 )
+
+// TerminationResult is the structured JSON payload written to /dev/termination-log
+// by push/copy containers and parsed by the controller.
+type TerminationResult struct {
+	Digest     string   `json:"digest"`
+	SizeBytes  int64    `json:"sizeBytes,omitempty"`
+	LayerCount int32    `json:"layerCount,omitempty"`
+	Warnings   []string `json:"warnings,omitempty"`
+}
 
 // BuildNamespace is the namespace where the image builds of namespace run.
 // It enforces the restricted Pod Security level.
 func BuildNamespace(namespace string) string { return namespace + BuildNamespaceSuffix }
+
+// BuildNamespaceValid reports whether BuildNamespace(namespace) fits within the
+// Kubernetes 63-character DNS-1123 label limit.
+func BuildNamespaceValid(namespace string) bool {
+	return namespace != "" && len(namespace)+len(BuildNamespaceSuffix) <= MaxNamespaceLength
+}
 
 // SourceOfBuildNamespace is the namespace whose builds run in buildNamespace.
 func SourceOfBuildNamespace(buildNamespace string) string {
@@ -76,14 +93,15 @@ func IsBuildNamespace(ns string) bool {
 	return strings.HasSuffix(ns, BuildNamespaceSuffix) && len(ns) > len(BuildNamespaceSuffix)
 }
 
-// IsProtectedNamespace reports whether ns is a system or reserved namespace
-// that imgbuild must never mutate as a tenant namespace.
-func IsProtectedNamespace(ns string) bool {
-	if ns == "" || strings.HasPrefix(ns, "kube-") || IsBuildNamespace(ns) {
+// IsProtectedNamespace reports whether ns is a system, reserved, or operator
+// namespace that imgbuild must never mutate. Build namespaces (<tenant>-build)
+// are not considered protected unless they match a protected prefix (e.g. kube-*)
+// or equal operatorNamespace.
+func IsProtectedNamespace(ns, operatorNamespace string) bool {
+	if ns == "" || strings.HasPrefix(ns, "kube-") || ns == "default" {
 		return true
 	}
-	switch ns {
-	case "default", "kube-system", "kube-public", "kube-node-lease", "imgbuild-system":
+	if operatorNamespace != "" && ns == operatorNamespace {
 		return true
 	}
 	return false

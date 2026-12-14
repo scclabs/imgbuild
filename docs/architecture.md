@@ -1,6 +1,6 @@
 # 架构与安全边界
 
-`imgbuild` 专注于 `ImageBuild` CRD 编排与零特权构建/导入 Job 执行，不耦合具体仓库厂商（如 Harbor）的私有管理 API，支持静态 `<ns>-build` Secret 与标准 OCI Distribution v2 Bearer Token Exchange 两种推送鉴权模式。
+`imgbuild` 专注于 `ImageBuild` CRD 编排与零特权构建/导入 Job 执行，零具体仓库厂商私有管理 API 依赖，支持静态 `<ns>-build` Secret 与标准 OCI Distribution v2 Bearer Token Exchange 两种推送鉴权模式。
 
 ## 构建流程
 
@@ -55,7 +55,7 @@
   - 控制器在自身发布命名空间只读挂载最小权限 System Robot（仅 `repository: pull, push`），该凭据永不离开系统命名空间、永不挂载进构建 Pod。
   - 每次构建启动前，控制器通过标准 OCI Distribution v2 `/v2/` 挑战与 Bearer Token 交换（强制 `pkg/netguard` IP 层校验且禁止重定向），仅对目标单仓库 `<prefix><ns>/<repo>` 换取短效推送 JWT，写入带 `Job` `OwnerReference` 的 `<ns>-build/imgbuild-job-<hash>-push`；若 Dockerfile 或 `source.image` 引用了同租户、公共前缀（支持逗号分隔多前缀，如 `public/,proxy/`）或经 `registryMirrors` 改写的私有基础镜像，额外换取严格只读的 `<ns>-build/imgbuild-job-<hash>-pull`（严格禁止跨租户前缀）。
   - Job 进入终态（含失败与 `retain-job=true`）或被取消/删除时，控制器立即删除对应临时 Token Secret。
-- **拉取 Secret**：`<ns>-build` 中带 `imgbuild.scclabs.dev/pull-secret=true` 标签的 `dockerconfigjson` Secret 始终以 `Optional` projected volume 只读挂载。`build` 通过 `--auth-dir` 读取拉取凭据；`push` 通过 `--pull-auth-dir` 仅在拉取未打包基础层时使用拉取凭据，并通过 `--auth-dir` 仅在推送目标镜像时使用推送凭据，两者物理隔离、互不混用。
+- **拉取 Secret**：`<ns>-build` 中带 `imgbuild.scclabs.dev/pull-secret=true` 标签的 `dockerconfigjson` Secret（严格排除推送 Secret、默认推送 Secret `imgbuild-registry` 与临时 `imgbuild-job-*`）以 `Optional` projected volume 只读挂载。`token-exchange` 模式生成的临时只读拉取 Secret 单独挂载在更高优先级目录（`/var/run/imgbuild/job-pull`）。`build` 通过 `--auth-dir` 读取拉取凭据；`push` 通过 `--pull-auth-dir` 仅在拉取未打包基础层时使用拉取凭据，并通过 `--auth-dir` 仅在推送目标镜像时使用推送凭据，两者物理隔离、互不混用。
 
 ## 控制面
 
@@ -64,11 +64,12 @@
   - 默认模式下 `guardedClient` 拒绝一切 `*corev1.Secret` 写操作；仅当 `--push-auth-mode=token-exchange` 时，允许对 `*-build` 命名空间内以 `imgbuild-job-` 开头且带 `app.kubernetes.io/managed-by=imgbuild`、`imgbuild.scclabs.dev/job-auth=true` 标签的临时 Token Secret 执行 `Create`/`Patch`/`Delete`，绝不允许写业务命名空间或任何其他 Secret。
 - **跨命名空间清理**：OwnerReference 不能跨命名空间，所以由 finalizer `imgbuild.scclabs.dev/finalizer` 在删除 `ImageBuild` 时清理 `<ns>-build` 中的 Job。
 - **命名空间回收**：`imgbuild-namespace-gc` 控制器监听命名空间元数据。业务命名空间被删除时，它删除由算子创建且标签匹配的 `<ns>-build`；删除前会先确认业务命名空间确实已不存在。
-- **规模**：
-  - 缓存只保存带构建标签的 Job、Pod 与 NetworkPolicy，命名空间只缓存元数据，终态 `ImageBuild` 的 Dockerfile 与脚本会从缓存中裁掉。
-  - finalizer 与 status 写入使用 merge patch。
-  - 终态构建的调谐不访问 API server。
-  - 默认 32 个调谐协程，客户端限速 200 QPS / 400 burst。
+- **规模与性能**：
+  - 缓存只保存带构建标签的 Job、Pod 与 NetworkPolicy，命名空间只缓存元数据，终态 `ImageBuild` 的 Dockerfile 与脚本会从缓存中裁掉；开启水平分片（`--shard-total > 1`）时，Informer 变换器将非本分片对象裁剪为极简标识桩，使内存占用按 `O(N/K)` 线性下降。
+  - finalizer 与 status 写入使用带乐观锁的 merge patch；静态校验失败的构建在挂载 finalizer 前直接进入终态，受保护命名空间直接跳过零写入。
+  - 终态构建的稳态调谐零 API 读、零 API 写（含 `token-exchange` 模式，临时 Secret 在进入终态时按确定性名称即时清理，无需列举 Secret）。
+  - 并发限流采用按命名空间与全局 `O(1)` 计数及事件驱动唤醒通道（槽位释放毫秒级唤醒排队构建，不再轮询风暴）；默认 32 个调谐协程，客户端限速 200 QPS / 400 burst。
+  - 执行器侧采用 `O(subtree)` 目录索引 `MetaStore`、缓存路径解析、并行目录快照、按步前缀远端缓存（`v2`）、多阶段中间 rootfs 用完即毁、复用 `Puller`/`Pusher` 与多 tag 并发推送、以及带 SHA-256 校验与 flock 并发保护的真 LRU 本地缓存。
 
 ## RBAC 角色
 
@@ -79,9 +80,10 @@
   - `secrets`：get、list。
   - `persistentvolumeclaims`：get（仅检测可选缓存 PVC 是否已存在）。
   - `networkpolicies`：get、list、watch、create、patch。
-  - `imagebuilds` 及其 status：读写。
-  - `events`：写。
+  - `imagebuilds`：get、list、watch、patch、delete；`imagebuilds/status`：get、patch；`imagebuilds/finalizers`：update。
+  - `events`：create、patch。
 - `<fullname>-token-exchange`：仅当 Helm `config.pushAuthMode=token-exchange` 时由 `templates/token-exchange-rbac.yaml` 渲染，授予 `secrets` 的 `create`、`patch`、`delete`（配合 `guardedClient` 严格限定为 `*-build` 下的 `imgbuild-job-*` 临时 Secret）。
+- `<fullname>-metrics-auth`：仅当 Helm `metrics.enabled=true` 且 `metrics.secure=true` 时由 `templates/metrics-auth-rbac.yaml` 渲染，授予 `authentication.k8s.io/tokenreviews` 与 `authorization.k8s.io/subjectaccessreviews` 的 `create` 权限以支持 HTTPS 指标鉴权。
 - `imgbuild-edit` / `imgbuild-view`：`ImageBuild` 的读写和只读权限，默认聚合到内置 `admin`/`edit`/`view` 角色（`rbac.aggregateToDefaultRoles`），支持通过 `rbac.extraEditAggregationLabels` / `rbac.extraViewAggregationLabels` 扩展自定义聚合标签。
 - `imgbuild-build-view`：在 `<ns>-build` 中绑定给需要查看构建日志的用户，只读 `jobs`、`pods` 与 `pods/log`，不含 Secret。
 
