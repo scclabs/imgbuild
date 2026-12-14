@@ -5,7 +5,7 @@
 ```bash
 helm install imgbuild oci://ghcr.io/scclabs/charts/imgbuild \
   --namespace imgbuild-system --create-namespace \
-  --set config.registry=harbor.example.com
+  --set config.registry=registry.example.com
 ```
 
 Chart 会安装以下资源：
@@ -33,13 +33,13 @@ kubectl get imb -A
 ```bash
 kubectl create namespace team-a-build   # 可选，首个 ImageBuild 会自动创建
 kubectl -n team-a-build create secret docker-registry imgbuild-registry \
-  --docker-server=harbor.example.com --docker-username=robot --docker-password='***'
+  --docker-server=registry.example.com --docker-username=robot --docker-password='***'
 ```
 
 - **推送模式**：
   - `config.pushAuthMode=build-namespace-secret`（默认）：读取 `<ns>-build` 中静态推送 Secret（默认 `imgbuild-registry` 或 `spec.destination.credentialsSecretRef`，类型为 `kubernetes.io/dockerconfigjson`）。算子对 Secret 保持纯只读。
   - `config.pushAuthMode=token-exchange`：算子从只读挂载的 `config.systemPushCredentialsSecret`（存放于 `imgbuild` 发布命名空间、永不挂载进构建 Pod）通过标准 OCI Distribution v2 Token Auth 为每个 Job 换取单仓库短效 Bearer JWT，写入带 `Job` `OwnerReference` 的 `<ns>-build/imgbuild-job-*` 临时 Secret，并在 Job 终态（含失败与 `retain-job=true`）立即删除。若 `ImageBuild` 显式指定 `spec.destination.credentialsSecretRef` 或 `spec.destination.registry`，则自动回退到静态 Secret 模式。
-- **源凭据 Secret**：`<ns>-build` 中带 `imgbuild.scclabs.dev/source-secret=true` 标签的 Secret，用于私有 Git 或 HTTPS 归档拉取，仅向 `clone` 容器投影 `username`/`password`/`token` 白名单键。
+- **源凭据 Secret**：`<ns>-build` 中带 `imgbuild.scclabs.dev/source-secret=true` 标签的 Secret，用于私有 Git、HTTPS 归档拉取（向 `clone` 容器仅投影 `username`/`password`/`token` 白名单键）或外部私有 OCI 镜像导入 `source.image`（`kubernetes.io/dockerconfigjson` 类型，仅挂载给 `copy` 容器）。
 - **构建密钥 Secret**：`<ns>-build` 中带 `imgbuild.scclabs.dev/build-secret=true` 标签的 Secret，通过 `spec.build.secrets` 与 `RUN --mount=type=secret` 只读挂载到 `build` 容器。
 - **拉取 Secret**：`<ns>-build` 中带 `imgbuild.scclabs.dev/pull-secret=true` 标签的 `dockerconfigjson` Secret，会以只读方式挂载到 `build` 与 `push` 容器，用于拉取私有基础镜像；在 `token-exchange` 模式下，还会为同租户前缀及 `tokenExchangePublicPrefix` 下的私有 `FROM` 基础镜像自动换取只读短效 pull Token。
 - 仅拥有 `<ns>` 中 `pods/exec` 等权限的普通成员无法接触 `<ns>-build` 中的凭据。如需让他们查看构建日志，可在 `<ns>-build` 中绑定 `imgbuild-build-view`。该角色不含 Secret 读权限。
@@ -62,7 +62,7 @@ kubectl -n team-a-build create secret docker-registry imgbuild-registry \
 - 拒绝所有入站。
 - 出站放行 DNS。
 - 默认拒绝集群内其他业务命名空间的 Pod 横向流量（避免不可信 `RUN` 绕过执行器 Go 层校验扫描集群内服务）；如需访问集群内仓库或服务，通过 `config.buildNetworkPolicy.allowedNamespaces`（`--build-allowed-namespace`）精确放行目标命名空间。
-- 放行除 `deniedCIDRs` 以外的所有集群外地址，`deniedCIDRs` 默认为 link-local。
+- 放行除 `deniedCIDRs` 以外的所有集群外地址，`deniedCIDRs` 默认排除 link-local（`169.254.0.0/16`、`fe80::/10`）、RFC1918（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`）、CGNAT（`100.64.0.0/10`）与 IPv6 ULA（`fc00::/7`）。
 
 ## 构建隔离与可选沙箱
 
@@ -72,7 +72,7 @@ kubectl -n team-a-build create secret docker-registry imgbuild-registry \
 
 ## 镜像加速代理（Registry Mirrors）
 
-`config.registryMirrors` 可把拉取基础镜像的请求转发到镜像代理。它只作用于拉取，不影响推送目标：
+`config.registryMirrors` 可把拉取基础镜像的请求转发到镜像代理。它只作用于拉取，不影响推送目标；镜像代理值格式为 `host[:port][/path]`（不允许 `http://` 明文前缀；如需不安全仓库访问仅通过 `config.registryInsecure` 配置）：
 
 ```yaml
 config:
@@ -128,7 +128,7 @@ EOF
 | `config.layerCompression` | `gzip` | 新构建层压缩格式（`gzip` 或 OCI 1.1 `zstd`） |
 | `config.buildRunEnv` | `{}` | 仅注入 `RUN` 子进程的平台级构建期环境变量（如 `PIP_INDEX_URL`、`HF_ENDPOINT`，不写入镜像 `ENV`） |
 | `config.customCAConfigMapName` | `""` | 每个 `<ns>-build` 中可选的自定义 CA ConfigMap 名（键 `ca-certificates.crt`） |
-| `config.proxy.httpProxy` / `.httpsProxy` / `.noProxy` | `""` | 构建容器可选 HTTP/HTTPS 出网代理与排除列表（受 `netguard` SSRF 前置校验） |
+| `config.proxy.httpProxy` / `.httpsProxy` / `.noProxy` / `.strictDNS` | `""` / `false` | 构建容器与 Token Exchange 可选 HTTP/HTTPS 出网代理、排除列表及严格 DNS 失败关闭模式（受 `netguard` SSRF 前置校验） |
 | `config.allowedBaseImagePrefixes` | `[]` | 可选基础镜像与 `source.image` 仓库白名单前缀 |
 | `config.jobTTL` | `1h` | 失败 Job 的保留时长 |
 | `config.succeededJobTTL` | `5m` | 成功 Job 保留时长（便于日志采集器落盘，`0s` 立即删除） |
@@ -137,8 +137,8 @@ EOF
 | `config.limits.maxBuildTimeout` / `.maxBuildCPULimit` / `.maxBuildMemoryLimit` / `.maxBuildStorageLimit` | `4h` / `""` | 单构建 `spec.timeout`/`spec.resources`/`spec.storageLimit` 的平台上界 |
 | `config.limits.maxImageSize` / `.maxLayerBytes` / `.maxFileBytes` / `.maxLayerEntries` | `50Gi` / `""` / `""` / `0` | 推送/导入镜像总压缩大小硬限与执行器解压安全上限 |
 | `config.buildCacheClaimName` / `.buildCacheMaxBytes` | `""` / `0` | 可选基础镜像层缓存 PVC 及其 LRU 容量上限（字节） |
-| `metrics.enabled` / `.secure` / `.port` / `.serviceMonitor.*` | `false` / `false` / `8080` | 暴露 Prometheus `/metrics` Service 与可选 `ServiceMonitor` |
-| `podDisruptionBudget.*` / `topologySpreadConstraints` / `operatorNetworkPolicy.enabled` | `false` / `[]` / `false` | 算子高可用 PDB、拓扑分布与自身 NetworkPolicy |
+| `metrics.enabled` / `.secure` / `.port` / `.tlsSecret` / `.serviceMonitor.*` | `false` / `false` / `8080` / `""` | 暴露 Prometheus `/metrics` Service、可选 HTTPS TLS Secret（开启 `secure` 时自动渲染 `metrics-auth-rbac.yaml`）与 `ServiceMonitor` |
+| `podDisruptionBudget.*` / `topologySpreadConstraints` / `operatorNetworkPolicy.enabled` / `.egress` | `false` / `[]` / `false` / `[]` | 算子高可用 PDB、拓扑分布与自身 NetworkPolicy（`egress` 为空时默认仅放行 DNS 53 与 443/6443/8443） |
 | `config.buildNetworkPolicy.enabled` / `.allowedNamespaces` / `.deniedCIDRs` | `false` / `[]` / link-local + RFC1918 + CGNAT + ULA | 构建命名空间 NetworkPolicy |
 | `config.pushAuthMode` | `build-namespace-secret` | 推送鉴权模式（`build-namespace-secret` 或 `token-exchange`）；仅 `token-exchange` 渲染 `token-exchange-rbac.yaml` |
 | `config.systemPushCredentialsSecret` / `.systemPushCredentialsKey` | `""` / `.dockerconfigjson` | 发布命名空间中保存 System Robot `dockerconfigjson` 的 Secret（`token-exchange` 模式必填，只读挂载进控制器 Pod） |
@@ -175,7 +175,7 @@ EOF
 | `--layer-compression` | `gzip` | 新构建层压缩格式（`gzip` 或 `zstd`） |
 | `--build-run-env` | — | 可重复，格式 `K=V`，仅注入 `RUN` 子进程的构建期环境变量 |
 | `--custom-ca-configmap` | `""` | 每个 `<ns>-build` 中可选的自定义 CA 证书包 ConfigMap 名称 |
-| `--http-proxy` / `--https-proxy` / `--no-proxy` | `""` | 构建容器可选 HTTP/HTTPS 代理及 `NO_PROXY` 列表 |
+| `--http-proxy` / `--https-proxy` / `--no-proxy` / `--proxy-strict-dns` | `""` / `false` | 构建容器与 Token Exchange 可选 HTTP/HTTPS 代理、`NO_PROXY` 列表及严格 DNS 失败关闭模式 |
 | `--allowed-base-image-prefix` | — | 可重复，允许 `FROM` / `source.image` 引用的基础镜像前缀白名单 |
 | `--job-ttl` | `1h` | 失败 Job 保留时长 |
 | `--succeeded-job-ttl` | `0s` | 成功 Job 保留时长（Chart 默认 `5m`，`0s` 立即删除） |
@@ -188,14 +188,15 @@ EOF
 | `--build-cache-claim-name` / `--build-cache-max-bytes` | `""` / `0` | 基础镜像层缓存 PVC 名称与 LRU 容量上限（字节） |
 | `--build-network-policy` | `false` | 在构建命名空间创建 NetworkPolicy |
 | `--build-allowed-namespace` | — | 可重复，NetworkPolicy 允许出站访问的集群内命名空间（如集群内仓库命名空间） |
-| `--build-denied-cidr` | link-local | 可重复，NetworkPolicy 禁止的出站地址段 |
+| `--build-denied-cidr` | link-local + RFC1918 + CGNAT + ULA | 可重复，NetworkPolicy 禁止的出站地址段 |
 | `--max-concurrent-reconciles` | `32` | 并发调谐工作协程数 |
 | `--shard-index` / `--shard-total` | `0` / `0` | 水平分片索引与总分片数（`<=1` 不分片） |
 | `--kube-api-qps` / `--kube-api-burst` | `200` / `400` | 访问 Kubernetes API 的客户端限速 |
 | `--leader-elect` | `false` | 选主开关 |
 | `--health-probe-bind-address` | `:8081` | `/healthz`、`/readyz` |
 | `--metrics-bind-address` | `0` | 指标服务地址 |
-| `--metrics-secure` | `true` | 指标走 HTTPS |
+| `--metrics-secure` | `true` | 指标走 HTTPS（启用 TokenReview/SubjectAccessReview 鉴权） |
+| `--metrics-cert-path` | `""` | 可选 HTTPS 指标服务端证书目录（包含 `tls.crt` / `tls.key`） |
 | `--enable-http2` | `false` | 是否为指标服务启用 HTTP/2 |
 | `--push-auth-mode` | `build-namespace-secret` | 推送鉴权模式：`build-namespace-secret`（默认）或 `token-exchange` |
 | `--system-push-credentials-file` | `""` | 存放 System Robot `dockerconfigjson` 的只读挂载文件路径（`--push-auth-mode=token-exchange` 时必填） |
@@ -204,3 +205,14 @@ EOF
 | `--token-exchange-max-ttl` | `0s` | 可选仓库 Bearer Token 有效期提示（如 `1h`），超过该值的 `spec.timeout` 将被拒绝（除非显式指定 `credentialsSecretRef`） |
 
 `cmd/main_test.go` 中的 `TestHelmValuesAndCLIFlagsParity` 检查三处是否一致：每个构建参数都由 Chart 渲染、都在本文档中出现，Chart 也不渲染未知参数。
+
+## Prometheus 指标
+
+开启 `metrics.enabled=true` 后，算子在 `/metrics` 暴露以下业务指标（除 controller-runtime 内置指标外）：
+
+| 指标名 | 类型 | 标签 | 说明 |
+|---|---|---|---|
+| `imgbuild_builds_total` | Counter | `phase`, `reason` | 进入终态（`Succeeded` / `Failed`）的构建总数及原因分布 |
+| `imgbuild_build_duration_seconds` | Histogram | `phase` | 构建端到端耗时（秒） |
+| `imgbuild_stage_duration_seconds` | Histogram | `stage` | 单阶段（`clone`、`build`、`push`、`copy`）耗时（秒） |
+| `imgbuild_active_builds` | Gauge | `phase` | 当前活跃构建数（`Pending`、`Running`、`Queued`） |

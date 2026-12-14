@@ -1,16 +1,24 @@
 imgbuild {{ .Chart.AppVersion }} is installed in namespace {{ .Release.Namespace }}.
 
 An ImageBuild in namespace <ns> runs in the build namespace <ns>-build, which
-the operator creates with the restricted Pod Security level. Put the push
-credentials there before building:
+the operator creates with the restricted Pod Security level.
+{{- if eq (.Values.config.pushAuthMode | default "build-namespace-secret") "token-exchange" }}
+
+Push auth mode is "token-exchange": the operator exchanges the controller-local
+System Robot credential ({{ .Values.config.systemPushCredentialsSecret | default "<unset>" }})
+for short-lived per-Job OCI Bearer tokens scoped to the target repository.
+No static push Secret is required in <ns>-build.
+{{- else }}
+
+Put the push credentials in <ns>-build before building:
 
   kubectl create namespace <ns>-build   # or let the first ImageBuild create it
   kubectl -n <ns>-build create secret docker-registry imgbuild-registry \
     --docker-server=<registry> --docker-username=<user> --docker-password=<password>
+{{- end }}
 
 Label further dockerconfigjson Secrets in <ns>-build with
 imgbuild.scclabs.dev/pull-secret=true to pull private base images.
-
 {{- if not .Values.config.registry }}
 
 The registry is not set: every build fails until config.registry is set.

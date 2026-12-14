@@ -198,12 +198,15 @@ func TestFailureDetailNamesFirstFailedContainer(t *testing.T) {
 			}}},
 		},
 	}}
-	got := failureDetail(pod)
+	got, container := failureDetailWithContainer(pod)
+	if container != "build" {
+		t.Fatalf("failureDetailWithContainer() container = %q, want build", container)
+	}
 	if !strings.HasPrefix(got, "the build container exited with code 1: ...") || !strings.HasSuffix(got, "RUN failed: exit 2") {
-		t.Fatalf("failureDetail() = %q", got)
+		t.Fatalf("failureDetailWithContainer() = %q", got)
 	}
 	if len(got) > maxMessageBytes {
-		t.Fatalf("failureDetail() is %d bytes", len(got))
+		t.Fatalf("failureDetailWithContainer() is %d bytes", len(got))
 	}
 }
 

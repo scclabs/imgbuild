@@ -19,6 +19,7 @@ package executor
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 
 	v1 "github.com/google/go-containerregistry/pkg/v1"
@@ -122,6 +123,16 @@ func Copy(ctx context.Context, opts CopyOptions) (*TerminationResult, error) {
 	return &res, nil
 }
 
+func addBoundedInt64(cur, delta int64) (int64, error) {
+	if delta < 0 {
+		return 0, fmt.Errorf("negative size %d in image metadata", delta)
+	}
+	if cur > math.MaxInt64-delta {
+		return 0, fmt.Errorf("image size exceeds int64 bounds")
+	}
+	return cur + delta, nil
+}
+
 func computeIndexSizeAndCount(idx v1.ImageIndex) (int64, int32, error) {
 	raw, err := idx.RawManifest()
 	if err != nil {
@@ -134,24 +145,30 @@ func computeIndexSizeAndCount(idx v1.ImageIndex) (int64, int32, error) {
 	seenBlobs := map[string]bool{}
 	total := int64(len(raw))
 	for _, desc := range im.Manifests {
-		total += desc.Size
+		if total, err = addBoundedInt64(total, desc.Size); err != nil {
+			return 0, 0, err
+		}
 		if desc.MediaType.IsImage() {
 			img, ierr := idx.Image(desc.Digest)
 			if ierr != nil {
-				continue
+				return 0, 0, fmt.Errorf("read child image %s: %w", desc.Digest, ierr)
 			}
 			m, merr := img.Manifest()
 			if merr != nil || m == nil {
-				continue
+				return 0, 0, fmt.Errorf("read child manifest %s: %w", desc.Digest, merr)
 			}
 			if !seenBlobs[m.Config.Digest.String()] {
 				seenBlobs[m.Config.Digest.String()] = true
-				total += m.Config.Size
+				if total, err = addBoundedInt64(total, m.Config.Size); err != nil {
+					return 0, 0, err
+				}
 			}
 			for _, l := range m.Layers {
 				if !seenBlobs[l.Digest.String()] {
 					seenBlobs[l.Digest.String()] = true
-					total += l.Size
+					if total, err = addBoundedInt64(total, l.Size); err != nil {
+						return 0, 0, err
+					}
 				}
 			}
 		}

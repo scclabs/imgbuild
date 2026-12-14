@@ -40,13 +40,13 @@ type dirKeychain struct {
 
 // LoadKeychain merges every *.json dockerconfigjson file in dirs, in order and
 // sorted by name within a dir, later entries overriding earlier ones for the
-// same registry. Missing dirs are skipped. With no dirs it returns the default
-// Docker keychain.
+// same registry. Missing dirs are skipped. With no dirs it returns an empty
+// anonymous keychain so executor containers never fall back to host Docker config.
 func LoadKeychain(dirs []string) (authn.Keychain, error) {
-	if len(dirs) == 0 {
-		return authn.DefaultKeychain, nil
-	}
 	kc := &dirKeychain{auths: map[string]authn.AuthConfig{}}
+	if len(dirs) == 0 {
+		return kc, nil
+	}
 	for _, dir := range dirs {
 		entries, err := os.ReadDir(dir)
 		if errors.Is(err, fs.ErrNotExist) {

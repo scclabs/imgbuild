@@ -366,9 +366,12 @@ func TestMirrorPullFallbackAndPushNeverMirrored(t *testing.T) {
 		ContextDir:     ctxDir,
 		DockerfilePath: dfPath,
 		WorkDir:        filepath.Join(tmp, "work"),
-		RegistryOptions: RegistryOptions{RegistryMirrors: map[string]string{
-			upstreamHost: "http://" + mirrorHost,
-		}},
+		RegistryOptions: RegistryOptions{
+			RegistryMirrors: map[string]string{
+				upstreamHost: mirrorHost,
+			},
+			InsecureRegistries: []string{mirrorHost},
+		},
 	}, nil, filepath.Join(tmp, "term"), destRef)
 
 	img := pullTestImage(t, destRef)

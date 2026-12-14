@@ -23,6 +23,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"strings"
 	"testing"
 )
 
@@ -175,5 +176,84 @@ func TestAlwaysBlockedCannotBeBypassed(t *testing.T) {
 		if !IsBlockedHostname(host) {
 			t.Errorf("IsBlockedHostname(%q) = false, want true", host)
 		}
+	}
+}
+
+func TestCheckRedirectMultiHopDowngradeAndAuthStrip(t *testing.T) {
+	httpReq := &http.Request{URL: &url.URL{Scheme: "http", Host: "a.example.com"}}
+	httpsReq := &http.Request{URL: &url.URL{Scheme: "https", Host: "a.example.com"}}
+	downgradeReq := &http.Request{URL: &url.URL{Scheme: "http", Host: "a.example.com"}}
+	if err := CheckRedirect(downgradeReq, []*http.Request{httpReq, httpsReq}); !errors.Is(err, ErrBlocked) {
+		t.Fatalf("http -> https -> http downgrade err = %v, want ErrBlocked", err)
+	}
+
+	crossHost := &http.Request{
+		URL: &url.URL{Scheme: "https", Host: "sub.a.example.com"},
+		Header: http.Header{
+			"Authorization":       []string{"Bearer secret"},
+			"Proxy-Authorization": []string{"Basic secret"},
+			"Cookie":              []string{"session=abc"},
+			"X-Custom":            []string{"keep"},
+		},
+	}
+	if err := CheckRedirect(crossHost, []*http.Request{httpsReq}); err != nil {
+		t.Fatalf("crossHost redirect err = %v", err)
+	}
+	for _, h := range []string{"Authorization", "Proxy-Authorization", "Cookie"} {
+		if got := crossHost.Header.Get(h); got != "" {
+			t.Errorf("header %s was not stripped on cross-host redirect: %q", h, got)
+		}
+	}
+	if crossHost.Header.Get("X-Custom") != "keep" {
+		t.Errorf("non-sensitive header lost")
+	}
+}
+
+func TestValidateProxyURLAndStrictDNS(t *testing.T) {
+	for _, bad := range []string{
+		"http://127.0.0.1:8080",
+		"http://localhost:3128",
+		"http://169.254.169.254:80",
+		"http://kubernetes.default.svc:443",
+		"http://user:pass@proxy.corp:8080",
+		"socks5://proxy.corp:1080",
+	} {
+		if err := ValidateProxyURL(bad); err == nil {
+			t.Errorf("ValidateProxyURL(%q) = nil, want error", bad)
+		}
+	}
+	for _, good := range []string{"", "http://proxy.corp:8080", "https://proxy.corp:8443"} {
+		if err := ValidateProxyURL(good); err != nil {
+			t.Errorf("ValidateProxyURL(%q) = %v, want nil", good, err)
+		}
+	}
+
+	pStrict := &Policy{
+		HTTPProxy:      "http://proxy.corp:8080",
+		HTTPSProxy:     "https://proxy.corp:8443",
+		StrictProxyDNS: true,
+	}
+	u, _ := url.Parse("https://nonexistent.invalid.test/archive.tar.gz")
+	if _, err := pStrict.Transport(false).Proxy(&http.Request{URL: u}); err == nil {
+		t.Fatal("StrictProxyDNS should fail closed on unresolvable hostname")
+	}
+}
+
+func TestReadLimitedAndSanitizeSourceURL(t *testing.T) {
+	data, err := ReadLimited(strings.NewReader("hello"), 10)
+	if err != nil || string(data) != "hello" {
+		t.Fatalf("ReadLimited = (%q, %v)", data, err)
+	}
+	data, err = ReadLimited(strings.NewReader("0123456789abcdef"), 5)
+	if !errors.Is(err, ErrResponseTooLarge) || string(data) != "01234" {
+		t.Fatalf("ReadLimited over limit = (%q, %v)", data, err)
+	}
+	if err := RefuseRedirect(nil, nil); !errors.Is(err, http.ErrUseLastResponse) {
+		t.Fatalf("RefuseRedirect = %v", err)
+	}
+
+	got := SanitizeSourceURL("https://user:pass@storage.example.com/path/src.tar.gz?X-Amz-Signature=secret#frag")
+	if got != "https://storage.example.com/path/src.tar.gz" {
+		t.Fatalf("SanitizeSourceURL = %q", got)
 	}
 }

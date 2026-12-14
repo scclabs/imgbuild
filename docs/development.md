@@ -21,14 +21,13 @@ make helm-template       # 使用默认值渲染 Helm Chart
 api/v1alpha1/          ImageBuild CRD 类型定义与生成的 DeepCopy
 cmd/main.go            Manager 入口与命令行参数（与 Chart、文档的一致性由 main_test.go 校验）
 cmd/executor/          imgbuild-executor CLI：clone / fetch-archive / build / push / copy / git-askpass
-internal/controller/   ImageBuild / BuildNamespaceGC 调谐器、Token Exchange 编排与写守卫
-pkg/executor/          用户态 OCI 构建器（Dockerfile 解析、PRoot、流式层/zstd、zip/tar 归档、缓存、OCI 布局、远端镜像导入）
-pkg/netguard/          SSRF 防护：IP 层拨号校验、代理目标校验、重定向限制
-pkg/imagebuild/        多阶段构建 Job / 外部镜像导入 Copy Job 渲染与构建源/资源校验
-pkg/ocitoken/          标准 OCI Distribution v2 Bearer Token Exchange 客户端与同租户/代理基础镜像解析
-pkg/httpclient/        安全 HTTP 客户端工具
+internal/controller/   ImageBuild / BuildNamespaceGC 调谐器、并发限流、观测、Token Exchange 编排、分片缓存与写守卫
+pkg/executor/          用户态 OCI 构建器（Dockerfile 解析、PRoot、流式层/zstd、zip/tar 归档、步级前缀与原子 LRU 缓存、OCI 布局、远端镜像导入）
+pkg/netguard/          SSRF 防护与安全 HTTP 工具：IP 层拨号校验、代理目标/严格 DNS 校验、重定向与读取上限、URL 脱敏
+pkg/imagebuild/        多阶段构建 Job / 外部镜像导入 Copy Job 渲染、Dockerfile 合成与构建源/资源校验
+pkg/ocitoken/          标准 OCI Distribution v2 Bearer Token Exchange 客户端与基于 BuildKit AST 的同租户/代理基础镜像解析
 pkg/metrics/           Prometheus 构建指标
-pkg/naming/            标签、注解与命名空间命名
+pkg/naming/            标签、注解、命名空间命名与跨包终止消息契约
 config/                生成的 CRD、RBAC 与 samples（部署统一使用 Helm Chart）
 charts/imgbuild/       Helm Chart
 test/e2e/              端到端测试（通过 Helm 部署）

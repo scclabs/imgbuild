@@ -60,7 +60,6 @@ rules:
   resources:
   - imagebuilds
   verbs:
-  - create
   - delete
   - get
   - list
@@ -79,7 +78,6 @@ rules:
   verbs:
   - get
   - patch
-  - update
 - apiGroups:
   - networking.k8s.io
   resources:

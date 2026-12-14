@@ -63,6 +63,13 @@ func labelsPatch(l map[string]string) []byte {
 // the Jobs, pods and NetworkPolicies the operator manages and strip the fields
 // the operator does not read, to keep memory flat at scale.
 func CacheOptions() cache.Options {
+	return CacheOptionsForShard(0, 0)
+}
+
+// CacheOptionsForShard returns cache options that additionally strip non-local
+// shard objects down to bare identity stubs when shardTotal > 1 so Informer
+// heap usage scales down linearly as O(N/K) across K sharded replicas.
+func CacheOptionsForShard(shardIndex, shardTotal int) cache.Options {
 	buildReq, err := labels.NewRequirement(naming.LabelImageBuild, selection.Exists, nil)
 	if err != nil {
 		panic(err)
@@ -72,12 +79,106 @@ func CacheOptions() cache.Options {
 	return cache.Options{
 		DefaultTransform: stripCommonMeta,
 		ByObject: map[client.Object]cache.ByObject{
-			&corev1.Pod{}:                 {Label: buildSelector, Transform: transformPod},
-			&batchv1.Job{}:                {Label: buildSelector, Transform: transformJob},
-			&networkingv1.NetworkPolicy{}: {Label: managed, Transform: stripCommonMeta},
-			&v1.ImageBuild{}:              {Transform: transformImageBuild},
-			namespaceMeta():               {Transform: transformNamespace},
+			&corev1.Pod{}: {
+				Label:     buildSelector,
+				Transform: transformPodForShard(shardIndex, shardTotal),
+			},
+			&batchv1.Job{}: {
+				Label:     buildSelector,
+				Transform: transformJobForShard(shardIndex, shardTotal),
+			},
+			&networkingv1.NetworkPolicy{}: {
+				Label:     managed,
+				Transform: transformNetworkPolicyForShard(shardIndex, shardTotal),
+			},
+			&v1.ImageBuild{}: {
+				Transform: transformImageBuildForShard(shardIndex, shardTotal),
+			},
+			namespaceMeta(): {Transform: transformNamespace},
 		},
+	}
+}
+
+func stripForeignObjectMeta(meta metav1.Object) {
+	meta.SetManagedFields(nil)
+	meta.SetLabels(nil)
+	meta.SetAnnotations(nil)
+	meta.SetOwnerReferences(nil)
+	meta.SetFinalizers(nil)
+}
+
+func transformImageBuildForShard(shardIndex, shardTotal int) func(any) (any, error) {
+	if shardTotal <= 1 {
+		return transformImageBuild
+	}
+	return func(obj any) (any, error) {
+		b, ok := obj.(*v1.ImageBuild)
+		if !ok {
+			return stripCommonMeta(obj)
+		}
+		if !inShard(b.Namespace, shardIndex, shardTotal) {
+			stripForeignObjectMeta(b)
+			b.Spec = v1.ImageBuildSpec{}
+			b.Status = v1.ImageBuildStatus{}
+			return b, nil
+		}
+		return transformImageBuild(b)
+	}
+}
+
+func transformPodForShard(shardIndex, shardTotal int) func(any) (any, error) {
+	if shardTotal <= 1 {
+		return transformPod
+	}
+	return func(obj any) (any, error) {
+		pod, ok := obj.(*corev1.Pod)
+		if !ok {
+			return stripCommonMeta(obj)
+		}
+		if !inShard(naming.SourceOfBuildNamespace(pod.Namespace), shardIndex, shardTotal) {
+			stripForeignObjectMeta(pod)
+			pod.Spec = corev1.PodSpec{}
+			pod.Status = corev1.PodStatus{}
+			return pod, nil
+		}
+		return transformPod(pod)
+	}
+}
+
+func transformJobForShard(shardIndex, shardTotal int) func(any) (any, error) {
+	if shardTotal <= 1 {
+		return transformJob
+	}
+	return func(obj any) (any, error) {
+		job, ok := obj.(*batchv1.Job)
+		if !ok {
+			return stripCommonMeta(obj)
+		}
+		if !inShard(naming.SourceOfBuildNamespace(job.Namespace), shardIndex, shardTotal) {
+			stripForeignObjectMeta(job)
+			job.Spec = batchv1.JobSpec{}
+			job.Status = batchv1.JobStatus{}
+			return job, nil
+		}
+		return transformJob(job)
+	}
+}
+
+func transformNetworkPolicyForShard(shardIndex, shardTotal int) func(any) (any, error) {
+	if shardTotal <= 1 {
+		return stripCommonMeta
+	}
+	return func(obj any) (any, error) {
+		np, ok := obj.(*networkingv1.NetworkPolicy)
+		if !ok {
+			return stripCommonMeta(obj)
+		}
+		if !inShard(naming.SourceOfBuildNamespace(np.Namespace), shardIndex, shardTotal) {
+			stripForeignObjectMeta(np)
+			np.Spec = networkingv1.NetworkPolicySpec{}
+			return np, nil
+		}
+		return stripCommonMeta(np)
 	}
 }
 
@@ -95,7 +196,7 @@ func stripCommonMeta(obj any) (any, error) {
 }
 
 // transformImageBuild drops the inline Dockerfile and script of finished
-// builds, which are never read again and may be up to 200 KiB each.
+// builds, which are never read again and may be up to 64 KiB each.
 func transformImageBuild(obj any) (any, error) {
 	b, ok := obj.(*v1.ImageBuild)
 	if !ok {

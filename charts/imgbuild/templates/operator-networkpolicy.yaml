@@ -23,5 +23,24 @@ spec:
           protocol: TCP
         {{- end }}
   egress:
-    - {}
+    {{- if $np.egress }}
+    - ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    {{- toYaml $np.egress | nindent 4 }}
+    {{- else }}
+    - ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+        - port: 443
+          protocol: TCP
+        - port: 6443
+          protocol: TCP
+        - port: 8443
+          protocol: TCP
+    {{- end }}
 {{- end }}

@@ -56,26 +56,34 @@ podDisruptionBudget:
   minAvailable: 1
 
 # Optional NetworkPolicy restricting operator pod ingress/egress.
+# When enabled with an empty egress list, egress defaults to DNS (53) and HTTPS
+# ports (443, 6443, 8443) for Kubernetes API and OCI token exchange; set egress
+# for strict CIDR/namespace pinning.
 operatorNetworkPolicy:
   enabled: false
+  egress: []
 
 # Optional Prometheus metrics endpoint and Prometheus Operator ServiceMonitor.
 metrics:
   enabled: false
   secure: false
   port: 8080
+  # Optional TLS Secret (tls.crt / tls.key) in the release namespace when metrics.secure=true.
+  tlsSecret: ""
   serviceMonitor:
     enabled: false
     interval: 30s
     scrapeTimeout: 10s
     additionalLabels: {}
+    # Optional custom TLS config for Prometheus scraping when metrics.secure=true.
+    tlsConfig: {}
 
 # The build configuration, passed to the manager as flags.
 config:
   # Optional Pod RuntimeClassName for build pods (e.g. "gvisor" or "kata").
   runtimeClassName: ""
   # Registry the images are pushed to, as a domain with an optional path,
-  # e.g. harbor.example.com. Empty makes every build fail with a message that says so.
+  # e.g. registry.example.com. Empty makes every build fail with a message that says so.
   registry: ""
   # Allow individual ImageBuilds to override config.registry via spec.destination.registry.
   # Disabled by default in multi-tenant platforms to keep pushed images scoped to config.registry.
@@ -121,11 +129,13 @@ config:
   buildRunEnv: {}
   # Optional ConfigMap name in each <ns>-build holding ca-certificates.crt.
   customCAConfigMapName: ""
-  # Optional HTTP/HTTPS proxy settings for build containers (SSRF-guarded by netguard).
+  # Optional HTTP/HTTPS proxy settings for build containers and token exchange (SSRF-guarded by netguard).
   proxy:
     httpProxy: ""
     httpsProxy: ""
     noProxy: ""
+    # Fail closed if target DNS lookup fails before forwarding through the proxy.
+    strictDNS: false
   # Optional list of allowed FROM / source.image prefixes (empty allows any registry).
   allowedBaseImagePrefixes: []
   # How long a failed build Job is kept for its logs.

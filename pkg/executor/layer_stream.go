@@ -74,7 +74,7 @@ func newLayerWriter(blobDir, compression string) (*layerWriter, error) {
 	}
 	lw.bw = bufio.NewWriterSize(f, 1<<20)
 	sink := io.MultiWriter(lw.bw, lw.digest, &lw.size)
-	concurrency := min(max(runtime.GOMAXPROCS(0), 1), 4)
+	concurrency := min(max(runtime.GOMAXPROCS(0), 1), 8)
 	if compression == LayerCompressionZstd {
 		zw, zerr := zstd.NewWriter(sink,
 			zstd.WithEncoderLevel(zstd.SpeedFastest),

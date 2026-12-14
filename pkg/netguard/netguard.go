@@ -25,6 +25,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -43,8 +44,57 @@ const (
 // MaxRedirects bounds the redirects an HTTP client of a Policy follows.
 const MaxRedirects = 5
 
+// DefaultMaxResponseBytes caps a bounded HTTP response read when callers pass <= 0.
+const DefaultMaxResponseBytes int64 = 1 << 20
+
 // ErrBlocked is wrapped by every error returned for a blocked destination.
 var ErrBlocked = errors.New("destination blocked by network policy")
+
+// ErrResponseTooLarge is returned by ReadLimited when a response body exceeds its limit.
+var ErrResponseTooLarge = errors.New("http response body exceeds limit")
+
+// RefuseRedirect stops every HTTP redirect chain so credentials or internal requests
+// are never forwarded to another origin.
+func RefuseRedirect(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+// ReadLimited reads at most limit bytes from r. If the stream exceeds limit, it
+// returns the first limit bytes together with ErrResponseTooLarge.
+func ReadLimited(r io.Reader, limit int64) ([]byte, error) {
+	if r == nil {
+		return nil, errors.New("nil response body")
+	}
+	if limit <= 0 {
+		limit = DefaultMaxResponseBytes
+	}
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return data[:limit], ErrResponseTooLarge
+	}
+	return data, nil
+}
+
+// SanitizeSourceURL removes embedded userinfo, query parameters, and fragments
+// from a source URL so presigned tokens or credentials never leak into OCI metadata.
+func SanitizeSourceURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return ""
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	return u.String()
+}
 
 // blockedNames are host names that always point at the node, the cluster API
 // or a cloud metadata service.
@@ -103,6 +153,9 @@ type Policy struct {
 	HTTPSProxy string
 	// NoProxy is a comma-separated list of hosts, domains, or CIDRs bypassing proxy.
 	NoProxy string
+	// StrictProxyDNS causes proxy routing to fail closed when the target hostname
+	// cannot be resolved locally before forwarding to an upstream HTTP/HTTPS proxy.
+	StrictProxyDNS bool
 }
 
 // LoadRootCAs loads PEM certificates from caFile and appends them to a copy of the
@@ -370,13 +423,24 @@ func parseProxyURL(raw string) (*url.URL, error) {
 	if (u.Scheme != schemeHTTP && u.Scheme != schemeHTTPS) || u.Host == "" {
 		return nil, fmt.Errorf("proxy URL %q must use http or https with a host", s)
 	}
+	if u.User != nil {
+		return nil, fmt.Errorf("proxy URL must not embed credentials")
+	}
 	return u, nil
 }
 
 // ValidateProxyURL validates an operator-supplied HTTP/HTTPS proxy URL.
+// It refuses embedded credentials and always-blocked destinations (loopback,
+// link-local/metadata, cluster API hostnames).
 func ValidateProxyURL(raw string) error {
-	_, err := parseProxyURL(raw)
-	return err
+	u, err := parseProxyURL(raw)
+	if err != nil || u == nil {
+		return err
+	}
+	if IsBlockedHostname(u.Hostname()) {
+		return fmt.Errorf("%w: proxy host %q is not allowed", ErrBlocked, u.Hostname())
+	}
+	return nil
 }
 
 // proxyFunc returns a Transport.Proxy callback that enforces SSRF target host
@@ -396,8 +460,10 @@ func (p *Policy) proxyFunc() func(*http.Request) (*url.URL, error) {
 		if noProxyMatches(req.URL, p.NoProxy) {
 			return nil, nil
 		}
-		if _, err := p.Resolve(req.Context(), targetHost); errors.Is(err, ErrBlocked) {
-			return nil, err
+		if _, err := p.Resolve(req.Context(), targetHost); err != nil {
+			if p.StrictProxyDNS || errors.Is(err, ErrBlocked) {
+				return nil, err
+			}
 		}
 		switch strings.ToLower(req.URL.Scheme) {
 		case schemeHTTP:
@@ -477,8 +543,9 @@ func (p *Policy) HTTPClient(timeout time.Duration) *http.Client {
 	}
 }
 
-// CheckRedirect limits redirects and refuses scheme downgrades. The dialer
-// still checks the address of every hop.
+// CheckRedirect limits redirects, refuses any HTTPS-to-HTTP scheme downgrade
+// across hops, and strips authentication headers on host or port changes.
+// The dialer still checks the resolved address of every hop.
 func CheckRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= MaxRedirects {
 		return fmt.Errorf("stopped after %d redirects", MaxRedirects)
@@ -486,8 +553,16 @@ func CheckRedirect(req *http.Request, via []*http.Request) error {
 	if req.URL.Scheme != schemeHTTP && req.URL.Scheme != schemeHTTPS {
 		return fmt.Errorf("%w: redirect to scheme %q", ErrBlocked, req.URL.Scheme)
 	}
-	if len(via) > 0 && via[0].URL.Scheme == schemeHTTPS && req.URL.Scheme != schemeHTTPS {
-		return fmt.Errorf("%w: redirect downgrades https to %s", ErrBlocked, req.URL.Scheme)
+	if len(via) > 0 {
+		prev := via[len(via)-1]
+		if (via[0].URL.Scheme == schemeHTTPS || prev.URL.Scheme == schemeHTTPS) && req.URL.Scheme != schemeHTTPS {
+			return fmt.Errorf("%w: redirect downgrades https to %s", ErrBlocked, req.URL.Scheme)
+		}
+		if !strings.EqualFold(req.URL.Host, prev.URL.Host) {
+			req.Header.Del("Authorization")
+			req.Header.Del("Proxy-Authorization")
+			req.Header.Del("Cookie")
+		}
 	}
 	return nil
 }

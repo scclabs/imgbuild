@@ -39,7 +39,7 @@ spec:
 | `archive` | HTTPS 归档构建源（支持 `tar`、`tar.gz` 与 `zip`）：`url`、`sha256`（强校验）、`stripComponents`、`contextPath`、`dockerfilePath`、`credentialsSecretRef` |
 | `image` | 外部 OCI 镜像直接导入：`ref`（源镜像地址）、`credentialsSecretRef`（可选 `<ns>-build` 中带 `imgbuild.scclabs.dev/source-secret=true` 标签的 `dockerconfigjson` 源拉取凭据）、`preserveAllPlatforms`（原样拷贝多架构 OCI Image Index，不可与 `spec.platform` 并用）；不可与其他源字段、`spec.build` 或 `spec.cache` 并用 |
 | `dockerfile` | 内联 Dockerfile 内容（最大 64 KiB）；与 `git`/`archive` 并存时优先使用内联内容作为 Dockerfile |
-| `baseImage` + `packages` / `script` / `shell` | 基于 `baseImage` 安装结构化依赖（`packages.{apt,pip,conda}`，自动清理包缓存）和/或执行 `script`；`shell` 支持 `auto`（默认，优先 `bash` 回退 `sh`）、`bash`、`sh`；执行后自动恢复基础镜像原有 `USER` |
+| `baseImage` + `packages` / `script` / `shell` | 基于 `baseImage` 安装结构化依赖（`packages.{apt,pip,conda}`，自动清理包缓存）和/或执行 `script`（最大 64 KiB，合成 Dockerfile 内部预算 128 KiB）；`shell` 支持 `auto`（默认，优先 `bash` 回退 `sh`）、`bash`、`sh`；执行后自动恢复基础镜像原有 `USER` |
 
 ## spec.build / cache / platform / 资源与超时
 
@@ -47,7 +47,7 @@ spec:
 |---|---|
 | `build.args` / `target` / `labels` / `annotations` | 构建参数、多阶段目标阶段、镜像标签与 OCI 注解 |
 | `build.secrets` | 挂载 `<ns>-build` 中带 `imgbuild.scclabs.dev/build-secret=true` 标签的只读 Secret（配合 `RUN --mount=type=secret`） |
-| `cache` | 远端 OCI 层缓存（`enabled`、`tag` 默认 `buildcache`、`extraSources`） |
+| `cache` | 远端 OCI 按步前缀层缓存（`enabled`、`tag` 默认 `buildcache`、`extraSources`；支持 `v2` 步级前缀命中并兼容 `v1` 阶段缓存） |
 | `platform` | 可选目标构建平台（`linux/amd64` 或 `linux/arm64`），省略时使用节点原生平台 |
 | `timeout` / `resources` / `storageLimit` / `ttlSecondsAfterFinished` | 单次构建超时（至少 `1s`）、CPU/Memory 资源覆盖（仅允许 `cpu`/`memory`）、临时存储上限及终态 CR 自动清理 TTL |
 

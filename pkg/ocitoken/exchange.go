@@ -32,12 +32,18 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/scclabs/imgbuild/pkg/httpclient"
+	"github.com/moby/buildkit/frontend/dockerfile/instructions"
+	"github.com/moby/buildkit/frontend/dockerfile/parser"
+	"github.com/moby/buildkit/frontend/dockerfile/shell"
+	"golang.org/x/sync/singleflight"
+
 	"github.com/scclabs/imgbuild/pkg/netguard"
 )
 
@@ -60,7 +66,7 @@ var (
 	// ErrProjectNotFound indicates the target registry project or repository path does not exist.
 	ErrProjectNotFound = errors.New("registry project or repository not found")
 	// ErrScopeDenied indicates the token service issued a token without the requested push scope
-	// (for example, because the target Harbor project does not exist or the robot lacks access).
+	// (for example, because the target registry project does not exist or the robot lacks access).
 	ErrScopeDenied = errors.New("registry token service denied requested push scope")
 )
 
@@ -73,11 +79,18 @@ type Config struct {
 	// CAFile is an optional PEM CA bundle path for verifying TLS to the registry and token realm.
 	CAFile string
 	// Insecure permits unverified TLS or HTTP fallback to the configured Registry host only.
+	// External Bearer token realms on different hosts always verify TLS.
 	Insecure bool
 	// AllowedHosts lists extra hosts permitted to resolve to private addresses (in addition to Registry).
 	AllowedHosts []string
 	// AllowedCIDRs lists address ranges always permitted by netguard.
 	AllowedCIDRs []string
+	// HTTPProxy, HTTPSProxy, and NoProxy optionally route token exchange through an HTTP proxy.
+	HTTPProxy  string
+	HTTPSProxy string
+	NoProxy    string
+	// StrictProxyDNS fails closed when proxy target hostnames cannot be resolved locally.
+	StrictProxyDNS bool
 	// AllowLoopback permits loopback destinations (intended for unit tests only).
 	AllowLoopback bool
 	// Timeout bounds each HTTP round trip. Defaults to 15s.
@@ -108,7 +121,8 @@ type Exchanger struct {
 	registryHost    string
 	credentialsFile string
 	insecure        bool
-	client          *http.Client
+	secureClient    *http.Client
+	insecureClient  *http.Client
 	policy          *netguard.Policy
 
 	credMu   sync.Mutex
@@ -117,6 +131,7 @@ type Exchanger struct {
 	credPass string
 
 	chalMu    sync.Mutex
+	chalSF    singleflight.Group
 	challenge cachedChallenge
 }
 
@@ -129,6 +144,14 @@ func NewExchanger(cfg Config) (*Exchanger, error) {
 	credFile := strings.TrimSpace(cfg.CredentialsFile)
 	if credFile == "" {
 		return nil, fmt.Errorf("system push credentials file is required for token exchange")
+	}
+	if !cfg.AllowLoopback {
+		if err := netguard.ValidateProxyURL(cfg.HTTPProxy); err != nil {
+			return nil, err
+		}
+		if err := netguard.ValidateProxyURL(cfg.HTTPSProxy); err != nil {
+			return nil, err
+		}
 	}
 	var (
 		rootCAs *x509.CertPool
@@ -152,25 +175,38 @@ func NewExchanger(cfg Config) (*Exchanger, error) {
 		}
 	}
 	policy := &netguard.Policy{
-		AllowedHosts:  allowedHosts,
-		AllowedCIDRs:  cidrs,
-		AllowLoopback: cfg.AllowLoopback,
-		RootCAs:       rootCAs,
+		AllowedHosts:   allowedHosts,
+		AllowedCIDRs:   cidrs,
+		AllowLoopback:  cfg.AllowLoopback,
+		RootCAs:        rootCAs,
+		HTTPProxy:      cfg.HTTPProxy,
+		HTTPSProxy:     cfg.HTTPSProxy,
+		NoProxy:        cfg.NoProxy,
+		StrictProxyDNS: cfg.StrictProxyDNS,
 	}
 	timeout := cfg.Timeout
 	if timeout <= 0 {
 		timeout = defaultTimeout
 	}
-	httpClient := &http.Client{
-		Transport:     policy.Transport(cfg.Insecure),
+	secureClient := &http.Client{
+		Transport:     policy.Transport(false),
 		Timeout:       timeout,
-		CheckRedirect: httpclient.RefuseRedirect,
+		CheckRedirect: netguard.RefuseRedirect,
+	}
+	var insecureClient *http.Client
+	if cfg.Insecure {
+		insecureClient = &http.Client{
+			Transport:     policy.Transport(true),
+			Timeout:       timeout,
+			CheckRedirect: netguard.RefuseRedirect,
+		}
 	}
 	e := &Exchanger{
 		registryHost:    host,
 		credentialsFile: credFile,
 		insecure:        cfg.Insecure,
-		client:          httpClient,
+		secureClient:    secureClient,
+		insecureClient:  insecureClient,
 		policy:          policy,
 	}
 	// Fail fast on startup if credentials file is unreadable or malformed.
@@ -178,6 +214,16 @@ func NewExchanger(cfg Config) (*Exchanger, error) {
 		return nil, err
 	}
 	return e, nil
+}
+
+// clientForHost returns the insecure HTTP client ONLY for the explicitly
+// configured registry host when cfg.Insecure is true; every external token
+// realm host always uses verified TLS.
+func (e *Exchanger) clientForHost(host string) *http.Client {
+	if e.insecure && e.insecureClient != nil && strings.EqualFold(host, e.registryHost) {
+		return e.insecureClient
+	}
+	return e.secureClient
 }
 
 // RegistryHost returns the lowercase host[:port] of a registry reference.
@@ -198,11 +244,18 @@ func (e *Exchanger) Exchange(ctx context.Context, scopes []Scope) (*Token, error
 	if err != nil {
 		return nil, err
 	}
-	realm, service, err := e.getChallenge(ctx, false)
+	realm, service, fromCache, err := e.getChallenge(ctx, false)
 	if err != nil {
 		return nil, err
 	}
 	tok, err := e.requestToken(ctx, realm, service, normScopes, user, pass)
+	if err != nil && fromCache && (errors.Is(err, ErrUnauthorized) || errors.Is(err, ErrProjectNotFound)) {
+		// Refresh cached /v2/ challenge once in case the registry rotated realm/service.
+		if realm2, service2, _, cerr := e.getChallenge(ctx, true); cerr == nil &&
+			(realm2 != realm || service2 != service) {
+			tok, err = e.requestToken(ctx, realm2, service2, normScopes, user, pass)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -326,24 +379,43 @@ func parseDockerConfigCredentials(raw []byte, registryHost string) (string, stri
 	return user, pass, nil
 }
 
-func (e *Exchanger) getChallenge(ctx context.Context, forceRefresh bool) (string, string, error) {
-	e.chalMu.Lock()
-	if !forceRefresh && e.challenge.realm != "" && time.Since(e.challenge.fetchedAt) < challengeCacheTTL {
-		realm, service := e.challenge.realm, e.challenge.service
+func (e *Exchanger) getChallenge(
+	ctx context.Context,
+	forceRefresh bool,
+) (realm, service string, fromCache bool, err error) {
+	if !forceRefresh {
+		e.chalMu.Lock()
+		if e.challenge.realm != "" && time.Since(e.challenge.fetchedAt) < challengeCacheTTL {
+			realm, service = e.challenge.realm, e.challenge.service
+			e.chalMu.Unlock()
+			return realm, service, true, nil
+		}
 		e.chalMu.Unlock()
-		return realm, service, nil
 	}
-	e.chalMu.Unlock()
 
-	realm, service, err := e.fetchChallenge(ctx)
+	sfKey := "challenge"
+	if forceRefresh {
+		sfKey = "challenge-refresh"
+	}
+	val, err, _ := e.chalSF.Do(sfKey, func() (any, error) {
+		// Detach singleflight probe from a single caller cancellation while still bounding it.
+		probeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultTimeout)
+		defer cancel()
+		r, s, ferr := e.fetchChallenge(probeCtx)
+		if ferr != nil {
+			return nil, ferr
+		}
+		c := cachedChallenge{realm: r, service: s, fetchedAt: time.Now()}
+		e.chalMu.Lock()
+		e.challenge = c
+		e.chalMu.Unlock()
+		return c, nil
+	})
 	if err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
-
-	e.chalMu.Lock()
-	e.challenge = cachedChallenge{realm: realm, service: service, fetchedAt: time.Now()}
-	e.chalMu.Unlock()
-	return realm, service, nil
+	c := val.(cachedChallenge)
+	return c.realm, c.service, false, nil
 }
 
 func (e *Exchanger) fetchChallenge(ctx context.Context) (string, string, error) {
@@ -351,6 +423,7 @@ func (e *Exchanger) fetchChallenge(ctx context.Context) (string, string, error) 
 	if e.insecure {
 		schemes = append(schemes, "http")
 	}
+	client := e.clientForHost(e.registryHost)
 	var lastErr error
 	for _, scheme := range schemes {
 		pingURL := scheme + "://" + e.registryHost + "/v2/"
@@ -358,7 +431,7 @@ func (e *Exchanger) fetchChallenge(ctx context.Context) (string, string, error) 
 		if err != nil {
 			return "", "", fmt.Errorf("build /v2/ challenge request: %w", err)
 		}
-		resp, err := e.client.Do(req)
+		resp, err := client.Do(req)
 		if err != nil {
 			lastErr = err
 			continue
@@ -436,13 +509,13 @@ func (e *Exchanger) requestToken(
 	req.Header.Set("Accept", "application/json")
 	req.SetBasicAuth(user, pass)
 
-	resp, err := e.client.Do(req)
+	resp, err := e.clientForHost(u.Host).Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("token exchange request failed: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, rerr := httpclient.ReadLimited(resp.Body, maxTokenResponseBytes)
+	body, rerr := netguard.ReadLimited(resp.Body, maxTokenResponseBytes)
 	if rerr != nil {
 		return nil, fmt.Errorf("read token exchange response: %w", rerr)
 	}
@@ -528,9 +601,9 @@ func normalizeScopes(scopes []Scope) ([]Scope, error) {
 	return out, nil
 }
 
-// verifyGrantedScopes inspects the JWT "access" claim when present (Harbor and
-// Docker Distribution always emit it) and ensures every requested push scope was
-// actually granted. When a Harbor project does not exist, Harbor returns HTTP 200
+// verifyGrantedScopes inspects the JWT "access" claim when present (standard OCI
+// token services emit it) and ensures every requested push scope was actually
+// granted. When a target project does not exist, registries often return HTTP 200
 // with an empty "access": [] array; catching that here fails fast with a clear
 // message instead of starting a build Pod that can never push.
 func verifyGrantedScopes(token string, requested []Scope) error {
@@ -659,10 +732,10 @@ func ExtractAllowedBaseRepos(
 }
 
 // ExtractAllowedBaseReposWithMirrors behaves like ExtractAllowedBaseRepos and
-// additionally applies pull-only RegistryMirrors to external FROM references so
-// builds pulling upstream public images through a same-registry Harbor Proxy
-// Cache receive read-only ":pull" scopes for both pulling and cross-repo blob
-// mounting.
+// additionally applies pull-only RegistryMirrors to external FROM, COPY --from,
+// and RUN --mount=type=bind,from=... references so builds pulling upstream public
+// images through a same-registry pull-through proxy receive read-only ":pull"
+// scopes for both pulling and cross-repo blob mounting.
 func ExtractAllowedBaseReposWithMirrors(
 	registry, tenantPrefix, publicPrefix, dockerfile string,
 	buildArgs map[string]string,
@@ -671,50 +744,151 @@ func ExtractAllowedBaseReposWithMirrors(
 	if strings.TrimSpace(dockerfile) == "" {
 		return nil
 	}
-	args := map[string]string{}
-	maps.Copy(args, buildArgs)
-	stages := map[string]bool{}
-	var refs []string
-	for _, line := range joinDockerfileLines(dockerfile) {
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
-			continue
-		}
-		kw := strings.ToUpper(fields[0])
-		switch kw {
-		case "ARG":
-			for _, tok := range fields[1:] {
-				k, def, hasDef := strings.Cut(tok, "=")
-				if k == "" {
-					continue
-				}
-				if _, already := args[k]; !already && hasDef {
-					args[k] = strings.Trim(def, `"'`)
-				}
-			}
-		case "FROM":
-			idx := 1
-			for idx < len(fields) && strings.HasPrefix(fields[idx], "--") {
-				idx++
-			}
-			if idx >= len(fields) {
+	parsed, err := parser.Parse(strings.NewReader(dockerfile))
+	if err != nil {
+		return nil
+	}
+	rawStages, metaArgs, err := instructions.Parse(parsed.AST, nil)
+	if err != nil || len(rawStages) == 0 {
+		return nil
+	}
+	shlex := shell.NewLex(parsed.EscapeToken)
+	globalArgs := map[string]string{
+		"TARGETOS":       "linux",
+		"TARGETARCH":     runtime.GOARCH,
+		"TARGETVARIANT":  "",
+		"TARGETPLATFORM": "linux/" + runtime.GOARCH,
+		"BUILDOS":        runtime.GOOS,
+		"BUILDARCH":      runtime.GOARCH,
+		"BUILDVARIANT":   "",
+		"BUILDPLATFORM":  runtime.GOOS + "/" + runtime.GOARCH,
+	}
+	maps.Copy(globalArgs, buildArgs)
+	for _, argCmd := range metaArgs {
+		for _, kv := range argCmd.Args {
+			if v, ok := buildArgs[kv.Key]; ok {
+				globalArgs[kv.Key] = v
 				continue
 			}
-			imgRef := expandDockerfileArgs(fields[idx], args)
-			if idx+2 < len(fields) && strings.EqualFold(fields[idx+1], "AS") {
-				stages[strings.ToLower(fields[idx+2])] = true
-			}
-			lower := strings.ToLower(imgRef)
-			if lower == "scratch" || stages[lower] {
-				continue
-			}
-			refs = append(refs, imgRef)
-			if mirrored, ok := rewriteMirroredImageRef(imgRef, mirrors); ok {
-				refs = append(refs, mirrored)
+			if kv.Value != nil {
+				if expanded, xerr := expandLexWord(shlex, *kv.Value, globalArgs); xerr == nil {
+					globalArgs[kv.Key] = expanded
+				}
 			}
 		}
 	}
+
+	stages := map[string]bool{}
+	var refs []string
+	addRef := func(imgRef string) {
+		imgRef = strings.TrimSpace(imgRef)
+		if imgRef == "" || strings.EqualFold(imgRef, "scratch") {
+			return
+		}
+		refs = append(refs, imgRef)
+		if mirrored, ok := rewriteMirroredImageRef(imgRef, mirrors); ok {
+			refs = append(refs, mirrored)
+		}
+	}
+
+	for stageIdx, st := range rawStages {
+		collectStageExternalRefs(shlex, st, stageIdx, globalArgs, buildArgs, stages, addRef)
+	}
 	return FilterAllowedRepos(registry, tenantPrefix, publicPrefix, refs)
+}
+
+func collectStageExternalRefs(
+	shlex *shell.Lex,
+	st instructions.Stage,
+	stageIdx int,
+	globalArgs, buildArgs map[string]string,
+	stages map[string]bool,
+	addRef func(string),
+) {
+	baseName, xerr := expandLexWord(shlex, st.BaseName, globalArgs)
+	if xerr != nil {
+		baseName = strings.TrimSpace(st.BaseName)
+	}
+	if baseName != "" && !strings.EqualFold(baseName, "scratch") && !stages[strings.ToLower(baseName)] {
+		addRef(baseName)
+	}
+	if st.Name != "" {
+		stages[strings.ToLower(st.Name)] = true
+	}
+
+	stageArgs := maps.Clone(globalArgs)
+	for _, cmd := range st.Commands {
+		switch c := cmd.(type) {
+		case *instructions.ArgCommand:
+			applyStageArgs(shlex, c.Args, buildArgs, stageArgs)
+		case *instructions.CopyCommand:
+			if strings.TrimSpace(c.From) != "" {
+				if fromRef := expandExternalFrom(shlex, c.From, stageArgs, stages, stageIdx); fromRef != "" {
+					addRef(fromRef)
+				}
+			}
+		case *instructions.RunCommand:
+			for _, m := range instructions.GetMounts(c) {
+				if m.Type == instructions.MountTypeBind && strings.TrimSpace(m.From) != "" {
+					if fromRef := expandExternalFrom(shlex, m.From, stageArgs, stages, stageIdx); fromRef != "" {
+						addRef(fromRef)
+					}
+				}
+			}
+		}
+	}
+}
+
+func applyStageArgs(
+	shlex *shell.Lex,
+	kvs []instructions.KeyValuePairOptional,
+	buildArgs, stageArgs map[string]string,
+) {
+	for _, kv := range kvs {
+		if v, ok := buildArgs[kv.Key]; ok {
+			stageArgs[kv.Key] = v
+		} else if kv.Value != nil {
+			if expanded, err := expandLexWord(shlex, *kv.Value, stageArgs); err == nil {
+				stageArgs[kv.Key] = expanded
+			}
+		}
+	}
+}
+
+func expandExternalFrom(
+	shlex *shell.Lex,
+	rawFrom string,
+	args map[string]string,
+	stages map[string]bool,
+	curStageIdx int,
+) string {
+	from, err := expandLexWord(shlex, rawFrom, args)
+	if err != nil {
+		from = strings.TrimSpace(rawFrom)
+	}
+	from = strings.TrimSpace(from)
+	if from == "" || stages[strings.ToLower(from)] {
+		return ""
+	}
+	if idx, err := strconv.Atoi(from); err == nil && idx >= 0 && idx < curStageIdx {
+		return ""
+	}
+	return from
+}
+
+func expandLexWord(shlex *shell.Lex, word string, args map[string]string) (string, error) {
+	if !strings.Contains(word, "$") {
+		return word, nil
+	}
+	envSlice := make([]string, 0, len(args))
+	for _, k := range slices.Sorted(maps.Keys(args)) {
+		envSlice = append(envSlice, k+"="+args[k])
+	}
+	res, err := shlex.ProcessWordWithMatches(word, shell.EnvsFromSlice(envSlice))
+	if err != nil {
+		return "", err
+	}
+	return res.Result, nil
 }
 
 func rewriteMirroredImageRef(rawRef string, mirrors map[string]string) (string, bool) {
@@ -755,7 +929,10 @@ func rewriteMirroredImageRef(rawRef string, mirrors map[string]string) (string, 
 		return "", false
 	}
 	cleanMirror := strings.TrimSpace(mirrorSpec)
-	cleanMirror = strings.TrimPrefix(strings.TrimPrefix(cleanMirror, "https://"), "http://")
+	if strings.HasPrefix(strings.ToLower(cleanMirror), "http://") {
+		return "", false
+	}
+	cleanMirror = strings.TrimPrefix(cleanMirror, "https://")
 	cleanMirror = strings.TrimRight(cleanMirror, "/")
 	if cleanMirror == "" {
 		return "", false
@@ -879,40 +1056,4 @@ func ensureTrailingSlash(p string) string {
 		return p + "/"
 	}
 	return p
-}
-
-func joinDockerfileLines(src string) []string {
-	rawLines := strings.Split(strings.ReplaceAll(src, "\r\n", "\n"), "\n")
-	var out []string
-	var cur strings.Builder
-	for _, raw := range rawLines {
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		if before, ok := strings.CutSuffix(trimmed, `\`); ok {
-			cur.WriteString(before)
-			cur.WriteByte(' ')
-			continue
-		}
-		cur.WriteString(trimmed)
-		out = append(out, strings.TrimSpace(cur.String()))
-		cur.Reset()
-	}
-	if cur.Len() > 0 {
-		out = append(out, strings.TrimSpace(cur.String()))
-	}
-	return out
-}
-
-func expandDockerfileArgs(s string, args map[string]string) string {
-	if !strings.Contains(s, "$") {
-		return s
-	}
-	return os.Expand(s, func(key string) string {
-		if v, ok := args[key]; ok {
-			return v
-		}
-		return ""
-	})
 }

@@ -71,6 +71,10 @@ type PlannedDockerfile struct {
 	IgnoreMatcher       *patternmatcher.PatternMatcher
 	HasIgnoreExceptions bool
 	NeedCopyFrom        map[int]bool
+	// LastConsumerStage records, for each stage index, the highest stage index
+	// that consumes it via COPY --from or RUN --mount=type=bind,from= so its
+	// unpacked rootfs can be reclaimed immediately once no later stage needs it.
+	LastConsumerStage map[int]int
 }
 
 // maxDockerfileBytes bounds the Dockerfile read by PlanDockerfile.
@@ -196,11 +200,13 @@ func planDockerfile(
 
 	if target := strings.TrimSpace(opts.Target); target != "" {
 		var perr error
-		planned, needCopyFrom, perr = pruneStagesForTarget(planned, stageByName, copyFromDeps, target)
+		planned, needCopyFrom, copyFromDeps, perr = pruneStagesForTarget(planned, stageByName, copyFromDeps, target)
 		if perr != nil {
 			return nil, perr
 		}
 	}
+
+	lastConsumer := computeLastConsumerStages(planned, copyFromDeps)
 
 	if len(opts.AllowedBaseImagePrefixes) > 0 {
 		for _, ps := range planned {
@@ -222,7 +228,20 @@ func planDockerfile(
 		IgnoreMatcher:       ignoreMatcher,
 		HasIgnoreExceptions: hasIgnoreExceptions,
 		NeedCopyFrom:        needCopyFrom,
+		LastConsumerStage:   lastConsumer,
 	}, nil
+}
+
+func computeLastConsumerStages(stages []PlannedStage, copyFromDeps map[int][]int) map[int]int {
+	last := make(map[int]int, len(stages))
+	for _, st := range stages {
+		for _, dep := range copyFromDeps[st.Index] {
+			if cur, ok := last[dep]; !ok || st.Index > cur {
+				last[dep] = st.Index
+			}
+		}
+	}
+	return last
 }
 
 func pruneStagesForTarget(
@@ -230,10 +249,10 @@ func pruneStagesForTarget(
 	stageByName map[string]int,
 	copyFromDeps map[int][]int,
 	target string,
-) ([]PlannedStage, map[int]bool, error) {
+) ([]PlannedStage, map[int]bool, map[int][]int, error) {
 	targetIdx, ok := stageByName[strings.ToLower(target)]
 	if !ok {
-		return nil, nil, fmt.Errorf("target stage %q not found in Dockerfile", target)
+		return nil, nil, nil, fmt.Errorf("target stage %q not found in Dockerfile", target)
 	}
 	reachable := map[int]bool{targetIdx: true}
 	queue := []int{targetIdx}
@@ -292,14 +311,17 @@ func pruneStagesForTarget(
 		}
 	}
 	newNeedCopy := make(map[int]bool)
+	newCopyDeps := make(map[int][]int, len(out))
 	for oldIdx := range reachable {
+		newOwner := oldToNew[oldIdx]
 		for _, dep := range copyFromDeps[oldIdx] {
 			if newDep, ok := oldToNew[dep]; ok {
 				newNeedCopy[newDep] = true
+				newCopyDeps[newOwner] = append(newCopyDeps[newOwner], newDep)
 			}
 		}
 	}
-	return out, newNeedCopy, nil
+	return out, newNeedCopy, newCopyDeps, nil
 }
 
 func matchesAllowedBaseImage(baseImage string, prefixes []string) bool {

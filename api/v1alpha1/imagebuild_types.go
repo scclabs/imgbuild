@@ -33,6 +33,7 @@ const (
 // ImageBuildSpec defines the desired state of ImageBuild. The spec is immutable:
 // a different build is a new ImageBuild.
 // +kubebuilder:validation:XValidation:rule="self == oldSelf",message="spec is immutable"
+// +kubebuilder:validation:XValidation:rule="!has(self.source.image) || (!has(self.build) && !has(self.cache))",message="source.image cannot be combined with spec.build or spec.cache"
 // +kubebuilder:validation:XValidation:rule="!has(self.source.image) || !has(self.source.image.preserveAllPlatforms) || !self.source.image.preserveAllPlatforms || !has(self.platform)",message="source.image.preserveAllPlatforms cannot be combined with spec.platform"
 type ImageBuildSpec struct {
 	// source is the build context, Dockerfile, or external image to import.

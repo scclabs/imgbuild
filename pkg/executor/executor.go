@@ -110,6 +110,8 @@ func (e *Executor) Build(ctx context.Context) (*BuildResult, error) {
 		extMeta:             make(map[string]*MetaStore),
 		remoteCache:         remoteCache,
 		cacheRecords:        make(map[string]CachedStageRecord),
+		stepCacheRecords:    make(map[string]CachedStageRecord),
+		secretDigests:       computeSecretFileDigests(e.opts.SecretFiles),
 		now:                 time.Now().UTC(),
 	}
 
@@ -128,6 +130,9 @@ func (e *Executor) Build(ctx context.Context) (*BuildResult, error) {
 		if ps.Name != "" {
 			sess.stageByName[strings.ToLower(ps.Name)] = ps.Index
 		}
+		// Immediately reclaim unpacked rootfs of earlier stages that no remaining
+		// downstream stage will copy from, slashing multi-stage peak scratch disk.
+		sess.reclaimFinishedStages(ps.Index, len(plan.Stages)-1)
 		finalImg = img
 		finalStage = ps
 	}
@@ -155,8 +160,12 @@ func (e *Executor) Build(ctx context.Context) (*BuildResult, error) {
 			e.opts.Logger("Build warning: %s", w)
 		}
 	}
-	if e.opts.WriteCacheMetadata && len(sess.cacheRecords) > 0 {
-		cacheMeta := CacheMetadata{Version: 1, Stages: sess.cacheRecords}
+	if e.opts.WriteCacheMetadata && (len(sess.cacheRecords) > 0 || len(sess.stepCacheRecords) > 0) {
+		cacheMeta := CacheMetadata{
+			Version: 2,
+			Stages:  sess.cacheRecords,
+			Steps:   sess.stepCacheRecords,
+		}
 		if cerr := writeJSONFile(filepath.Join(e.opts.OCILayout, CacheMetadataFile), cacheMeta); cerr != nil {
 			return nil, fmt.Errorf("write cache metadata: %w", cerr)
 		}
@@ -290,10 +299,26 @@ type buildSession struct {
 	extMeta             map[string]*MetaStore
 	remoteCache         map[string]CachedStageRecord
 	cacheRecords        map[string]CachedStageRecord
+	stepCacheRecords    map[string]CachedStageRecord
+	secretDigests       map[string]string
 	contextHashDone     bool
 	contextHash         string
 	stickyNoSeccomp     bool
 	now                 time.Time
+}
+
+func (s *buildSession) reclaimFinishedStages(completedIdx, finalIdx int) {
+	for idx, rootfs := range s.stageRootfs {
+		if idx == finalIdx || idx > completedIdx {
+			continue
+		}
+		lastUse, needed := s.plan.LastConsumerStage[idx]
+		if !needed || lastUse <= completedIdx {
+			_ = os.RemoveAll(filepath.Dir(rootfs))
+			delete(s.stageRootfs, idx)
+			delete(s.stageMeta, idx)
+		}
+	}
 }
 
 type stageState struct {
@@ -320,20 +345,12 @@ func (s *buildSession) runStage(ctx context.Context, ps PlannedStage) (v1.Image,
 	if err != nil {
 		return nil, err
 	}
-	cacheKey := s.stageCacheKey(ps, baseImg)
-	if cachedImg, hit := s.tryStageCacheHit(ctx, ps, cacheKey); hit {
-		s.stageExplicitLabels[ps.Index] = collectCommandLabelKeys(ps.Commands)
-		return cachedImg, nil
-	}
 
 	origCF, err := baseImg.ConfigFile()
 	if err != nil {
 		return nil, fmt.Errorf("read base image config: %w", err)
 	}
 	parentOnBuild := slices.Clone(origCF.Config.OnBuild)
-	cf := cloneConfigFile(origCF, s.exec.opts.Platform, ps.IsScratch, s.now)
-	cf.Config.OnBuild = nil
-
 	onBuildCmds, err := parseOnBuildTriggers(parentOnBuild)
 	if err != nil {
 		return nil, fmt.Errorf("parse base image ONBUILD triggers: %w", err)
@@ -347,15 +364,30 @@ func (s *buildSession) runStage(ctx context.Context, ps PlannedStage) (v1.Image,
 		}
 	}
 
+	isFinalStage := ps.Index == len(s.plan.Stages)-1
+	stepKeys, stageKey := s.computeStageStepKeys(ps, baseImg, allCommands, parentOnBuild, isFinalStage)
+	if cachedImg, hit := s.tryStageCacheHit(ctx, ps, stageKey); hit {
+		s.stageExplicitLabels[ps.Index] = collectCommandLabelKeys(allCommands)
+		return cachedImg, nil
+	}
+
+	// Check for a partial per-step prefix cache hit so expensive early RUN steps
+	// (e.g. apt/pip/conda) are skipped when only trailing COPY/RUN steps changed.
+	stageBaseImg, origCF, startIdx, effectiveMode := s.tryStepPrefixCacheHit(
+		ctx, ps, baseImg, origCF, allCommands, stepKeys, isFinalStage, effectiveMode,
+	)
+
+	cf := cloneConfigFile(origCF, s.exec.opts.Platform, ps.IsScratch && startIdx == 0, s.now)
+	cf.Config.OnBuild = nil
+
 	shellCmd := slices.Clone(cf.Config.Shell)
 	if len(shellCmd) == 0 {
 		shellCmd = []string{"/bin/sh", "-c"}
 	}
 
-	stageBaseImg := baseImg
 	if s.exec.opts.LayerCompression == LayerCompressionZstd {
 		// OCI 1.1 zstd layers require an OCI image manifest media type.
-		stageBaseImg = mutate.MediaType(baseImg, types.OCIManifestSchema1)
+		stageBaseImg = mutate.MediaType(stageBaseImg, types.OCIManifestSchema1)
 	}
 	st := &stageState{
 		index:          ps.Index,
@@ -369,29 +401,22 @@ func (s *buildSession) runStage(ctx context.Context, ps PlannedStage) (v1.Image,
 		layerMT:        layerMediaType(stageBaseImg, s.exec.opts.LayerCompression),
 	}
 
-	if effectiveMode == ModeFast {
-		st.fastBuilder = newFastLayerBuilder(s.now, baseImg, ps.IsScratch)
-	} else {
-		rootfs := filepath.Join(s.exec.opts.WorkDir, "stages", strconv.Itoa(ps.Index), "rootfs")
-		ms := NewMetaStore()
-		if !ps.IsScratch {
-			if err := UnpackImageToDir(baseImg, rootfs, ms, s.exec.opts.Limits); err != nil {
-				return nil, fmt.Errorf("unpack base image: %w", err)
-			}
-		} else if err := os.MkdirAll(rootfs, defaultDirPerm); err != nil {
-			return nil, fmt.Errorf("create scratch rootfs: %w", err)
-		}
-		if err := ensureInitialRootfsDirs(rootfs, cf.Config.WorkingDir, ms, s.now); err != nil {
-			return nil, err
-		}
-		st.rootfs = rootfs
-		st.ms = ms
+	if err := s.replayPrefixArgs(st, allCommands[:startIdx]); err != nil {
+		return nil, err
+	}
+	if err := s.initStageExecutionState(st, ps, stageBaseImg, cf.Config.WorkingDir, startIdx); err != nil {
+		return nil, err
+	}
+	if st.fastBuilder != nil {
+		defer st.fastBuilder.cleanupTempFiles()
 	}
 
-	for _, rawCmd := range allCommands {
+	for cmdIdx := startIdx; cmdIdx < len(allCommands); cmdIdx++ {
+		rawCmd := allCommands[cmdIdx]
 		if err := s.applyCommand(ctx, st, rawCmd); err != nil {
 			return nil, err
 		}
+		s.maybeRecordStepPrefixCache(st, rawCmd, cmdIdx, len(allCommands), stepKeys, isFinalStage)
 	}
 
 	if st.mode == ModeFast {
@@ -400,7 +425,7 @@ func (s *buildSession) runStage(ctx context.Context, ps PlannedStage) (v1.Image,
 		}
 	}
 
-	if s.exec.opts.PreserveBaseUser && ps.Index == len(s.plan.Stages)-1 {
+	if s.exec.opts.PreserveBaseUser && isFinalStage {
 		st.cfg.Config.User = origCF.Config.User
 	}
 
@@ -413,8 +438,8 @@ func (s *buildSession) runStage(ctx context.Context, ps PlannedStage) (v1.Image,
 
 	// Only record cache metadata for the final stage whose layers are actually
 	// pushed to cacheTo; intermediate stage layers are not published in cacheTo.
-	if ps.Index == len(s.plan.Stages)-1 {
-		s.recordStageCache(cacheKey, st.img)
+	if isFinalStage {
+		s.recordStageCache(stageKey, st.img)
 	}
 
 	if s.plan.NeedCopyFrom[ps.Index] {
@@ -437,9 +462,116 @@ func (s *buildSession) runStage(ctx context.Context, ps PlannedStage) (v1.Image,
 	return st.img, nil
 }
 
-func (s *buildSession) stageCacheKey(ps PlannedStage, baseImg v1.Image) string {
+func (s *buildSession) tryStepPrefixCacheHit(
+	ctx context.Context,
+	ps PlannedStage,
+	baseImg v1.Image,
+	origCF *v1.ConfigFile,
+	allCommands []instructions.Command,
+	stepKeys []string,
+	isFinalStage bool,
+	effectiveMode StageExecMode,
+) (v1.Image, *v1.ConfigFile, int, StageExecMode) {
+	if len(s.remoteCache) == 0 || len(stepKeys) <= 1 {
+		return baseImg, origCF, 0, effectiveMode
+	}
+	for idx := len(stepKeys) - 2; idx >= 0; idx-- {
+		rec, ok := s.remoteCache[stepKeys[idx]]
+		if !ok {
+			continue
+		}
+		prefixImg, rerr := reconstructCachedImage(ctx, s.exec.reg, rec)
+		if rerr != nil {
+			continue
+		}
+		prefixCF, cerr := prefixImg.ConfigFile()
+		if cerr != nil {
+			continue
+		}
+		startIdx := idx + 1
+		if s.exec.opts.WriteCacheMetadata && isFinalStage && len(s.stepCacheRecords) < maxCacheRecords {
+			s.stepCacheRecords[stepKeys[idx]] = rec
+		}
+		mode := determineStageMode(allCommands[startIdx:], s.exec.opts.ContextDir)
+		s.exec.opts.Logger("Step prefix cache hit stage=%d step=%d/%d key=%s",
+			ps.Index, startIdx, len(allCommands), stepKeys[idx][:12])
+		return prefixImg, prefixCF, startIdx, mode
+	}
+	return baseImg, origCF, 0, effectiveMode
+}
+
+func (s *buildSession) replayPrefixArgs(st *stageState, skipped []instructions.Command) error {
+	if len(skipped) == 0 {
+		return nil
+	}
+	for _, prevCmd := range skipped {
+		if argCmd, ok := prevCmd.(*instructions.ArgCommand); ok {
+			exp := newWordExpander(s.shlex, mergeEnvAndArgs(st.env, st.args))
+			if err := s.applyArgCommand(st, argCmd, exp); err != nil {
+				return err
+			}
+		}
+	}
+	st.emptyHistories = nil
+	return nil
+}
+
+func (s *buildSession) initStageExecutionState(
+	st *stageState,
+	ps PlannedStage,
+	stageBaseImg v1.Image,
+	workDir string,
+	startIdx int,
+) error {
+	if st.mode == ModeFast {
+		st.fastBuilder = newFastLayerBuilder(s.now, stageBaseImg, ps.IsScratch && startIdx == 0, s.exec.opts.Limits)
+		return nil
+	}
+	rootfs := filepath.Join(s.exec.opts.WorkDir, "stages", strconv.Itoa(ps.Index), "rootfs")
+	ms := NewMetaStore()
+	if !ps.IsScratch || startIdx > 0 {
+		if err := UnpackImageToDir(stageBaseImg, rootfs, ms, s.exec.opts.Limits); err != nil {
+			return fmt.Errorf("unpack base image: %w", err)
+		}
+	} else if err := os.MkdirAll(rootfs, defaultDirPerm); err != nil {
+		return fmt.Errorf("create scratch rootfs: %w", err)
+	}
+	if err := ensureInitialRootfsDirs(rootfs, workDir, ms, s.now); err != nil {
+		return err
+	}
+	st.rootfs = rootfs
+	st.ms = ms
+	return nil
+}
+
+func (s *buildSession) maybeRecordStepPrefixCache(
+	st *stageState,
+	rawCmd instructions.Command,
+	cmdIdx, totalCmds int,
+	stepKeys []string,
+	isFinalStage bool,
+) {
+	if !isFinalStage || !s.exec.opts.WriteCacheMetadata || st.mode == ModeFast ||
+		cmdIdx >= totalCmds-1 || cmdIdx >= len(stepKeys) || len(s.stepCacheRecords) >= maxCacheRecords {
+		return
+	}
+	switch rawCmd.(type) {
+	case *instructions.RunCommand, *instructions.CopyCommand, *instructions.AddCommand:
+		if snapImg, cerr := applyStageConfig(st.img, st.cfg, st.env, st.emptyHistories, s.now); cerr == nil {
+			s.recordStepCache(stepKeys[cmdIdx], snapImg)
+		}
+	}
+}
+
+func (s *buildSession) computeStageStepKeys(
+	ps PlannedStage,
+	baseImg v1.Image,
+	allCommands []instructions.Command,
+	parentOnBuild []string,
+	isFinalStage bool,
+) ([]string, string) {
 	if len(s.remoteCache) == 0 && !s.exec.opts.WriteCacheMetadata {
-		return ""
+		return nil, ""
 	}
 	baseDigest := "scratch"
 	if !ps.IsScratch {
@@ -465,16 +597,47 @@ func (s *buildSession) stageCacheKey(ps PlannedStage, baseImg v1.Image) string {
 		s.contextHashDone = true
 		return h, nil
 	}
-	key, err := computeStageCacheKey(
-		baseDigest, s.exec.opts.Platform, ps,
-		s.plan.GlobalArgs, s.plan.BuildArgs,
-		upstreamDigests, s.exec.opts.Labels, s.exec.opts.Annotations, s.exec.opts.SecretFiles,
-		getCtxHash,
-	)
-	if err != nil {
-		return ""
+	in := stageCacheInputs{
+		baseDigest:       baseDigest,
+		platform:         s.exec.opts.Platform,
+		globalArgs:       s.plan.GlobalArgs,
+		buildArgs:        s.plan.BuildArgs,
+		upstreamDigests:  upstreamDigests,
+		labels:           s.exec.opts.Labels,
+		annotations:      s.exec.opts.Annotations,
+		runEnv:           s.exec.opts.RunEnv,
+		secretDigests:    s.secretDigests,
+		layerCompression: s.exec.opts.LayerCompression,
+		preserveBaseUser: s.exec.opts.PreserveBaseUser && isFinalStage,
+		onBuildTriggers:  parentOnBuild,
+		isFinalStage:     isFinalStage,
 	}
-	return key
+	stepKeys, stageKey, err := computeStepCacheKeys(in, allCommands, s.exec.opts.ContextDir, s.plan, getCtxHash)
+	if err != nil {
+		return nil, ""
+	}
+	return stepKeys, stageKey
+}
+
+func (s *buildSession) recordStepCache(stepKey string, img v1.Image) {
+	if stepKey == "" || !s.exec.opts.WriteCacheMetadata {
+		return
+	}
+	m, err := img.Manifest()
+	if err != nil {
+		return
+	}
+	rawCF, err := img.RawConfigFile()
+	if err != nil {
+		return
+	}
+	mt, _ := img.MediaType()
+	s.stepCacheRecords[stepKey] = CachedStageRecord{
+		Key:        stepKey,
+		MediaType:  mt,
+		Layers:     slices.Clone(m.Layers),
+		ConfigJSON: rawCF,
+	}
 }
 
 func (s *buildSession) tryStageCacheHit(ctx context.Context, ps PlannedStage, cacheKey string) (v1.Image, bool) {
@@ -1302,7 +1465,7 @@ func (s *buildSession) resolveChown(st *stageState, spec string) (uid, gid int, 
 		return 0, 0, false, nil
 	}
 	if st.mode == ModeFast {
-		uid, gid, err = ResolveChownFromImage(trimmed, st.img)
+		uid, gid, err = resolveChownFromImageBounded(trimmed, st.img, s.exec.opts.Limits)
 	} else {
 		uid, gid, err = ResolveChown(trimmed, st.rootfs)
 	}

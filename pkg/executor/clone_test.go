@@ -81,6 +81,10 @@ func TestCloneRunsPinnedShallowFetch(t *testing.T) {
 		"-c", "http.followRedirects=false",
 		"-c", "protocol.allow=never",
 		"-c", "protocol.https.allow=always",
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "core.fsmonitor=false",
+		"-c", "credential.helper=",
+		"-c", "submodule.recurse=false",
 		"-c", "safe.directory=*",
 	}
 	wantSteps := [][]string{

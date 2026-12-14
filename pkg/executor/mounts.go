@@ -251,11 +251,22 @@ func (s *buildSession) prepareBindMount(
 	if err != nil {
 		return fmt.Errorf("stat bind mount source %q: %w", m.Source, err)
 	}
-	// PRoot -b mounts are read-write; for read-only bind mounts (Dockerfile default),
-	// materialize an isolated scratch copy so untrusted RUN commands cannot mutate
-	// ContextDir or earlier build stages.
+	// PRoot -b mounts are read-write at the PRoot layer.
+	// - When binding from an earlier stage or external image (m.From != ""), ALWAYS
+	//   stage an isolated scratch copy (even for rw) so RUN mutations never corrupt
+	//   source stages or their MetaStores (matching BuildKit overlay semantics).
+	// - When binding read-only from ContextDir: if the mount itself is already
+	//   read-only at the OS layer (as in Kubernetes pods where /workspace/src is
+	//   mounted ReadOnly: true), verify no escaping symlinks and bind directly
+	//   without copying gigabytes of context; otherwise stage an isolated copy.
 	bindHost := hostPath
-	if m.ReadOnly {
+	needScratchCopy := strings.TrimSpace(m.From) != "" || (m.ReadOnly && !isReadOnlyFS(hostPath))
+	if !needScratchCopy && m.ReadOnly {
+		if err := verifyTreeNoEscapingSymlinks(srcRoot, hostPath); err != nil {
+			return fmt.Errorf("bind mount source %q contains escaping symlink: %w", m.Source, err)
+		}
+	}
+	if needScratchCopy {
 		scratchBase := filepath.Join(s.exec.opts.WorkDir, "ro-binds")
 		if err := os.MkdirAll(scratchBase, defaultDirPerm); err != nil {
 			return fmt.Errorf("create ro-bind scratch dir: %w", err)
@@ -376,16 +387,18 @@ func buildCombinedCABundle(rootfs, customCA, workDir string) (string, func(), er
 		return "", nil, err
 	}
 	var sysData []byte
-	sysCandidates := []string{
-		"etc/ssl/certs/ca-certificates.crt",
-		"etc/pki/tls/certs/ca-bundle.crt",
-		"etc/ssl/ca-bundle.pem",
-	}
-	for _, rel := range sysCandidates {
-		if _, p, rerr := ResolveInRootfs(rootfs, rel, true); rerr == nil {
-			if b, berr := os.ReadFile(p); berr == nil && len(b) > 0 {
-				sysData = b
-				break
+	if rootfs != "" {
+		sysCandidates := []string{
+			"etc/ssl/certs/ca-certificates.crt",
+			"etc/pki/tls/certs/ca-bundle.crt",
+			"etc/ssl/ca-bundle.pem",
+		}
+		for _, rel := range sysCandidates {
+			if _, p, rerr := ResolveInRootfs(rootfs, rel, true); rerr == nil {
+				if b, berr := os.ReadFile(p); berr == nil && len(b) > 0 {
+					sysData = b
+					break
+				}
 			}
 		}
 	}
@@ -483,6 +496,25 @@ func copyTreeSandboxed(srcRoot, srcDir, dstDir string) error {
 				return err
 			}
 			return copyFileSimple(p, dst, info.Mode().Perm())
+		}
+		return nil
+	})
+}
+
+func verifyTreeNoEscapingSymlinks(srcRoot, target string) error {
+	return filepath.WalkDir(target, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.Type()&os.ModeSymlink == 0 {
+			return nil
+		}
+		relFromRoot, err := filepath.Rel(srcRoot, p)
+		if err != nil {
+			return err
+		}
+		if _, _, err := ResolveInRootfs(srcRoot, filepath.ToSlash(relFromRoot), true); err != nil {
+			return fmt.Errorf("symlink %q escapes bind root: %w", relFromRoot, err)
 		}
 		return nil
 	})

@@ -9,7 +9,7 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
-RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -o /out/imgbuild-executor ./cmd/executor
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/imgbuild-executor ./cmd/executor
 
 # PRoot 5.4 translates statx, which glibc 2.33+ uses for stat and ls. Debian
 # ships PRoot 5.1, whose untranslated statx resolves paths on the executor's own

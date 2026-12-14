@@ -35,8 +35,10 @@ spec:
       {{- end }}
     spec:
       {{- $metrics := .Values.metrics | default dict }}
+      {{- $metricsTLS := and ($metrics.enabled | default false) ($metrics.secure | default false) ($metrics.tlsSecret | default "") }}
       {{- $pushAuthMode := .Values.config.pushAuthMode | default "build-namespace-secret" }}
       {{- $tokenExchange := eq $pushAuthMode "token-exchange" }}
+      {{- $hasTokenMounts := and $tokenExchange (or .Values.config.systemPushCredentialsSecret .Values.config.tokenExchangeCASecret) }}
       serviceAccountName: {{ include "imgbuild.fullname" . }}
       enableServiceLinks: false
       securityContext:
@@ -59,10 +61,12 @@ spec:
                 fieldRef:
                   fieldPath: metadata.namespace
           args:
-            {{- $metrics := .Values.metrics | default dict }}
             {{- if $metrics.enabled }}
             - --metrics-bind-address=:{{ $metrics.port | default 8080 }}
             - --metrics-secure={{ $metrics.secure | default false }}
+            {{- if $metricsTLS }}
+            - --metrics-cert-path=/etc/imgbuild/metrics-certs
+            {{- end }}
             {{- else }}
             - --metrics-bind-address=0
             {{- end }}
@@ -133,6 +137,9 @@ spec:
             {{- with $proxy.noProxy }}
             - --no-proxy={{ . }}
             {{- end }}
+            {{- if $proxy.strictDNS }}
+            - --proxy-strict-dns=true
+            {{- end }}
             {{- range .Values.config.allowedBaseImagePrefixes }}
             - --allowed-base-image-prefix={{ . }}
             {{- end }}
@@ -163,8 +170,8 @@ spec:
             {{- with $lims.maxBuildStorageLimit }}
             - --max-build-storage-limit={{ . }}
             {{- end }}
-            {{- with $lims.maxImageSize }}
-            - --max-image-size={{ . }}
+            {{- if hasKey $lims "maxImageSize" }}
+            - --max-image-size={{ $lims.maxImageSize }}
             {{- end }}
             {{- with $lims.maxLayerBytes }}
             - --max-layer-bytes={{ . }}
@@ -217,16 +224,21 @@ spec:
               containerPort: {{ $metrics.port | default 8080 }}
               protocol: TCP
             {{- end }}
-          {{- if and $tokenExchange (or .Values.config.systemPushCredentialsSecret .Values.config.tokenExchangeCASecret) }}
+          {{- if or $hasTokenMounts $metricsTLS }}
           volumeMounts:
-            {{- if .Values.config.systemPushCredentialsSecret }}
+            {{- if and $tokenExchange .Values.config.systemPushCredentialsSecret }}
             - name: system-push-credentials
               mountPath: /etc/imgbuild/system-push
               readOnly: true
             {{- end }}
-            {{- if .Values.config.tokenExchangeCASecret }}
+            {{- if and $tokenExchange .Values.config.tokenExchangeCASecret }}
             - name: token-exchange-ca
               mountPath: /etc/imgbuild/token-exchange-ca
+              readOnly: true
+            {{- end }}
+            {{- if $metricsTLS }}
+            - name: metrics-certs
+              mountPath: /etc/imgbuild/metrics-certs
               readOnly: true
             {{- end }}
           {{- end }}
@@ -250,19 +262,38 @@ spec:
             capabilities:
               drop:
                 - ALL
-      {{- if and $tokenExchange (or .Values.config.systemPushCredentialsSecret .Values.config.tokenExchangeCASecret) }}
+      {{- if or $hasTokenMounts $metricsTLS }}
       volumes:
-        {{- if .Values.config.systemPushCredentialsSecret }}
+        {{- if and $tokenExchange .Values.config.systemPushCredentialsSecret }}
+        {{- $sysKey := .Values.config.systemPushCredentialsKey | default ".dockerconfigjson" }}
         - name: system-push-credentials
           secret:
             secretName: {{ .Values.config.systemPushCredentialsSecret }}
             defaultMode: 0440
+            items:
+              - key: {{ $sysKey }}
+                path: {{ $sysKey }}
         {{- end }}
-        {{- if .Values.config.tokenExchangeCASecret }}
+        {{- if and $tokenExchange .Values.config.tokenExchangeCASecret }}
+        {{- $caKey := .Values.config.tokenExchangeCAKey | default "ca.crt" }}
         - name: token-exchange-ca
           secret:
             secretName: {{ .Values.config.tokenExchangeCASecret }}
             defaultMode: 0440
+            items:
+              - key: {{ $caKey }}
+                path: {{ $caKey }}
+        {{- end }}
+        {{- if $metricsTLS }}
+        - name: metrics-certs
+          secret:
+            secretName: {{ $metrics.tlsSecret }}
+            defaultMode: 0440
+            items:
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
         {{- end }}
       {{- end }}
       {{- with .Values.topologySpreadConstraints }}

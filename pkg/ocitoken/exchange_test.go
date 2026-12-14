@@ -28,6 +28,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -322,6 +324,131 @@ FROM cr.dev1.bz1.paratera.com:7443/proxy-evil/foo:v1
 		"proxy/docker.io/myorg/tool",
 		"proxy/nvcr.io/nvidia/pytorch",
 		"public/python",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("ExtractAllowedBaseReposWithMirrors = %v, want %v", got, want)
+	}
+}
+
+func TestExchangeEnforcesTLSOnExternalRealmWhenRegistryInsecure(t *testing.T) {
+	// External self-signed token server on a different port/host than registry.
+	extAuth := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"token": "should-not-reach", "expires_in": 60})
+	}))
+	defer extAuth.Close()
+
+	regSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v2/" {
+			w.Header().Set("Www-Authenticate", fmt.Sprintf(`Bearer realm="%s/token",service="reg"`, extAuth.URL))
+			w.WriteHeader(http.StatusUnauthorized)
+		}
+	}))
+	defer regSrv.Close()
+
+	regHost := strings.TrimPrefix(regSrv.URL, "https://")
+	credFile := writeCredFile(t, t.TempDir(), regHost, "robot", "secret")
+	ex, err := NewExchanger(Config{
+		Registry:        regHost,
+		CredentialsFile: credFile,
+		Insecure:        true,
+		AllowLoopback:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ex.Exchange(context.Background(), []Scope{{Repository: "team-a/app", Actions: []string{ActionPush}}}); err == nil {
+		t.Fatal("expected TLS verification error for untrusted external realm host even when registry is insecure")
+	}
+}
+
+func TestExchangeSingleflightAndChallengeRefresh(t *testing.T) {
+	var challengeCalls atomic.Int32
+	var useV2 atomic.Bool
+	var srv *httptest.Server
+	srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/":
+			challengeCalls.Add(1)
+			time.Sleep(25 * time.Millisecond)
+			endpoint := "/token-v1"
+			if useV2.Load() {
+				endpoint = "/token-v2"
+			}
+			w.Header().Set("Www-Authenticate", fmt.Sprintf(`Bearer realm="%s%s",service="reg"`, srv.URL, endpoint))
+			w.WriteHeader(http.StatusUnauthorized)
+		case "/token-v1":
+			if useV2.Load() {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"token": "tok-v1", "expires_in": 600})
+		case "/token-v2":
+			_ = json.NewEncoder(w).Encode(map[string]any{"token": "tok-v2", "expires_in": 600})
+		}
+	}))
+	defer srv.Close()
+
+	host := strings.TrimPrefix(srv.URL, "https://")
+	credFile := writeCredFile(t, t.TempDir(), host, "robot", "secret")
+	ex, err := NewExchanger(Config{
+		Registry:        host,
+		CredentialsFile: credFile,
+		Insecure:        true,
+		AllowLoopback:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 8 concurrent callers should coalesce into a single /v2/ probe.
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			tok, err := ex.Exchange(context.Background(), []Scope{{Repository: "team-a/app", Actions: []string{ActionPush}}})
+			if err != nil || tok.Value != "tok-v1" {
+				t.Errorf("concurrent Exchange = (%v, %v)", tok, err)
+			}
+		})
+	}
+	wg.Wait()
+	if got := challengeCalls.Load(); got != 1 {
+		t.Fatalf("/v2/ challenge calls = %d, want 1 (singleflight)", got)
+	}
+
+	// Rotate token endpoint; cached challenge 404 should auto-refresh once.
+	useV2.Store(true)
+	tok, err := ex.Exchange(context.Background(), []Scope{{Repository: "team-a/app", Actions: []string{ActionPush}}})
+	if err != nil || tok.Value != "tok-v2" {
+		t.Fatalf("post-rotation Exchange = (%v, %v), want tok-v2", tok, err)
+	}
+}
+
+func TestExtractAllowedBaseReposCopyFromAndDefaultArgSyntax(t *testing.T) {
+	df := `
+ARG REG=registry.example.com
+ARG BASE_TAG
+FROM ${REG}/team-a/base:${BASE_TAG:-latest} AS builder
+COPY --from=registry.example.com/team-a/tools:v1 /bin/tool /usr/local/bin/tool
+COPY --from=registry.example.com/team-b/stolen:v1 /secret /tmp/secret
+COPY --from=builder /out /out
+RUN --mount=type=bind,from=registry.example.com/public/assets:v2,source=/a,target=/mnt ls /mnt
+RUN --mount=type=bind,from=0,source=/b,target=/mnt2 ls /mnt2
+`
+	mirrors := map[string]string{
+		"docker.io": "http://registry.example.com/proxy/docker.io", // http:// must be ignored
+	}
+	got := ExtractAllowedBaseReposWithMirrors(
+		"registry.example.com",
+		"team-a/",
+		"public/,proxy/",
+		df,
+		nil,
+		mirrors,
+	)
+	want := []string{
+		"public/assets",
+		"team-a/base",
+		"team-a/tools",
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("ExtractAllowedBaseReposWithMirrors = %v, want %v", got, want)

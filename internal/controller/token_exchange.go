@@ -287,29 +287,8 @@ func (r *ImageBuildReconciler) deleteBuildJobAuthSecrets(ctx context.Context, bu
 	if r.Config.EffectivePushAuthMode() != imagebuild.PushAuthModeTokenExchange {
 		return nil
 	}
-	if r.APIReader == nil {
-		return nil
-	}
-	list := &metav1.PartialObjectMetadataList{}
-	list.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("SecretList"))
-	if err := r.APIReader.List(ctx, list,
-		client.InNamespace(bns),
-		client.MatchingLabels{
-			naming.LabelManagedBy:  naming.ManagedBy,
-			naming.LabelImageBuild: buildName,
-			naming.LabelJobAuth:    labelTrue,
-		},
-	); err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil
-		}
-		return err
-	}
-	for i := range list.Items {
-		name := list.Items[i].Name
-		if !strings.HasPrefix(name, naming.JobAuthSecretPrefix) {
-			continue
-		}
+	for _, kind := range []string{"push", "pull"} {
+		name := ephemeralAuthSecretName(buildName, kind)
 		if err := client.IgnoreNotFound(r.Delete(ctx, &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: bns},
 		})); err != nil {

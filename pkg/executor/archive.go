@@ -52,6 +52,7 @@ type ArchiveOptions struct {
 	HTTPProxy        string
 	HTTPSProxy       string
 	NoProxy          string
+	StrictProxyDNS   bool
 	MetaDir          string
 	AllowedHosts     []string
 	AllowedCIDRs     []netip.Prefix
@@ -93,13 +94,14 @@ func FetchArchive(ctx context.Context, o ArchiveOptions) error {
 		return err
 	}
 	policy := &netguard.Policy{
-		AllowedHosts:  o.AllowedHosts,
-		AllowedCIDRs:  o.AllowedCIDRs,
-		AllowLoopback: o.AllowLoopback,
-		RootCAs:       rootCAs,
-		HTTPProxy:     o.HTTPProxy,
-		HTTPSProxy:    o.HTTPSProxy,
-		NoProxy:       o.NoProxy,
+		AllowedHosts:   o.AllowedHosts,
+		AllowedCIDRs:   o.AllowedCIDRs,
+		AllowLoopback:  o.AllowLoopback,
+		RootCAs:        rootCAs,
+		HTTPProxy:      o.HTTPProxy,
+		HTTPSProxy:     o.HTTPSProxy,
+		NoProxy:        o.NoProxy,
+		StrictProxyDNS: o.StrictProxyDNS,
 	}
 	timeout := o.DownloadTimeout
 	if timeout <= 0 {
@@ -172,7 +174,9 @@ func FetchArchive(ctx context.Context, o ArchiveOptions) error {
 		if err := os.MkdirAll(o.MetaDir, defaultDirPerm); err != nil {
 			return err
 		}
-		_ = os.WriteFile(filepath.Join(o.MetaDir, MetaSourceFile), []byte(u.String()+"\n"), defaultRegPerm)
+		if sanitized := netguard.SanitizeSourceURL(u.String()); sanitized != "" {
+			_ = os.WriteFile(filepath.Join(o.MetaDir, MetaSourceFile), []byte(sanitized+"\n"), defaultRegPerm)
+		}
 	}
 	return nil
 }
@@ -256,11 +260,14 @@ func extractArchiveFile(archivePath, dest string, strip int, limits Limits) erro
 		if entries > limits.MaxLayerEntries {
 			return fmt.Errorf("archive exceeds max entries limit (%d)", limits.MaxLayerEntries)
 		}
-		rel, ok := cleanArchiveRelPath(hdr.Name, strip)
+		rel, ok, cerr := cleanArchiveRelPath(hdr.Name, strip)
+		if cerr != nil {
+			return cerr
+		}
 		if !ok {
 			continue
 		}
-		if err := extractArchiveEntry(root, dest, rel, hdr, tr, limits, &totalBytes); err != nil {
+		if err := extractArchiveEntry(root, dest, rel, strip, hdr, tr, limits, &totalBytes); err != nil {
 			return err
 		}
 	}
@@ -286,7 +293,10 @@ func extractZipFile(archivePath, dest string, strip int, limits Limits) error {
 
 	var totalBytes int64
 	for _, zf := range zr.File {
-		rel, ok := cleanArchiveRelPath(zf.Name, strip)
+		rel, ok, cerr := cleanArchiveRelPath(zf.Name, strip)
+		if cerr != nil {
+			return cerr
+		}
 		if !ok {
 			continue
 		}
@@ -332,7 +342,10 @@ func extractZipRegFile(root *os.Root, rel string, zf *zip.File, limits Limits, t
 		perm = defaultRegPerm
 	}
 	perm |= 0o600
-	out, oerr := root.OpenFile(filepath.FromSlash(rel), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
+	relOS := filepath.FromSlash(rel)
+	// Remove any pre-existing entry (including a leaf symlink) before O_EXCL creation.
+	_ = root.Remove(relOS)
+	out, oerr := root.OpenFile(relOS, os.O_CREATE|os.O_WRONLY|os.O_EXCL, perm)
 	if oerr != nil {
 		return oerr
 	}
@@ -375,6 +388,7 @@ func extractZipSymlink(root *os.Root, dest, rel string, zf *zip.File) error {
 func extractArchiveEntry(
 	root *os.Root,
 	dest, rel string,
+	strip int,
 	hdr *tar.Header,
 	tr *tar.Reader,
 	limits Limits,
@@ -387,12 +401,43 @@ func extractArchiveEntry(
 	switch hdr.Typeflag {
 	case tar.TypeDir:
 		return mkdirAllInRoot(root, rel)
-	case tar.TypeReg:
+	case tar.TypeReg, 0:
 		return extractArchiveRegFile(root, rel, hdr, tr, limits, totalBytes)
 	case tar.TypeSymlink:
 		return extractArchiveSymlink(root, dest, rel, hdr)
+	case tar.TypeLink:
+		return extractArchiveHardlink(root, rel, strip, hdr)
 	}
 	return nil
+}
+
+func extractArchiveHardlink(root *os.Root, rel string, strip int, hdr *tar.Header) error {
+	targetRel, ok, err := cleanArchiveRelPath(hdr.Linkname, strip)
+	if err != nil {
+		return fmt.Errorf("archive hardlink %q -> %q: %w", hdr.Name, hdr.Linkname, err)
+	}
+	if !ok {
+		return fmt.Errorf("archive hardlink %q has empty target", hdr.Name)
+	}
+	if err := ensureNoParentSymlinkInRoot(root, targetRel); err != nil {
+		return fmt.Errorf("archive hardlink %q target: %w", hdr.Name, err)
+	}
+	targetOS := filepath.FromSlash(targetRel)
+	info, err := root.Lstat(targetOS)
+	if err != nil {
+		return fmt.Errorf("archive hardlink %q target %q: %w", hdr.Name, targetRel, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("archive hardlink %q target %q is not a regular file", hdr.Name, targetRel)
+	}
+	if parent := path.Dir(rel); parent != "." && parent != "" {
+		if err := mkdirAllInRoot(root, parent); err != nil {
+			return err
+		}
+	}
+	relOS := filepath.FromSlash(rel)
+	_ = root.Remove(relOS)
+	return root.Link(targetOS, relOS)
 }
 
 func extractArchiveRegFile(
@@ -416,7 +461,10 @@ func extractArchiveRegFile(
 		}
 	}
 	mode := os.FileMode(hdr.Mode)&0o777 | 0o600
-	out, oerr := root.OpenFile(filepath.FromSlash(rel), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	relOS := filepath.FromSlash(rel)
+	// Remove any pre-existing entry (including a leaf symlink) before O_EXCL creation.
+	_ = root.Remove(relOS)
+	out, oerr := root.OpenFile(relOS, os.O_CREATE|os.O_WRONLY|os.O_EXCL, mode)
 	if oerr != nil {
 		return oerr
 	}
@@ -520,24 +568,32 @@ func mkdirAllInRoot(root *os.Root, rel string) error {
 	return nil
 }
 
-func cleanArchiveRelPath(raw string, strip int) (string, bool) {
-	cleaned := strings.TrimPrefix(path.Clean("/"+strings.ReplaceAll(raw, "\\", "/")), "/")
-	if cleaned == "" || cleaned == "." {
-		return "", false
+func cleanArchiveRelPath(raw string, strip int) (string, bool, error) {
+	norm := strings.ReplaceAll(raw, "\\", "/")
+	if strings.HasPrefix(norm, "/") {
+		return "", false, fmt.Errorf("archive entry %q uses an absolute path", raw)
 	}
-	parts := strings.Split(cleaned, "/")
+	rawParts := strings.Split(norm, "/")
+	parts := make([]string, 0, len(rawParts))
+	for _, p := range rawParts {
+		if p == "" || p == "." {
+			continue
+		}
+		if p == ".." {
+			return "", false, fmt.Errorf("archive entry %q escapes destination", raw)
+		}
+		parts = append(parts, p)
+	}
+	if len(parts) == 0 {
+		return "", false, nil
+	}
 	if strip > 0 {
 		if len(parts) <= strip {
-			return "", false
+			return "", false, nil
 		}
 		parts = parts[strip:]
 	}
-	for _, p := range parts {
-		if p == "" || p == "." || p == ".." {
-			return "", false
-		}
-	}
-	return strings.Join(parts, "/"), true
+	return strings.Join(parts, "/"), true, nil
 }
 
 func isWithinRoot(root, target string) bool {

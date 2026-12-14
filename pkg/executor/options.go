@@ -37,6 +37,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/authn"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 
+	"github.com/scclabs/imgbuild/pkg/naming"
 	"github.com/scclabs/imgbuild/pkg/netguard"
 )
 
@@ -143,6 +144,8 @@ type RegistryOptions struct {
 	HTTPProxy  string
 	HTTPSProxy string
 	NoProxy    string
+	// StrictProxyDNS fails closed when target hostnames cannot be resolved locally before proxying.
+	StrictProxyDNS bool
 	// Platform selects the platform of pulled images.
 	Platform v1.Platform
 	// Logger receives progress logs.
@@ -161,13 +164,14 @@ func (r RegistryOptions) Policy() *netguard.Policy {
 		hosts = append(hosts, mirrorHost(m))
 	}
 	return &netguard.Policy{
-		AllowedHosts:  hosts,
-		AllowedCIDRs:  r.AllowedCIDRs,
-		AllowLoopback: r.AllowLoopback,
-		RootCAs:       r.rootCAs,
-		HTTPProxy:     r.HTTPProxy,
-		HTTPSProxy:    r.HTTPSProxy,
-		NoProxy:       r.NoProxy,
+		AllowedHosts:   hosts,
+		AllowedCIDRs:   r.AllowedCIDRs,
+		AllowLoopback:  r.AllowLoopback,
+		RootCAs:        r.rootCAs,
+		HTTPProxy:      r.HTTPProxy,
+		HTTPSProxy:     r.HTTPSProxy,
+		NoProxy:        r.NoProxy,
+		StrictProxyDNS: r.StrictProxyDNS,
 	}
 }
 
@@ -182,7 +186,14 @@ func (r *RegistryOptions) normalize() error {
 		r.Logger = log.Printf
 	}
 	for host, mirror := range r.RegistryMirrors {
-		if strings.TrimSpace(host) == "" || mirrorHost(mirror) == "" {
+		trimmed := strings.TrimSpace(mirror)
+		if strings.HasPrefix(strings.ToLower(trimmed), "http://") {
+			return fmt.Errorf(
+				"registry mirror %q=%q must not use plain http:// (use host[:port][/path] and --insecure-registry if needed)",
+				host, mirror,
+			)
+		}
+		if strings.TrimSpace(host) == "" || mirrorHost(trimmed) == "" {
 			return fmt.Errorf("invalid registry mirror %q=%q", host, mirror)
 		}
 	}
@@ -206,10 +217,10 @@ func (r *RegistryOptions) normalize() error {
 	return nil
 }
 
-// mirrorHost returns the host[:port] of a mirror spec such as http://m.example/docker.io.
+// mirrorHost returns the host[:port] of a mirror spec such as mirror.example/docker.io.
 func mirrorHost(spec string) string {
 	s := strings.TrimSpace(spec)
-	s = strings.TrimPrefix(strings.TrimPrefix(s, "http://"), "https://")
+	s = strings.TrimPrefix(s, "https://")
 	host, _, _ := strings.Cut(s, "/")
 	return host
 }
@@ -408,12 +419,7 @@ func (o *CopyOptions) Validate() error {
 }
 
 // TerminationResult is the structured JSON payload written to TerminationLog by push and copy.
-type TerminationResult struct {
-	Digest     string   `json:"digest"`
-	SizeBytes  int64    `json:"sizeBytes,omitempty"`
-	LayerCount int32    `json:"layerCount,omitempty"`
-	Warnings   []string `json:"warnings,omitempty"`
-}
+type TerminationResult = naming.TerminationResult
 
 // ParsePlatform parses an OCI platform string such as "linux/amd64" or "linux/arm/v7".
 func ParsePlatform(raw string) (v1.Platform, error) {
