@@ -26,6 +26,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -549,11 +550,15 @@ func TestPreserveBaseUserAndBuildRunEnv(t *testing.T) {
 	defer regSrv.Close()
 	host := strings.TrimPrefix(regSrv.URL, "http://")
 
-	// Seed a base image with USER 1000:1000.
+	// Seed a base image with USER 1000:1000 and stale parent provenance labels.
 	baseImg := empty.Image
 	cf, _ := baseImg.ConfigFile()
 	cf = cf.DeepCopy()
 	cf.Config.User = "1000:1000"
+	cf.Config.Labels = map[string]string{
+		"org.opencontainers.image.base.name": "stale-grandparent:v0",
+		"org.opencontainers.image.created":   "2020-01-01T00:00:00Z",
+	}
 	baseImg, err := mutate.ConfigFile(baseImg, cf)
 	if err != nil {
 		t.Fatal(err)
@@ -617,6 +622,12 @@ func TestPreserveBaseUserAndBuildRunEnv(t *testing.T) {
 	if outCF.Config.User != "1000:1000" {
 		t.Fatalf("final Config.User = %q, want 1000:1000", outCF.Config.User)
 	}
+	if got := outCF.Config.Labels["org.opencontainers.image.base.name"]; got != host+"/base/jovyan:v1" {
+		t.Fatalf("org.opencontainers.image.base.name = %q, want refreshed parent %q", got, host+"/base/jovyan:v1")
+	}
+	if got := outCF.Config.Labels["org.opencontainers.image.created"]; got == "2020-01-01T00:00:00Z" || got == "" {
+		t.Fatalf("org.opencontainers.image.created was not refreshed: %q", got)
+	}
 	for _, kv := range outCF.Config.Env {
 		if strings.HasPrefix(kv, "PIP_INDEX_URL=") {
 			t.Fatalf("build-time RunEnv leaked into final image Config.Env: %v", outCF.Config.Env)
@@ -677,5 +688,77 @@ func TestFetchZipArchiveAndZipSlipProtection(t *testing.T) {
 	_ = os.WriteFile(badZipPath, badBuf.Bytes(), 0o600)
 	if err := extractArchiveFile(badZipPath, t.TempDir(), 0, DefaultLimits()); err == nil {
 		t.Fatal("expected escaping symlink in zip archive to be rejected")
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestBlobRetryTransport(t *testing.T) {
+	calls := 0
+	tr := &blobRetryTransport{
+		base: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			calls++
+			if calls < 3 {
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					ContentLength: 0,
+					Body:          io.NopCloser(strings.NewReader("")),
+				}, nil
+			}
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				ContentLength: 5,
+				Body:          io.NopCloser(strings.NewReader("hello")),
+			}, nil
+		}),
+		maxAttempts: 4,
+		baseDelay:   time.Millisecond,
+	}
+
+	req, _ := http.NewRequestWithContext(
+		context.Background(),
+		http.MethodGet,
+		"https://mirror.example/v2/proxy/docker.io/library/alpine/blobs/sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		nil,
+	)
+	resp, err := tr.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("RoundTrip: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if calls != 3 || string(body) != "hello" {
+		t.Fatalf("expected retry to succeed on 3rd attempt with body 'hello', got calls=%d body=%q", calls, string(body))
+	}
+
+	// Zero-byte blob digest must NOT be retried.
+	emptyCalls := 0
+	trEmpty := &blobRetryTransport{
+		base: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			emptyCalls++
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				ContentLength: 0,
+				Body:          io.NopCloser(strings.NewReader("")),
+			}, nil
+		}),
+		maxAttempts: 4,
+		baseDelay:   time.Millisecond,
+	}
+	emptyReq, _ := http.NewRequestWithContext(
+		context.Background(),
+		http.MethodGet,
+		"https://mirror.example/v2/repo/blobs/"+emptyBlobSHA256,
+		nil,
+	)
+	emptyResp, err := trEmpty.RoundTrip(emptyReq)
+	if err != nil {
+		t.Fatalf("RoundTrip(empty): %v", err)
+	}
+	_ = emptyResp.Body.Close()
+	if emptyCalls != 1 {
+		t.Fatalf("empty blob digest should not retry, got %d calls", emptyCalls)
 	}
 }

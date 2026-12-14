@@ -97,19 +97,20 @@ func (e *Executor) Build(ctx context.Context) (*BuildResult, error) {
 
 	remoteCache := loadRemoteCaches(ctx, e.reg, e.opts.CacheFrom)
 	sess := &buildSession{
-		exec:         e,
-		plan:         plan,
-		shlex:        shell.NewLex(plan.EscapeToken),
-		blobDir:      blobs,
-		stageImages:  make(map[int]v1.Image, len(plan.Stages)),
-		stageByName:  make(map[string]int, len(plan.Stages)),
-		stageRootfs:  make(map[int]string),
-		stageMeta:    make(map[int]*MetaStore),
-		extRootfs:    make(map[string]string),
-		extMeta:      make(map[string]*MetaStore),
-		remoteCache:  remoteCache,
-		cacheRecords: make(map[string]CachedStageRecord),
-		now:          time.Now().UTC(),
+		exec:                e,
+		plan:                plan,
+		shlex:               shell.NewLex(plan.EscapeToken),
+		blobDir:             blobs,
+		stageImages:         make(map[int]v1.Image, len(plan.Stages)),
+		stageByName:         make(map[string]int, len(plan.Stages)),
+		stageRootfs:         make(map[int]string),
+		stageMeta:           make(map[int]*MetaStore),
+		stageExplicitLabels: make(map[int]map[string]bool),
+		extRootfs:           make(map[string]string),
+		extMeta:             make(map[string]*MetaStore),
+		remoteCache:         remoteCache,
+		cacheRecords:        make(map[string]CachedStageRecord),
+		now:                 time.Now().UTC(),
 	}
 
 	allFast := true
@@ -135,7 +136,9 @@ func (e *Executor) Build(ctx context.Context) (*BuildResult, error) {
 	if !finalStage.IsScratch && finalStage.BaseStageIndex < 0 {
 		finalBaseName = finalStage.BaseImage
 	}
-	finalImg, err = applyFinalMetadata(finalImg, e.opts, finalBaseName, sess.now)
+	finalImg, err = applyFinalMetadata(
+		finalImg, e.opts, finalBaseName, sess.stageExplicitLabels[finalStage.Index], sess.now,
+	)
 	if err != nil {
 		return nil, fmt.Errorf("apply final image metadata: %w", err)
 	}
@@ -274,22 +277,23 @@ func detectImageWarnings(ms *MetaStore) []string {
 }
 
 type buildSession struct {
-	exec            *Executor
-	plan            *PlannedDockerfile
-	shlex           *shell.Lex
-	blobDir         string
-	stageImages     map[int]v1.Image
-	stageByName     map[string]int
-	stageRootfs     map[int]string
-	stageMeta       map[int]*MetaStore
-	extRootfs       map[string]string
-	extMeta         map[string]*MetaStore
-	remoteCache     map[string]CachedStageRecord
-	cacheRecords    map[string]CachedStageRecord
-	contextHashDone bool
-	contextHash     string
-	stickyNoSeccomp bool
-	now             time.Time
+	exec                *Executor
+	plan                *PlannedDockerfile
+	shlex               *shell.Lex
+	blobDir             string
+	stageImages         map[int]v1.Image
+	stageByName         map[string]int
+	stageRootfs         map[int]string
+	stageMeta           map[int]*MetaStore
+	stageExplicitLabels map[int]map[string]bool
+	extRootfs           map[string]string
+	extMeta             map[string]*MetaStore
+	remoteCache         map[string]CachedStageRecord
+	cacheRecords        map[string]CachedStageRecord
+	contextHashDone     bool
+	contextHash         string
+	stickyNoSeccomp     bool
+	now                 time.Time
 }
 
 type stageState struct {
@@ -299,6 +303,7 @@ type stageState struct {
 	cfg            *v1.ConfigFile
 	env            []string
 	args           map[string]string
+	explicitLabels map[string]bool
 	shellCmd       []string
 	rootfs         string
 	ms             *MetaStore
@@ -317,6 +322,7 @@ func (s *buildSession) runStage(ctx context.Context, ps PlannedStage) (v1.Image,
 	}
 	cacheKey := s.stageCacheKey(ps, baseImg)
 	if cachedImg, hit := s.tryStageCacheHit(ctx, ps, cacheKey); hit {
+		s.stageExplicitLabels[ps.Index] = collectCommandLabelKeys(ps.Commands)
 		return cachedImg, nil
 	}
 
@@ -352,14 +358,15 @@ func (s *buildSession) runStage(ctx context.Context, ps PlannedStage) (v1.Image,
 		stageBaseImg = mutate.MediaType(baseImg, types.OCIManifestSchema1)
 	}
 	st := &stageState{
-		index:    ps.Index,
-		mode:     effectiveMode,
-		img:      stageBaseImg,
-		cfg:      cf,
-		env:      slices.Clone(cf.Config.Env),
-		args:     make(map[string]string),
-		shellCmd: shellCmd,
-		layerMT:  layerMediaType(stageBaseImg, s.exec.opts.LayerCompression),
+		index:          ps.Index,
+		mode:           effectiveMode,
+		img:            stageBaseImg,
+		cfg:            cf,
+		env:            slices.Clone(cf.Config.Env),
+		args:           make(map[string]string),
+		explicitLabels: make(map[string]bool),
+		shellCmd:       shellCmd,
+		layerMT:        layerMediaType(stageBaseImg, s.exec.opts.LayerCompression),
 	}
 
 	if effectiveMode == ModeFast {
@@ -402,6 +409,7 @@ func (s *buildSession) runStage(ctx context.Context, ps PlannedStage) (v1.Image,
 		return nil, fmt.Errorf("update stage config: %w", err)
 	}
 	st.img = finalImg
+	s.stageExplicitLabels[ps.Index] = st.explicitLabels
 
 	// Only record cache metadata for the final stage whose layers are actually
 	// pushed to cacheTo; intermediate stage layers are not published in cacheTo.
@@ -661,7 +669,25 @@ func parseOnBuildTriggers(triggers []string) ([]instructions.Command, error) {
 	return out, nil
 }
 
-func applyFinalMetadata(img v1.Image, opts Options, baseImageName string, now time.Time) (v1.Image, error) {
+func collectCommandLabelKeys(cmds []instructions.Command) map[string]bool {
+	keys := make(map[string]bool)
+	for _, rawCmd := range cmds {
+		if lc, ok := rawCmd.(*instructions.LabelCommand); ok {
+			for _, kv := range lc.Labels {
+				keys[kv.Key] = true
+			}
+		}
+	}
+	return keys
+}
+
+func applyFinalMetadata(
+	img v1.Image,
+	opts Options,
+	baseImageName string,
+	dockerfileLabels map[string]bool,
+	now time.Time,
+) (v1.Image, error) {
 	labels := make(map[string]string, len(opts.Labels)+4)
 	// Seed standard OCI provenance labels when available (user labels take precedence).
 	labels["org.opencontainers.image.created"] = now.UTC().Format(time.RFC3339)
@@ -687,9 +713,11 @@ func applyFinalMetadata(img v1.Image, opts Options, baseImageName string, now ti
 		cf.Config.Labels = make(map[string]string, len(labels))
 	}
 	for k, v := range labels {
-		// Preserve existing Dockerfile LABEL for auto-populated OCI keys unless explicitly overridden by opts.Labels.
+		// Preserve explicit Dockerfile LABEL from the current build for auto-populated
+		// OCI keys unless overridden by opts.Labels; always refresh stale inherited
+		// provenance keys copied from a parent base image.
 		if _, explicit := opts.Labels[k]; !explicit {
-			if _, exists := cf.Config.Labels[k]; exists {
+			if dockerfileLabels[k] {
 				continue
 			}
 		}
@@ -755,6 +783,9 @@ func (s *buildSession) applyLabelCommand(
 	}
 	for _, kv := range cmd.Labels {
 		st.cfg.Config.Labels[kv.Key] = kv.Value
+		if st.explicitLabels != nil {
+			st.explicitLabels[kv.Key] = true
+		}
 	}
 	st.emptyHistories = append(st.emptyHistories, emptyHistory(s.now, "LABEL"))
 	return nil

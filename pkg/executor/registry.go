@@ -28,6 +28,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
@@ -121,8 +122,8 @@ func NewRegistryClient(opts RegistryOptions) (*RegistryClient, error) {
 		policy:                 policy,
 		platform:               opts.Platform,
 		keychain:               kc,
-		secure:                 policy.Transport(false),
-		insecureT:              policy.Transport(true),
+		secure:                 newBlobRetryTransport(policy.Transport(false), opts.Logger),
+		insecureT:              newBlobRetryTransport(policy.Transport(true), opts.Logger),
 		logger:                 opts.Logger,
 		sources:                map[string]LayerSource{},
 		pullers:                map[bool]*remote.Puller{},
@@ -148,16 +149,91 @@ func (c *RegistryClient) isInsecure(registry string) bool {
 	return false
 }
 
+const (
+	// maxRegistryJobs bounds concurrent OCI blob transfers per executor process so
+	// large multi-core nodes do not overwhelm registry proxy caches or memory limits.
+	maxRegistryJobs = 4
+	// emptyBlobSHA256 is the digest of a zero-byte blob; any other sha256 blob
+	// returning HTTP 200 with Content-Length: 0 indicates a truncated proxy response.
+	emptyBlobSHA256 = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+)
+
+type blobRetryTransport struct {
+	base        http.RoundTripper
+	logger      func(format string, args ...any)
+	maxAttempts int
+	baseDelay   time.Duration
+}
+
+func newBlobRetryTransport(base http.RoundTripper, logger func(format string, args ...any)) http.RoundTripper {
+	return &blobRetryTransport{
+		base:        base,
+		logger:      logger,
+		maxAttempts: 4,
+		baseDelay:   time.Second,
+	}
+}
+
+func isNonEmptySHA256BlobPath(p string) bool {
+	idx := strings.LastIndex(p, "/blobs/sha256:")
+	if idx < 0 {
+		return false
+	}
+	digest := strings.ToLower(p[idx+len("/blobs/"):])
+	return digest != emptyBlobSHA256
+}
+
+func (t *blobRetryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method != http.MethodGet || req.URL == nil || !isNonEmptySHA256BlobPath(req.URL.Path) {
+		return t.base.RoundTrip(req)
+	}
+	attempts := max(t.maxAttempts, 1)
+	delay := t.baseDelay
+	if delay <= 0 {
+		delay = time.Second
+	}
+	var resp *http.Response
+	var err error
+	for attempt := 1; attempt <= attempts; attempt++ {
+		reqCopy := req
+		if attempt > 1 {
+			reqCopy = req.Clone(req.Context())
+		}
+		resp, err = t.base.RoundTrip(reqCopy)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode != http.StatusOK || resp.ContentLength != 0 || attempt == attempts {
+			return resp, nil
+		}
+		_ = resp.Body.Close()
+		if t.logger != nil {
+			t.logger("Registry returned empty 200 blob response, retrying host=%s path=%s attempt=%d/%d",
+				req.URL.Host, req.URL.Path, attempt, attempts)
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-req.Context().Done():
+			timer.Stop()
+			return nil, req.Context().Err()
+		case <-timer.C:
+		}
+		delay *= 2
+	}
+	return resp, err
+}
+
 func (c *RegistryClient) options(ctx context.Context, insecure bool) []remote.Option {
 	tr := c.secure
 	if insecure {
 		tr = c.insecureT
 	}
+	jobs := min(max(runtime.GOMAXPROCS(0), 1), maxRegistryJobs)
 	return []remote.Option{
 		remote.WithContext(ctx),
 		remote.WithAuthFromKeychain(c.keychain),
 		remote.WithTransport(tr),
-		remote.WithJobs(runtime.GOMAXPROCS(0)),
+		remote.WithJobs(jobs),
 	}
 }
 
