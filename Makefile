@@ -48,8 +48,7 @@ help: ## Display this help.
 manifests: controller-gen ## Generate the ClusterRole and CustomResourceDefinitions, and sync them into the Helm chart.
 	"$(CONTROLLER_GEN)" rbac:roleName=manager-role crd paths="./..." output:crd:artifacts:config=config/crd/bases
 	{ cat config/crd/bases/imgbuild.scclabs.dev_imagebuilds.yaml; \
-	  cat config/crd/bases/imgbuild.scclabs.dev_imagebuildtemplates.yaml; \
-	  cat config/crd/bases/imgbuild.scclabs.dev_imageregistries.yaml; } > charts/imgbuild/templates/crd.yaml
+	  cat config/crd/bases/imgbuild.scclabs.dev_imagebuildtemplates.yaml; } > charts/imgbuild/templates/crd.yaml
 	{ printf '%s\n' '# Generated from config/rbac/role.yaml by make manifests. Do not edit.' \
 		'apiVersion: rbac.authorization.k8s.io/v1' 'kind: ClusterRole' 'metadata:' \
 		'  name: {{ include "imgbuild.fullname" . }}' '  labels:' \

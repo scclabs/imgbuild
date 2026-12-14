@@ -25,6 +25,7 @@ import (
 
 // ImageBuild condition types.
 const (
+	ConditionReady            = "Ready"
 	ConditionCredentialsReady = "CredentialsReady"
 	ConditionQueued           = "Queued"
 )

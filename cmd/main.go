@@ -31,7 +31,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -43,9 +42,9 @@ import (
 
 	imgbuildv1alpha1 "github.com/scclabs/imgbuild/api/v1alpha1"
 	"github.com/scclabs/imgbuild/internal/controller"
-	"github.com/scclabs/imgbuild/pkg/harbor"
 	"github.com/scclabs/imgbuild/pkg/imagebuild"
 	"github.com/scclabs/imgbuild/pkg/netguard"
+	"github.com/scclabs/imgbuild/pkg/ocitoken"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -98,23 +97,11 @@ type managerFlags struct {
 	shardTotal                                                  int
 	qps                                                         float64
 	burst                                                       int
-	enableRegistryController                                    bool
-	harborURL                                                   string
-	harborCAFile                                                string
-	harborInsecure                                              bool
-	harborAllowInsecureHTTP                                     bool
-	harborClusterName                                           string
-	harborProjectPrefix                                         string
-	harborPublicProject                                         string
-	harborStorageQuotaBytes                                     int64
-	harborRobotTTL                                              time.Duration
-	harborRotationGracePeriod                                   time.Duration
-	harborRotationThreshold                                     float64
-	registryAutoProvisionSelector                               string
-	registryAutoProvisionPushSecret                             string
-	registryReservedNamespaces                                  stringList
-	registryReservedProjects                                    stringList
-	registryAllowSameNamespacePush                              bool
+	pushAuthMode                                                string
+	systemPushCredentialsFile                                   string
+	tokenExchangeCAFile                                         string
+	tokenExchangePublicPrefix                                   string
+	tokenExchangeMaxTTL                                         time.Duration
 }
 
 func bindManagerFlags(fs *flag.FlagSet, f *managerFlags) {
@@ -190,63 +177,18 @@ func bindManagerFlags(fs *flag.FlagSet, f *managerFlags) {
 	fs.Float64Var(&f.qps, "kube-api-qps", 200, "The queries per second to the Kubernetes API.")
 	fs.IntVar(&f.burst, "kube-api-burst", 400, "The burst of queries to the Kubernetes API.")
 
-	fs.BoolVar(&f.enableRegistryController, "enable-registry-controller", false,
-		"Enable the ImageRegistry controller and optional namespace auto-provisioning.")
-	fs.StringVar(&f.harborURL, "harbor-url", "",
-		"Harbor base URL (e.g. https://harbor.example.com). Required when --enable-registry-controller=true.")
-	fs.StringVar(&f.harborCAFile, "harbor-ca-file", "",
-		"Optional PEM CA certificate bundle path for verifying Harbor API TLS certificates.")
-	fs.BoolVar(&f.harborInsecure, "harbor-insecure", false,
-		"Skip TLS certificate verification for Harbor API calls.")
-	fs.BoolVar(&f.harborAllowInsecureHTTP, "harbor-allow-insecure-http", false,
-		"Permit plain http:// Harbor URLs (intended for local tests only).")
-	fs.StringVar(&f.harborClusterName, "harbor-cluster-name", "",
-		"Cluster identifier recorded in Harbor project ownership labels and robot names.")
-	fs.StringVar(&f.harborProjectPrefix, "harbor-project-prefix", harbor.DefaultProjectPrefix,
-		"Optional prefix prepended to namespace names when deriving Harbor project names.")
-	fs.StringVar(&f.harborPublicProject, "harbor-public-project", harbor.DefaultPublicProject,
-		"Shared public Harbor project granted pull access to managed pull robots.")
-	fs.Int64Var(&f.harborStorageQuotaBytes, "harbor-storage-quota-bytes", 0,
-		"Default Harbor project storage quota in bytes (-1 for unlimited, 0 for Harbor default).")
-	fs.DurationVar(&f.harborRobotTTL, "harbor-robot-ttl", harbor.DefaultRobotTTL,
-		"Lifetime of provisioned Harbor robot accounts.")
-	fs.DurationVar(&f.harborRotationGracePeriod, "harbor-rotation-grace-period", harbor.DefaultRotationGracePeriod,
-		"Grace period before retiring the previous Harbor robot slot after rotation.")
-	fs.Float64Var(&f.harborRotationThreshold, "harbor-rotation-threshold", harbor.DefaultRotationThreshold,
-		"Remaining TTL fraction that triggers proactive Harbor robot rotation.")
-	fs.StringVar(&f.registryAutoProvisionSelector, "registry-auto-provision-selector", "",
-		"Optional label selector for namespaces to auto-provision ImageRegistry/default "+
-			"(e.g. team.example.com/registry=enabled).")
-	fs.StringVar(&f.registryAutoProvisionPushSecret, "registry-auto-provision-push-secret",
-		string(imgbuildv1alpha1.PushSecretBuildNamespace),
-		"Default spec.pushSecret mode for auto-provisioned ImageRegistry resources (BuildNamespace, SameNamespace, None).")
-	fs.Var(&f.registryReservedNamespaces, "registry-reserved-namespace",
-		"Additional namespace reserved from ImageRegistry provisioning. Can be repeated.")
-	fs.Var(&f.registryReservedProjects, "registry-reserved-project",
-		"Additional Harbor project name reserved from ImageRegistry provisioning. Can be repeated.")
-	fs.BoolVar(&f.registryAllowSameNamespacePush, "registry-allow-same-namespace-push", false,
-		"Permit spec.pushSecret=SameNamespace to write the push Secret into tenant namespaces.")
-}
-
-func parseAutoProvisionPushSecret(raw string, allowSameNamespacePush bool) (imgbuildv1alpha1.PushSecretMode, error) {
-	switch mode := imgbuildv1alpha1.PushSecretMode(strings.TrimSpace(raw)); mode {
-	case "", imgbuildv1alpha1.PushSecretBuildNamespace:
-		return imgbuildv1alpha1.PushSecretBuildNamespace, nil
-	case imgbuildv1alpha1.PushSecretNone:
-		return imgbuildv1alpha1.PushSecretNone, nil
-	case imgbuildv1alpha1.PushSecretSameNamespace:
-		if !allowSameNamespacePush {
-			return "", fmt.Errorf(
-				"--registry-auto-provision-push-secret=SameNamespace requires --registry-allow-same-namespace-push=true",
-			)
-		}
-		return imgbuildv1alpha1.PushSecretSameNamespace, nil
-	default:
-		return "", fmt.Errorf(
-			"--registry-auto-provision-push-secret=%q must be one of BuildNamespace, SameNamespace, None",
-			raw,
-		)
-	}
+	fs.StringVar(&f.pushAuthMode, "push-auth-mode", imagebuild.PushAuthModeBuildNamespaceSecret,
+		"Push credential mode: build-namespace-secret (default) or token-exchange.")
+	fs.StringVar(&f.systemPushCredentialsFile, "system-push-credentials-file", "",
+		"Path to a dockerconfigjson file holding System Robot credentials "+
+			"(required when --push-auth-mode=token-exchange).")
+	fs.StringVar(&f.tokenExchangeCAFile, "token-exchange-ca-file", "",
+		"Optional PEM CA certificate bundle path for verifying TLS during OCI Bearer token exchange.")
+	fs.StringVar(&f.tokenExchangePublicPrefix, "token-exchange-public-prefix", "public/",
+		"Optional repository prefix on --registry allowed for read-only pull tokens in token-exchange mode.")
+	fs.DurationVar(&f.tokenExchangeMaxTTL, "token-exchange-max-ttl", 0,
+		"Optional registry Bearer token lifetime hint (e.g. 1h) used to validate ImageBuild spec.timeout "+
+			"in token-exchange mode (0 disables).")
 }
 
 func parseQuantity(flagName, v string) (resource.Quantity, error) {
@@ -284,6 +226,9 @@ func (f *managerFlags) buildConfig() (imagebuild.Config, error) {
 		MaxBuildTimeout:                 f.maxBuildTimeout,
 		CacheClaimName:                  f.cacheClaimName,
 		CacheMaxBytes:                   f.cacheMaxBytes,
+		PushAuthMode:                    f.pushAuthMode,
+		TokenExchangePublicPrefix:       f.tokenExchangePublicPrefix,
+		TokenExchangeMaxTTL:             f.tokenExchangeMaxTTL,
 		Resources: corev1.ResourceRequirements{
 			Requests: corev1.ResourceList{},
 			Limits:   corev1.ResourceList{},
@@ -484,15 +429,39 @@ func main() {
 		os.Exit(1)
 	}
 
+	var tokenExchanger controller.TokenExchanger
+	allowJobAuthSecrets := buildConfig.EffectivePushAuthMode() == imagebuild.PushAuthModeTokenExchange
+	if allowJobAuthSecrets {
+		if strings.TrimSpace(buildConfig.Registry) == "" {
+			setupLog.Error(fmt.Errorf("--registry is required when --push-auth-mode=token-exchange"), "Invalid configuration")
+			os.Exit(1)
+		}
+		ex, err := ocitoken.NewExchanger(ocitoken.Config{
+			Registry:        buildConfig.Registry,
+			CredentialsFile: mf.systemPushCredentialsFile,
+			CAFile:          mf.tokenExchangeCAFile,
+			Insecure:        buildConfig.RegistryInsecure,
+			AllowedHosts:    buildConfig.AllowedHosts,
+			AllowedCIDRs:    buildConfig.AllowedCIDRs,
+		})
+		if err != nil {
+			setupLog.Error(err, "Invalid token-exchange configuration")
+			os.Exit(1)
+		}
+		tokenExchanger = ex
+	}
+
 	// Every write of the build controllers goes through the strict build guard,
-	// so they can only change build namespaces and ImageBuilds.
+	// so they can only change build namespaces and ImageBuilds (plus ephemeral
+	// imgbuild-job-* Secrets inside *-build when token-exchange mode is enabled).
 	operatorNS := os.Getenv("POD_NAMESPACE")
-	guarded := controller.NewGuardedClient(mgr.GetClient(), operatorNS)
+	guarded := controller.NewGuardedClientWithOptions(mgr.GetClient(), operatorNS, allowJobAuthSecrets)
 	if err := (&controller.ImageBuildReconciler{
 		Client:                  guarded,
 		APIReader:               mgr.GetAPIReader(),
 		Recorder:                mgr.GetEventRecorder("imgbuild"),
 		Config:                  buildConfig,
+		TokenExchanger:          tokenExchanger,
 		NetworkPolicy:           netpol,
 		MaxConcurrentReconciles: mf.maxConcurrentReconciles,
 		ShardIndex:              mf.shardIndex,
@@ -519,77 +488,6 @@ func main() {
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "imgbuild-template")
 		os.Exit(1)
-	}
-	if mf.enableRegistryController {
-		harborClient, err := harbor.NewClient(harbor.Config{
-			URL:                 mf.harborURL,
-			Username:            os.Getenv("HARBOR_USERNAME"),
-			Password:            os.Getenv("HARBOR_PASSWORD"),
-			Insecure:            mf.harborInsecure,
-			AllowInsecureHTTP:   mf.harborAllowInsecureHTTP,
-			CAFile:              mf.harborCAFile,
-			ClusterName:         mf.harborClusterName,
-			ProjectPrefix:       mf.harborProjectPrefix,
-			PublicProject:       mf.harborPublicProject,
-			StorageQuotaBytes:   mf.harborStorageQuotaBytes,
-			RobotTTL:            mf.harborRobotTTL,
-			RotationGracePeriod: mf.harborRotationGracePeriod,
-			RotationThreshold:   mf.harborRotationThreshold,
-		})
-		if err != nil {
-			setupLog.Error(err, "Invalid Harbor configuration")
-			os.Exit(1)
-		}
-		var autoSel labels.Selector
-		if sel := strings.TrimSpace(mf.registryAutoProvisionSelector); sel != "" {
-			parsed, err := labels.Parse(sel)
-			if err != nil {
-				setupLog.Error(err, "Invalid flag", "flag", "registry-auto-provision-selector")
-				os.Exit(1)
-			}
-			autoSel = parsed
-		}
-		autoPushMode, err := parseAutoProvisionPushSecret(
-			mf.registryAutoProvisionPushSecret, mf.registryAllowSameNamespacePush,
-		)
-		if err != nil {
-			setupLog.Error(err, "Invalid flag", "flag", "registry-auto-provision-push-secret")
-			os.Exit(1)
-		}
-		registryGuarded := controller.NewRegistryGuardedClient(mgr.GetClient(), controller.RegistryGuardConfig{
-			OperatorNamespace:      operatorNS,
-			ReservedNamespaces:     []string(mf.registryReservedNamespaces),
-			AllowSameNamespacePush: mf.registryAllowSameNamespacePush,
-		})
-		if err := (&controller.ImageRegistryReconciler{
-			Client:                  registryGuarded,
-			APIReader:               mgr.GetAPIReader(),
-			Harbor:                  harborClient,
-			Recorder:                mgr.GetEventRecorder("imageregistry"),
-			NetworkPolicy:           netpol,
-			OperatorNamespace:       operatorNS,
-			ReservedNamespaces:      []string(mf.registryReservedNamespaces),
-			ReservedProjects:        []string(mf.registryReservedProjects),
-			AllowSameNamespacePush:  mf.registryAllowSameNamespacePush,
-			MaxConcurrentReconciles: mf.maxConcurrentReconciles,
-			ShardIndex:              mf.shardIndex,
-			ShardTotal:              mf.shardTotal,
-		}).SetupWithManager(mgr); err != nil {
-			setupLog.Error(err, "Failed to create controller", "controller", "imageregistry")
-			os.Exit(1)
-		}
-		if err := (&controller.RegistryAutoProvisionReconciler{
-			Client:             registryGuarded,
-			Selector:           autoSel,
-			OperatorNamespace:  operatorNS,
-			ReservedNamespaces: []string(mf.registryReservedNamespaces),
-			DefaultPushSecret:  autoPushMode,
-			ShardIndex:         mf.shardIndex,
-			ShardTotal:         mf.shardTotal,
-		}).SetupWithManager(mgr); err != nil {
-			setupLog.Error(err, "Failed to create controller", "controller", "imageregistry-autoprovision")
-			os.Exit(1)
-		}
 	}
 	// +kubebuilder:scaffold:builder
 

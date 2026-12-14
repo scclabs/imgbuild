@@ -17,9 +17,9 @@
   - `push`（以及多架构 `index`）不运行用户代码，只校验 OCI 布局并推送，是唯一挂载推送凭据的容器。
 - **SSRF 与网络防护**：在 IP 层逐连接校验，覆盖 DNS rebinding、代理路由与重定向。始终拒绝 loopback、link-local 与云元数据地址；私有网段仅对配置的仓库、镜像代理和白名单主机放行。可选为每个构建命名空间创建 NetworkPolicy（默认拒绝 RFC1918/CGNAT/ULA/link-local）。
 - **凭据**：
-  - 推送 Secret `imgbuild-registry`（或 `credentialsSecretRef`）放在 `<ns>-build` 中。
-  - 拉取凭据为带 `imgbuild.scclabs.dev/pull-secret=true` 标签的 Secret。
-  - 默认模式（`registry.enabled=false`）下算子对 Secret 保持纯只读；启用可选 Harbor 集成（`registry.enabled=true`）时按需渲染最小范围的仓库凭据管理 RBAC。
+  - 默认模式（`--push-auth-mode=build-namespace-secret`）：推送 Secret `imgbuild-registry`（或 `credentialsSecretRef`）放在 `<ns>-build` 中，算子对 Secret 保持纯只读。
+  - 平台免常驻推送凭据模式（`--push-auth-mode=token-exchange`）：算子仅在自身系统命名空间持有只读挂载的最小权限 System Robot，按需通过标准 OCI Distribution v2 Bearer Token Exchange 为每次构建换取单仓库短效 JWT 写入 `<ns>-build` 临时 Secret（`imgbuild-job-*`），Job 终态立即删除，零 Harbor 私有 API 依赖。
+  - 拉取凭据为 `<ns>-build` 中带 `imgbuild.scclabs.dev/pull-secret=true` 标签的 Secret（`token-exchange` 模式下还会自动为同租户私有 `FROM` 基础镜像及公共前缀换取只读短效 pull Token）。
 - **高效推送**：
   - 基础镜像层跨仓库挂载、不重复上传。
   - 多 tag 只推送一次 manifest。
@@ -32,7 +32,6 @@
 |---|---|---|---|---|
 | `ImageBuild` | `imgbuild.scclabs.dev/v1alpha1` | `imb` | Namespaced | 不可变构建声明（Git / Archive / 内联 `Dockerfile` / `baseImage` + `script`），支持多架构、远端层缓存与 `RUN --mount` |
 | `ImageBuildTemplate` | `imgbuild.scclabs.dev/v1alpha1` | `imbt` | Namespaced | 可复用构建模板，支持标准 Vixie Cron 定时触发、注解手动触发与历史构建清理 |
-| `ImageRegistry` | `imgbuild.scclabs.dev/v1alpha1` | `imr` | Namespaced | 可选 Harbor 仓库编排（`registry.enabled=true` 时启用），自动管理项目、配额策略与双槽位轮转机器人凭据 |
 
 ## 快速开始
 
@@ -59,6 +58,7 @@ kubectl -n team-a get imb -w
 | [docs/deployment.md](docs/deployment.md) | Helm 安装、凭据、网络控制、缓存与 Chart / CLI 参数 |
 | [docs/development.md](docs/development.md) | 本地开发校验命令、目录结构与发布流程 |
 | [docs/implementation-plan.md](docs/implementation-plan.md) | 架构极简化、解耦、安全加固与性能优化实施方案 |
+| [docs/harbor-registry-decoupling-plan.md](docs/harbor-registry-decoupling-plan.md) | 多租户 Harbor 仓库解耦与四方独立身份跨项目可执行落地方案 |
 
 ## 许可证
 

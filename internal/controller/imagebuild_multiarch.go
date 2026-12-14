@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -155,17 +156,43 @@ func (r *ImageBuildReconciler) createPlatformSubJob(
 	subOpts.JobRole = imagebuild.JobRolePlatform
 	subOpts.Platform = pStr
 	subOpts.PushSecretName = prereqs.pushName
-	subOpts.PullSecretNames = prereqs.pulls
+	subOpts.PullSecretNames = slices.Clone(prereqs.pulls)
+	var ephPush, ephPull string
+	if r.usesTokenExchange(b) {
+		var waitRes *ctrl.Result
+		var terr error
+		ephPush, ephPull, waitRes, terr = r.prepareJobAuthSecrets(ctx, b, bns, jobName, true)
+		if terr != nil {
+			return platformStepOutcome{}, terr
+		}
+		if waitRes != nil {
+			return platformStepOutcome{waitRes: waitRes}, nil
+		}
+		subOpts.PushSecretName = ephPush
+		if ephPull != "" {
+			subOpts.PullSecretNames = append(subOpts.PullSecretNames, ephPull)
+		}
+	}
 	subOpts.DestinationOverride = []string{
 		imagebuild.PlatformTempRef(r.Config, b.Namespace, b.Name, b.Spec.Destination, pStr),
 	}
 	subJob, err := imagebuild.Job(subOpts)
 	if err != nil {
+		r.deleteJobAuthSecretsByNames(ctx, bns, ephPush, ephPull)
 		failBuildWithReason(b, "RenderFailed", err.Error())
 		return platformStepOutcome{failed: true}, nil
 	}
-	if cerr := r.Create(ctx, subJob); cerr != nil && !apierrors.IsAlreadyExists(cerr) {
-		return platformStepOutcome{}, cerr
+	if cerr := r.Create(ctx, subJob); cerr != nil {
+		if !apierrors.IsAlreadyExists(cerr) {
+			r.deleteJobAuthSecretsByNames(ctx, bns, ephPush, ephPull)
+			return platformStepOutcome{}, cerr
+		}
+		_ = r.Get(ctx, types.NamespacedName{Namespace: bns, Name: subJob.Name}, subJob)
+	}
+	if ephPush != "" || ephPull != "" {
+		if oerr := r.attachJobOwnerRef(ctx, b, bns, subJob, ephPush, ephPull); oerr != nil {
+			return platformStepOutcome{}, oerr
+		}
 	}
 	return platformStepOutcome{}, nil
 }
@@ -186,6 +213,7 @@ func (r *ImageBuildReconciler) observePlatformSubJob(
 		}
 	}
 	if c := jobCondition(job, batchv1.JobFailed); c != nil {
+		r.deleteJobAuthSecretsByNames(ctx, bns, ephemeralAuthSecretName(jobName, "push"), ephemeralAuthSecretName(jobName, "pull"))
 		msg := fmt.Sprintf("platform %s build failed: %s", pStr, c.Message)
 		if pod != nil {
 			observePodStageMetrics(pod)
@@ -205,7 +233,11 @@ func (r *ImageBuildReconciler) observePlatformSubJob(
 		return platformStepOutcome{failed: true}
 	}
 	if c := jobCondition(job, batchv1.JobComplete); c != nil || job.Status.Succeeded > 0 {
-		return observeCompletedPlatformSubJob(b, pStr, c, job, pod)
+		out := observeCompletedPlatformSubJob(b, pStr, c, job, pod)
+		if out.done || out.failed {
+			r.deleteJobAuthSecretsByNames(ctx, bns, ephemeralAuthSecretName(jobName, "push"), ephemeralAuthSecretName(jobName, "pull"))
+		}
+		return out
 	}
 	if job.Status.Active > 0 {
 		if pod != nil {
@@ -259,7 +291,19 @@ func (r *ImageBuildReconciler) reconcileIndexJob(
 	job := &batchv1.Job{}
 	err := r.Get(ctx, types.NamespacedName{Namespace: bns, Name: indexJobName}, job)
 	if apierrors.IsNotFound(err) {
-		if pushName == "" {
+		var ephPush string
+		if r.usesTokenExchange(b) {
+			var waitRes *ctrl.Result
+			var terr error
+			ephPush, _, waitRes, terr = r.prepareJobAuthSecrets(ctx, b, bns, indexJobName, false)
+			if terr != nil {
+				return ctrl.Result{}, terr
+			}
+			if waitRes != nil {
+				return *waitRes, nil
+			}
+			pushName = ephPush
+		} else if pushName == "" {
 			pushName = strings.TrimSpace(b.Spec.Destination.CredentialsSecretRef)
 			if pushName == "" {
 				pushName = naming.DefaultPushSecretName
@@ -274,11 +318,21 @@ func (r *ImageBuildReconciler) reconcileIndexJob(
 			Config:          r.Config,
 		})
 		if rerr != nil {
+			r.deleteJobAuthSecretsByNames(ctx, bns, ephPush)
 			failBuildWithReason(b, "IndexRenderFailed", rerr.Error())
 			return ctrl.Result{}, nil
 		}
-		if cerr := r.Create(ctx, idxJob); cerr != nil && !apierrors.IsAlreadyExists(cerr) {
-			return ctrl.Result{}, cerr
+		if cerr := r.Create(ctx, idxJob); cerr != nil {
+			if !apierrors.IsAlreadyExists(cerr) {
+				r.deleteJobAuthSecretsByNames(ctx, bns, ephPush)
+				return ctrl.Result{}, cerr
+			}
+			_ = r.Get(ctx, types.NamespacedName{Namespace: bns, Name: idxJob.Name}, idxJob)
+		}
+		if ephPush != "" {
+			if oerr := r.attachJobOwnerRef(ctx, b, bns, idxJob, ephPush); oerr != nil {
+				return ctrl.Result{}, oerr
+			}
 		}
 		b.Status.Phase = v1.ImageBuildRunning
 		b.Status.Stage = v1.ImageBuildStageIndexing

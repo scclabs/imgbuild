@@ -1,6 +1,6 @@
 # ImageBuild CRD 参考
 
-`ImageBuild`（API Group `imgbuild.scclabs.dev/v1alpha1`，简称 `imb`）的 `spec` 不可变，修改构建配置需创建新的 `ImageBuild` 资源。默认构建超时时间为 1 小时（可通过 `spec.timeout` 在算子上限内调整）。构建运行在 `<namespace>-build` 中，详见[架构](architecture.md)。此外同一 API Group 还提供 `ImageBuildTemplate`（`imbt`）用于定时/手动复用模板构建，以及可选的 `ImageRegistry`（`imr`）用于 Harbor 项目与轮转机器人凭据编排。
+`ImageBuild`（API Group `imgbuild.scclabs.dev/v1alpha1`，简称 `imb`）的 `spec` 不可变，修改构建配置需创建新的 `ImageBuild` 资源。默认构建超时时间为 1 小时（可通过 `spec.timeout` 在算子上限内调整）。构建运行在 `<namespace>-build` 中，详见[架构](architecture.md)。此外同一 API Group 还提供 `ImageBuildTemplate`（`imbt`）用于定时/手动复用模板构建。
 
 ## 资源示例
 
@@ -84,7 +84,6 @@ spec:
 | `imgbuild.scclabs.dev/retain-job: "true"` | 成功后保留 Job 与 Pod 以便排查（仍受 `jobTTL` 约束）；默认成功即删除 |
 | `imgbuild.scclabs.dev/cancel: "true"` | 优雅取消排队中或运行中的 `ImageBuild` |
 | `imgbuild.scclabs.dev/trigger: "<nonce>"` | 在 `ImageBuildTemplate` 上变更值立即触发一次构建 |
-| `imgbuild.scclabs.dev/rotate-at: "<nonce>"` | 在 `ImageRegistry` 上变更值立即触发双槽位机器人凭据轮换 |
 
 ## 事件
 

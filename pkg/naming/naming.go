@@ -32,19 +32,15 @@ const (
 	LabelJobRole = "imgbuild.scclabs.dev/job-role"
 	// LabelTemplate marks ImageBuilds instantiated by an ImageBuildTemplate.
 	LabelTemplate = "imgbuild.scclabs.dev/template"
-	// LabelRegistry opts a namespace into ("enabled") or out of ("disabled")
-	// automatic ImageRegistry provisioning.
-	LabelRegistry = "imgbuild.scclabs.dev/registry"
-	// LabelAutoCreated marks an ImageRegistry created by RegistryAutoProvisionReconciler.
-	LabelAutoCreated = "imgbuild.scclabs.dev/auto-created"
+	// LabelJobAuth marks ephemeral per-Job OCI bearer token Secrets created in
+	// <ns>-build under token-exchange push auth mode (value = "true").
+	LabelJobAuth = "imgbuild.scclabs.dev/job-auth"
 
 	// AnnotationRetainJob on an ImageBuild keeps its Job and pods after a
 	// successful build for debugging (value = "true"). The Job TTL still applies.
 	AnnotationRetainJob = "imgbuild.scclabs.dev/retain-job"
 	// AnnotationCancel on an ImageBuild gracefully cancels an active or queued build (value = "true").
 	AnnotationCancel = "imgbuild.scclabs.dev/cancel"
-	// AnnotationRotateAt on an ImageRegistry triggers immediate dual-slot robot rotation when changed.
-	AnnotationRotateAt = "imgbuild.scclabs.dev/rotate-at"
 	// AnnotationTrigger on an ImageBuildTemplate triggers an immediate build run when changed.
 	AnnotationTrigger = "imgbuild.scclabs.dev/trigger"
 	// AnnotationDockerfile carries the inline Dockerfile on the build pod. It is
@@ -52,27 +48,16 @@ const (
 	// ConfigMap has to be created and garbage collected.
 	AnnotationDockerfile = "imgbuild.scclabs.dev/dockerfile"
 
-	// Robot rotation metadata annotations stored on managed registry Secrets.
-	AnnotationRobotSlot         = "imgbuild.scclabs.dev/robot-slot"
-	AnnotationRobotName         = "imgbuild.scclabs.dev/robot-name"
-	AnnotationRobotID           = "imgbuild.scclabs.dev/robot-id"
-	AnnotationRobotExpiresAt    = "imgbuild.scclabs.dev/robot-expires-at"
-	AnnotationRobotPrevID       = "imgbuild.scclabs.dev/robot-prev-id"
-	AnnotationRobotPrevRetireAt = "imgbuild.scclabs.dev/robot-prev-retire-at"
-
 	// FinalizerImageBuild keeps an ImageBuild until its Job in the build
 	// namespace is deleted, since owner references cannot cross namespaces.
 	FinalizerImageBuild = "imgbuild.scclabs.dev/finalizer"
-	// FinalizerImageRegistry keeps an ImageRegistry until its Harbor robots,
-	// Secrets, and optional project cleanup complete.
-	FinalizerImageRegistry = "imgbuild.scclabs.dev/registry-finalizer"
 
-	// DefaultPushSecretName is the push Secret used when an ImageBuild names none.
+	// DefaultPushSecretName is the push Secret used when an ImageBuild names none
+	// under build-namespace-secret mode.
 	DefaultPushSecretName = "imgbuild-registry"
-	// DefaultPullSecretName is the pull Secret managed by ImageRegistryReconciler.
-	DefaultPullSecretName = "imgbuild-registry-pull"
-	// SingletonImageRegistryName is the required metadata.name of ImageRegistry.
-	SingletonImageRegistryName = "default"
+	// JobAuthSecretPrefix prefixes ephemeral per-Job OCI bearer token Secrets
+	// written into <ns>-build under token-exchange mode.
+	JobAuthSecretPrefix = "imgbuild-job-"
 
 	// BuildViewRole is the ClusterRole that grants read access to the Jobs, pods
 	// and logs of the builds in a build namespace, without registry credentials.

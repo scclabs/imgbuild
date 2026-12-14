@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -42,23 +43,40 @@ var protectedNamespaces = []string{kubeSystemNamespace, "kube-public", "kube-nod
 // turning it into a confused deputy.
 type guardedClient struct {
 	client.Client
-	protected []string
+	protected                    []string
+	allowEphemeralJobAuthSecrets bool
 }
 
-// NewGuardedClient wraps c so writes can only reach build namespaces.
-// operatorNamespace, when set, is protected as well.
+// NewGuardedClient wraps c so writes can only reach build namespaces and
+// Secret writes are refused everywhere. operatorNamespace, when set, is
+// protected as well.
 func NewGuardedClient(c client.Client, operatorNamespace string) client.Client {
+	return NewGuardedClientWithOptions(c, operatorNamespace, false)
+}
+
+// NewGuardedClientWithOptions wraps c with optional support for ephemeral
+// per-Job OCI Bearer token Secrets (prefix imgbuild-job- with managed labels)
+// inside *-build namespaces only.
+func NewGuardedClientWithOptions(c client.Client, operatorNamespace string, allowEphemeralJobAuthSecrets bool) client.Client {
 	p := slices.Clone(protectedNamespaces)
 	if operatorNamespace != "" {
 		p = append(p, operatorNamespace)
 	}
-	return &guardedClient{Client: c, protected: p}
+	return &guardedClient{
+		Client:                       c,
+		protected:                    p,
+		allowEphemeralJobAuthSecrets: allowEphemeralJobAuthSecrets,
+	}
 }
 
 // ErrWriteOutsideBuildNamespace is returned for a write the guard refuses.
 var ErrWriteOutsideBuildNamespace = fmt.Errorf("imgbuild only writes to build namespaces")
 
 func (g *guardedClient) check(obj client.Object) error {
+	return g.checkOp(obj, false)
+}
+
+func (g *guardedClient) checkOp(obj client.Object, isDelete bool) error {
 	switch obj.(type) {
 	case *v1.ImageBuild, *v1.ImageBuildTemplate:
 		if slices.Contains(g.protected, obj.GetNamespace()) {
@@ -71,18 +89,47 @@ func (g *guardedClient) check(obj client.Object) error {
 			return fmt.Errorf("%w: %T %s", ErrWriteOutsideBuildNamespace, obj, ns)
 		}
 		return nil
+	case *corev1.Secret:
+		return g.checkSecret(obj, isDelete)
 	case *metav1.PartialObjectMetadata:
-		if obj.GetObjectKind().GroupVersionKind().Kind == "Namespace" {
+		switch obj.GetObjectKind().GroupVersionKind().Kind {
+		case "Namespace":
 			ns := obj.GetName()
 			if !naming.IsBuildNamespace(ns) || slices.Contains(g.protected, ns) {
 				return fmt.Errorf("%w: %T %s", ErrWriteOutsideBuildNamespace, obj, ns)
 			}
 			return nil
+		case "Secret":
+			return g.checkSecret(obj, isDelete)
 		}
 	}
 	ns := obj.GetNamespace()
 	if ns == "" || !naming.IsBuildNamespace(ns) || slices.Contains(g.protected, ns) {
 		return fmt.Errorf("%w: %T %s/%s", ErrWriteOutsideBuildNamespace, obj, obj.GetNamespace(), obj.GetName())
+	}
+	return nil
+}
+
+func (g *guardedClient) checkSecret(obj client.Object, isDelete bool) error {
+	if !g.allowEphemeralJobAuthSecrets {
+		return fmt.Errorf("%w: Secret writes are disabled: %s/%s",
+			ErrWriteOutsideBuildNamespace, obj.GetNamespace(), obj.GetName())
+	}
+	ns := obj.GetNamespace()
+	name := obj.GetName()
+	if ns == "" || !naming.IsBuildNamespace(ns) || slices.Contains(g.protected, ns) {
+		return fmt.Errorf("%w: Secret %s/%s", ErrWriteOutsideBuildNamespace, ns, name)
+	}
+	if !strings.HasPrefix(name, naming.JobAuthSecretPrefix) {
+		return fmt.Errorf("%w: Secret %s/%s does not have prefix %s",
+			ErrWriteOutsideBuildNamespace, ns, name, naming.JobAuthSecretPrefix)
+	}
+	if !isDelete {
+		labels := obj.GetLabels()
+		if labels[naming.LabelManagedBy] != naming.ManagedBy || labels[naming.LabelJobAuth] != labelTrue {
+			return fmt.Errorf("%w: Secret %s/%s missing required managed job-auth labels",
+				ErrWriteOutsideBuildNamespace, ns, name)
+		}
 	}
 	return nil
 }
@@ -113,7 +160,7 @@ func (g *guardedClient) Apply(_ context.Context, _ runtime.ApplyConfiguration, _
 }
 
 func (g *guardedClient) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
-	if err := g.check(obj); err != nil {
+	if err := g.checkOp(obj, true); err != nil {
 		return err
 	}
 	return g.Client.Delete(ctx, obj, opts...)
