@@ -46,6 +46,7 @@
   - 出站放行 DNS（UDP/TCP 53，兼容 CoreDNS 与 NodeLocal DNSCache）。
   - 默认拒绝集群内任意业务 Pod 横向流量，仅对 `--build-allowed-namespace` 中显式配置的命名空间放行（例如集群内私有仓库命名空间），防止不可信 `RUN` 命令绕过执行器 Go 层校验扫描集群内服务。
   - 放行除 `--build-denied-cidr` 以外的公网地址，默认排除 link-local（`169.254.0.0/16`、`fe80::/10`）、RFC1918（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`）、CGNAT（`100.64.0.0/10`）与 IPv6 ULA（`fc00::/7`）。
+  - NetworkPolicy 不识别 `--allowed-host` 与 `--allowed-cidr`，这两项只作用于 netguard 层。私网 registry 需要通过 `--build-denied-cidr` 排除（详见 `docs/deployment.md`）。
 
 ## 凭据
 

@@ -63,6 +63,25 @@ kubectl -n team-a-build create secret docker-registry imgbuild-registry \
 - 出站放行 DNS。
 - 默认拒绝集群内其他业务命名空间的 Pod 横向流量（避免不可信 `RUN` 绕过执行器 Go 层校验扫描集群内服务）；如需访问集群内仓库或服务，通过 `config.buildNetworkPolicy.allowedNamespaces`（`--build-allowed-namespace`）精确放行目标命名空间。
 - 放行除 `deniedCIDRs` 以外的所有集群外地址，`deniedCIDRs` 默认排除 link-local（`169.254.0.0/16`、`fe80::/10`）、RFC1918（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`）、CGNAT（`100.64.0.0/10`）与 IPv6 ULA（`fc00::/7`）。
+- **私网 registry 注意**：`deniedCIDRs` 同样作用于推送目标。若 registry 位于这些私网段内，开启 NetworkPolicy 后推送会被网络层拒绝（推测表现为超时，未在集群中复现）。`allowedNamespaces` 只放行目标命名空间中 Pod 的地址，不覆盖集群外或非 Pod 的私网地址（若 registry 是集群内 Service，是否生效取决于 CNI 的策略评估，未验证）。`deniedCIDRs` 是 Except 列表，不支持对单条做排除，因此需要用不含 registry 地址的 CIDR 集合替换默认的私网条目（替换后必须保留其余默认项）。示例（`<registry-ip>` 为占位值，`10.0.0.0/8` 排除单个 `/32` 后共 24 条，可用 `python3 -c "import ipaddress;print('\n'.join(map(str, ipaddress.ip_network('10.0.0.0/8').address_exclude(ipaddress.ip_network('<registry-ip>/32')))))"` 生成）：
+
+  ```yaml
+  config:
+    buildNetworkPolicy:
+      enabled: true
+      deniedCIDRs:
+        # 以下为 10.0.0.0/8 排除 <registry-ip>/32 后的前三条，其余 21 条同上命令输出
+        - 10.0.0.0/9
+        - 10.128.0.0/10
+        - 10.192.0.0/11
+        # ...
+        - 172.16.0.0/12
+        - 192.168.0.0/16
+        - 169.254.0.0/16
+        - 100.64.0.0/10
+        - fc00::/7
+        - fe80::/10
+  ```
 
 ## 构建隔离与可选沙箱
 
@@ -118,7 +137,7 @@ EOF
 | `config.registryInsecure` | `false` | 仅对 `config.registry` 主机允许 HTTP 或不校验证书的 TLS |
 | `config.registryMirrors` | `{}` | 基础镜像拉取代理映射 |
 | `config.allowedHosts` | `[]` | 允许解析到私有地址的额外主机（如内网 Git） |
-| `config.allowedCIDRs` | `[]` | 构建始终可访问的地址段 |
+| `config.allowedCIDRs` | `[]` | 构建始终可访问的地址段，仅作用于 netguard 层（执行器与控制器的 Go 出站校验），**不作用于** `buildNetworkPolicy`；NetworkPolicy 的私网放行需通过 `config.buildNetworkPolicy.deniedCIDRs` |
 | `config.buildNodeSelector` / `config.buildTolerations` | `{}` / `[]` | 构建 Pod 调度约束 |
 | `config.buildResources.*` | `100m` / `256Mi` / `4` / `4Gi` | build 容器的 CPU、内存 requests 与 limits |
 | `config.buildStorageLimit` | `10Gi` | 每个临时卷（源码、根文件系统、OCI 布局）的大小上限 |
