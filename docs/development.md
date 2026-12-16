@@ -17,7 +17,7 @@ make helm-template       # 使用默认值渲染 Helm Chart
 
 ## 端到端测试
 
-`make test-e2e` 在当前 kubeconfig 上下文（或 `E2E_KUBE_CONTEXT`）中运行，要求 operator 已通过 `make deploy` 部署。主要环境变量：
+`make test-e2e` 在当前 kubeconfig 上下文（或 `E2E_KUBE_CONTEXT`）中运行，要求 operator 已通过 `make deploy` 部署，且必须设置 `config.succeededJobTTL=0s`（chart 默认 `5m`），否则套件在 `BeforeAll` 中直接失败并给出原因。主要环境变量：
 
 | 变量 | 说明 |
 |---|---|
