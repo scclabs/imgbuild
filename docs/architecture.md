@@ -53,7 +53,7 @@
   - 推送 Secret 位于 `<ns>-build`，默认名为 `imgbuild-registry`，可用 `spec.destination.credentialsSecretRef` 改名。构建开始前读取一次，只校验类型与键；算子不写任何 Secret，对 Secret 保持只读（`get`/`list`）。
 - **OCI Token Exchange 模式（`--push-auth-mode=token-exchange`）**：
   - 控制器在自身发布命名空间只读挂载最小权限 System Robot（仅 `repository: pull, push`），该凭据永不离开系统命名空间、永不挂载进构建 Pod。
-  - 每次构建启动前，控制器通过标准 OCI Distribution v2 `/v2/` 挑战与 Bearer Token 交换（强制 `pkg/netguard` IP 层校验且禁止重定向），仅对目标单仓库 `<prefix><ns>/<repo>` 换取短效推送 JWT，写入带 `Job` `OwnerReference` 的 `<ns>-build/imgbuild-job-<hash>-push`；若 Dockerfile 或 `source.image` 引用了同租户、公共前缀（支持逗号分隔多前缀，如 `public/,proxy/`）或经 `registryMirrors` 改写的私有基础镜像，额外换取严格只读的 `<ns>-build/imgbuild-job-<hash>-pull`（严格禁止跨租户前缀）。
+  - 每次构建启动前，控制器通过标准 OCI Distribution v2 `/v2/` 挑战与 Bearer Token 交换（强制 `pkg/netguard` IP 层校验且禁止重定向），仅对目标单仓库 `<prefix><ns>/<repo>` 换取短效推送 JWT，写入带 `Job` `OwnerReference` 的 `<ns>-build/imgbuild-job-<hash>-push`；若 Dockerfile 或 `source.image` 引用了同租户、公共前缀（支持逗号分隔多前缀，如 `public/,proxy/`；按 host 之后的完整仓库路径匹配，带路径的 registry 需在前缀中写出其路径段，见 `docs/deployment.md`）或经 `registryMirrors` 改写的私有基础镜像，额外换取严格只读的 `<ns>-build/imgbuild-job-<hash>-pull`（严格禁止跨租户前缀）。
   - Job 进入终态（含失败与 `retain-job=true`）或被取消/删除时，控制器立即删除对应临时 Token Secret。
 - **拉取 Secret**：`<ns>-build` 中带 `imgbuild.scclabs.dev/pull-secret=true` 标签的 `dockerconfigjson` Secret（严格排除推送 Secret、默认推送 Secret `imgbuild-registry` 与临时 `imgbuild-job-*`）以 `Optional` projected volume 只读挂载。`token-exchange` 模式生成的临时只读拉取 Secret 单独挂载在更高优先级目录（`/var/run/imgbuild/job-pull`）。`build` 通过 `--auth-dir` 读取拉取凭据；`push` 通过 `--pull-auth-dir` 仅在拉取未打包基础层时使用拉取凭据，并通过 `--auth-dir` 仅在推送目标镜像时使用推送凭据，两者物理隔离、互不混用。
 
