@@ -15,6 +15,17 @@ make helm-template       # 使用默认值渲染 Helm Chart
 
 [`charts/imgbuild/templates/crd.yaml`](../charts/imgbuild/templates/crd.yaml)、[`charts/imgbuild/templates/clusterrole.yaml`](../charts/imgbuild/templates/clusterrole.yaml)、[`config/crd/bases/`](../config/crd/bases/)、[`config/rbac/role.yaml`](../config/rbac/role.yaml) 与 `**/zz_generated.*.go` 均为生成物，禁止手工修改。
 
+## 端到端测试
+
+`make test-e2e` 在当前 kubeconfig 上下文（或 `E2E_KUBE_CONTEXT`）中运行，要求 operator 已通过 `make deploy` 部署。主要环境变量：
+
+| 变量 | 说明 |
+|---|---|
+| `E2E_REGISTRY_HOST` | 推送 Secret 绑定的 registry 主机（默认取 operator `--registry` 的主机部分） |
+| `E2E_REGISTRY_USER` / `E2E_REGISTRY_PASSWORD` | 推送账号；未设置时为 `e2e` / `e2e`，仅适用于本地测试 registry |
+| `E2E_OPERATOR_NAMESPACE` | operator 所在命名空间（默认 `imgbuild-system`） |
+| `E2E_GIT_URL` | Git 源用例的仓库地址 |
+
 ## 目录结构
 
 ```text

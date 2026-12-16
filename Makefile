@@ -76,6 +76,8 @@ test: manifests generate fmt vet setup-envtest ## Run tests.
 
 # The e2e tests run against the cluster of the current kubeconfig context (or
 # E2E_KUBE_CONTEXT) where the operator is deployed with `make deploy`.
+# Environment: E2E_REGISTRY_HOST, E2E_REGISTRY_USER and E2E_REGISTRY_PASSWORD
+# select the push registry and credentials (default user/password: e2e/e2e).
 .PHONY: test-e2e
 test-e2e: ## Run the e2e build scenarios against a cluster with the operator deployed.
 	go test -tags=e2e ./test/e2e/ -v -ginkgo.v -timeout 60m

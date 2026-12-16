@@ -141,7 +141,10 @@ var _ = Describe("imgbuild", Ordered, func() {
 	})
 
 	It("builds a multi-stage inline Dockerfile and pushes every tag", func() {
-		auth := base64.StdEncoding.EncodeToString([]byte("e2e:e2e"))
+		// Defaults match the local test registry; set E2E_REGISTRY_USER and
+		// E2E_REGISTRY_PASSWORD to push to a real registry such as Harbor.
+		user, pass := envOr("E2E_REGISTRY_USER", "e2e"), envOr("E2E_REGISTRY_PASSWORD", "e2e")
+		auth := base64.StdEncoding.EncodeToString([]byte(user + ":" + pass))
 		cfg := fmt.Sprintf(`{"auths":{%q:{"auth":%q}}}`, registryHost, auth)
 		apply(fmt.Sprintf(`{"apiVersion":"v1","kind":"Secret","type":"kubernetes.io/dockerconfigjson",
 			"metadata":{"name":"imgbuild-registry","namespace":%q},"data":{".dockerconfigjson":%q}}`,
