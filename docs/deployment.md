@@ -26,6 +26,29 @@ kubectl -n imgbuild-system get deploy imgbuild
 kubectl get imb -A
 ```
 
+## 卸载顺序
+
+`ImageBuild` 的 finalizer `imgbuild.scclabs.dev/finalizer` 由算子清除。若先卸载 chart，算子随之删除，而仍存在的 `ImageBuild` 会卡在 Terminating，CRD 也会因此无法删除。卸载时 `<ns>-build` 中的构建 Job 也不会再被回收。
+
+正确顺序：
+
+1. 删除所有 `ImageBuild`，并等待其全部消失：
+
+   ```bash
+   kubectl delete imb --all -A
+   kubectl wait --for=delete imb --all -A --timeout=10m
+   ```
+
+2. 卸载 chart：
+
+   ```bash
+   helm uninstall imgbuild -n imgbuild-system
+   ```
+
+3. 按需删除残留的构建命名空间（`<ns>-build`）。
+
+若已直接卸载 chart 并出现残留，只能手动摘除 `ImageBuild` 上的 finalizer（先确认对象确实是孤儿，且其 Job 已不再需要），然后删除残留的 Job 与命名空间。
+
 ## 推送与拉取凭据
 
 每个业务命名空间 `<ns>` 的构建都运行在隔离命名空间 `<ns>-build` 中。该命名空间强制 `restricted` PSS，在首个构建时由算子自动创建，也可预先创建。凭据只放在 `<ns>-build` 中：
