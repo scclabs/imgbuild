@@ -135,8 +135,9 @@ func (r *ImageBuildReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		if !controllerutil.ContainsFinalizer(b, naming.FinalizerImageBuild) {
 			return ctrl.Result{}, nil
 		}
-		// Jobs live in another namespace, so the finalizer deletes them.
-		if err := r.deleteBuildJob(ctx, b.Name, bns); err != nil {
+		// Jobs live in another namespace, so the finalizer deletes them directly
+		// (bypassing informer cache lag on rapid create-then-delete races).
+		if err := r.deleteBuildJobDirect(ctx, b.Name, bns); err != nil {
 			return ctrl.Result{}, err
 		}
 		if err := r.deleteBuildJobAuthSecrets(ctx, b.Name, bns); err != nil {
@@ -242,7 +243,7 @@ func (r *ImageBuildReconciler) validateBuildStatic(b *v1.ImageBuild) (reason, ms
 }
 
 func (r *ImageBuildReconciler) cancelBuild(ctx context.Context, b *v1.ImageBuild, bns string) error {
-	if err := r.deleteBuildJob(ctx, b.Name, bns); err != nil {
+	if err := r.deleteBuildJobDirect(ctx, b.Name, bns); err != nil {
 		return err
 	}
 	if err := r.deleteBuildJobAuthSecrets(ctx, b.Name, bns); err != nil {
@@ -641,6 +642,16 @@ func ensureManagedBuildNamespace(ctx context.Context, c client.Client, netpol *N
 	return nil
 }
 
+// deleteBuildJobDirect deletes the Job directly against the API server without
+// relying on the informer cache, preventing orphan Jobs on rapid create-then-delete
+// or create-then-cancel races before the watch cache catches up.
+func (r *ImageBuildReconciler) deleteBuildJobDirect(ctx context.Context, buildName, bns string) error {
+	return client.IgnoreNotFound(r.Delete(ctx,
+		&batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: buildName, Namespace: bns}},
+		client.PropagationPolicy(metav1.DeletePropagationBackground),
+	))
+}
+
 // deleteBuildJob deletes the single Job associated with buildName in bns.
 // It checks the local Job cache first so steady-state reconciles issue zero writes.
 func (r *ImageBuildReconciler) deleteBuildJob(ctx context.Context, buildName, bns string) error {
@@ -655,10 +666,7 @@ func (r *ImageBuildReconciler) deleteBuildJob(ctx context.Context, buildName, bn
 	if !job.DeletionTimestamp.IsZero() {
 		return nil
 	}
-	return client.IgnoreNotFound(r.Delete(ctx,
-		&batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: buildName, Namespace: bns}},
-		client.PropagationPolicy(metav1.DeletePropagationBackground),
-	))
+	return r.deleteBuildJobDirect(ctx, buildName, bns)
 }
 
 func (r *ImageBuildReconciler) recordPhase(b *v1.ImageBuild) {

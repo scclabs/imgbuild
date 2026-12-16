@@ -493,9 +493,16 @@ func (c *RegistryClient) PullWithRepo(ctx context.Context, rawRef string) (v1.Im
 		return nil, "", fmt.Errorf("parse image reference %q: %w", rawRef, err)
 	}
 	regHost := strings.ToLower(origRef.Context().RegistryStr())
+	var (
+		mirrorRef      name.Reference
+		mirrorInsecure bool
+		hasMirror      bool
+	)
 	if mirrorSpec, ok := c.mirrors[regHost]; ok {
-		mirrorRef, mirrorInsecure, merr := c.parseMirrorRef(origRef, mirrorSpec)
+		var merr error
+		mirrorRef, mirrorInsecure, merr = c.parseMirrorRef(origRef, mirrorSpec)
 		if merr == nil {
+			hasMirror = true
 			img, perr := c.pullParsed(ctx, mirrorRef, mirrorInsecure)
 			if perr == nil {
 				return img, mirrorRef.Context().Name(), nil
@@ -507,6 +514,16 @@ func (c *RegistryClient) PullWithRepo(ctx context.Context, rawRef string) (v1.Im
 	}
 	img, err := c.pullParsed(ctx, origRef, insecure)
 	if err != nil {
+		// In air-gapped or proxy-only clusters where direct upstream access is blocked,
+		// pull-through mirrors (e.g. Harbor proxy cache) can transiently return 404/5xx
+		// on an initial upstream check timeout; retry the mirror once before failing.
+		if hasMirror && ctx.Err() == nil {
+			c.logger("Upstream pull also failed, retrying mirror once image=%s mirror=%s",
+				origRef.Name(), mirrorRef.Name())
+			if retryImg, retryErr := c.pullParsed(ctx, mirrorRef, mirrorInsecure); retryErr == nil {
+				return retryImg, mirrorRef.Context().Name(), nil
+			}
+		}
 		return nil, "", fmt.Errorf("pull image %q: %w", rawRef, err)
 	}
 	return img, origRef.Context().Name(), nil

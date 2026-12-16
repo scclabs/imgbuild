@@ -23,232 +23,439 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
-	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-
-	"github.com/scclabs/imgbuild/test/utils"
 )
 
-const buildTimeout = 10 * time.Minute
-
-var digestRE = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
-
-func kubectl(args ...string) (string, error) {
-	if kubeContext != "" {
-		args = append([]string{"--context", kubeContext}, args...)
-	}
-	return utils.Run(exec.Command("kubectl", args...))
-}
-
-func mustKubectl(args ...string) string {
-	out, err := kubectl(args...)
-	ExpectWithOffset(1, err).NotTo(HaveOccurred())
-	return out
-}
-
-func apply(manifest string) {
-	args := []string{"apply", "-f", "-"}
-	if kubeContext != "" {
-		args = append([]string{"--context", kubeContext}, args...)
-	}
-	cmd := exec.Command("kubectl", args...)
-	cmd.Stdin = strings.NewReader(manifest)
-	_, err := utils.Run(cmd)
-	ExpectWithOffset(1, err).NotTo(HaveOccurred())
-}
-
-func jsonpath(ns, kind, name, path string) string {
-	out, _ := kubectl("-n", ns, "get", kind, name, "-o", "jsonpath="+path)
-	return strings.TrimSpace(out)
-}
-
-// imageBuild renders an ImageBuild with an inline Dockerfile.
-func imageBuild(ns, name, dockerfile string, tags ...string) string {
-	if len(tags) == 0 {
-		tags = []string{"v1"}
-	}
-	spec := map[string]any{
-		"apiVersion": "imgbuild.scclabs.dev/v1alpha1",
-		"kind":       "ImageBuild",
-		"metadata":   map[string]any{"name": name, "namespace": ns},
-		"spec": map[string]any{
-			"source":      map[string]any{"dockerfile": dockerfile},
-			"destination": map[string]any{"repository": "e2e/" + name, "tags": tags},
-		},
-	}
-	b, _ := json.Marshal(spec)
-	return string(b)
-}
-
-// waitPhase waits for a terminal phase and returns it with the status message.
-func waitPhase(ns, name string) (string, string) {
-	var phase string
-	EventuallyWithOffset(1, func() string {
-		phase = jsonpath(ns, "imagebuild", name, "{.status.phase}")
-		return phase
-	}, buildTimeout, 2*time.Second).Should(BeElementOf("Succeeded", "Failed"))
-	return phase, jsonpath(ns, "imagebuild", name, "{.status.message}")
-}
-
-func expectSucceeded(ns, name string) {
-	phase, msg := waitPhase(ns, name)
-	if phase != "Succeeded" {
-		logs, _ := kubectl("-n", ns+"-build", "logs", "-l", "imgbuild.scclabs.dev/image-build="+name,
-			"--all-containers", "--tail=50")
-		Fail(fmt.Sprintf("ImageBuild %s/%s failed: %s\n%s", ns, name, msg, logs), 1)
-	}
-	ExpectWithOffset(1, jsonpath(ns, "imagebuild", name, "{.status.digest}")).To(MatchRegexp(digestRE.String()))
-}
-
-var _ = Describe("imgbuild", Ordered, func() {
-	ns := fmt.Sprintf("imgbuild-e2e-%d", time.Now().Unix()%100000)
-	bns := ns + "-build"
-	var registry string
+var _ = Describe("imgbuild functional e2e", Ordered, func() {
+	var ctx *e2eSuiteContext
 
 	BeforeAll(func() {
-		By("checking that the operator is running")
-		Eventually(func() int {
-			raw := strings.TrimSpace(jsonpath(operatorNS, "deployment", "imgbuild", "{.status.availableReplicas}"))
-			n, _ := strconv.Atoi(raw)
-			return n
-		}, 2*time.Minute, 2*time.Second).Should(BeNumerically(">=", 1))
-		args := jsonpath(operatorNS, "deployment", "imgbuild", "{.spec.template.spec.containers[0].args}")
-		m := regexp.MustCompile(`--registry=([^",]+)`).FindStringSubmatch(args)
-		Expect(m).NotTo(BeNil(), "the operator has no --registry")
-		registry = m[1]
-		if registryHost == "" {
-			registryHost = strings.SplitN(registry, "/", 2)[0]
-		}
-		// The deletion assertion in the inline-build case expects successful
-		// Jobs to be removed at once. That is --succeeded-job-ttl=0s; the chart
-		// default is 5m, so fail here with a clear cause instead of a timeout.
-		ttl := regexp.MustCompile(`--succeeded-job-ttl=([^",]+)`).FindStringSubmatch(args)
-		Expect(ttl).NotTo(BeNil(),
-			"the operator must run with --succeeded-job-ttl=0s for this suite (deploy with config.succeededJobTTL=0s)")
-		Expect(ttl[1]).To(Equal("0s"),
-			"the operator must run with --succeeded-job-ttl=0s for this suite (deploy with config.succeededJobTTL=0s)")
-		mustKubectl("create", "namespace", ns)
+		ctx = newE2ESuiteContext("func")
+		ctx.setupNamespace()
 	})
 
 	AfterAll(func() {
-		_, _ = kubectl("delete", "namespace", ns, "--ignore-not-found", "--wait=false")
-	})
-
-	It("creates a restricted build namespace and waits for the push Secret", func() {
-		apply(imageBuild(ns, "inline", "ARG STAGE=builder\nFROM alpine:3.20 AS builder\n"+
-			"RUN mkdir -p /out && echo imgbuild-e2e > /out/hello\n"+
-			"FROM alpine:3.20\nARG STAGE\nCOPY --from=${STAGE} /out/hello /hello\nRUN test \"$(cat /hello)\" = imgbuild-e2e\n",
-			"v1", "latest"))
-		Eventually(func() string { return jsonpath(ns, "imagebuild", "inline", "{.status.message}") },
-			time.Minute, time.Second).Should(ContainSubstring("waiting for the push Secret imgbuild-registry"))
-		Expect(jsonpath("", "namespace", bns, `{.metadata.labels.pod-security\.kubernetes\.io/enforce}`)).To(Equal("restricted"))
-		Expect(jsonpath("", "namespace", bns, `{.metadata.labels.imgbuild\.scclabs\.dev/source-namespace}`)).To(Equal(ns))
-	})
-
-	It("builds a multi-stage inline Dockerfile and pushes every tag", func() {
-		// Defaults match the local test registry; set E2E_REGISTRY_USER and
-		// E2E_REGISTRY_PASSWORD to push to a real registry such as Harbor.
-		user, pass := envOr("E2E_REGISTRY_USER", "e2e"), envOr("E2E_REGISTRY_PASSWORD", "e2e")
-		auth := base64.StdEncoding.EncodeToString([]byte(user + ":" + pass))
-		cfg := fmt.Sprintf(`{"auths":{%q:{"auth":%q}}}`, registryHost, auth)
-		apply(fmt.Sprintf(`{"apiVersion":"v1","kind":"Secret","type":"kubernetes.io/dockerconfigjson",
-			"metadata":{"name":"imgbuild-registry","namespace":%q},"data":{".dockerconfigjson":%q}}`,
-			bns, base64.StdEncoding.EncodeToString([]byte(cfg))))
-		expectSucceeded(ns, "inline")
-		Expect(jsonpath(ns, "imagebuild", "inline", "{.status.images}")).To(And(
-			ContainSubstring(registry+"/"+ns+"/e2e/inline:v1"), ContainSubstring(registry+"/"+ns+"/e2e/inline:latest")))
-		By("deleting the Job of the successful build")
-		Eventually(func() string {
-			out, _ := kubectl("-n", bns, "get", "job", "inline", "--ignore-not-found", "-o", "name")
-			return out
-		}, time.Minute, time.Second).Should(BeEmpty())
-	})
-
-	It("pulls the pushed image back as a base image", func() {
-		apply(imageBuild(ns, "reuse", fmt.Sprintf("FROM %s/%s/e2e/inline:latest\nRUN test \"$(cat /hello)\" = imgbuild-e2e\n", registry, ns)))
-		expectSucceeded(ns, "reuse")
-	})
-
-	It("runs and copies into a merged-/usr base image", func() {
-		apply(imageBuild(ns, "mergedusr", "FROM alpine:3.20 AS src\nRUN echo merged > /f\n"+
-			"FROM debian:bookworm-slim\nCOPY --from=src /f /bin/merged-file\n"+
-			"RUN test -L /bin && test \"$(cat /usr/bin/merged-file)\" = merged && echo ok > /bin/run-file\n"+
-			"RUN test -f /usr/bin/run-file\n"))
-		expectSucceeded(ns, "mergedusr")
-	})
-
-	It("builds from baseImage and script", func() {
-		apply(fmt.Sprintf(`{"apiVersion":"imgbuild.scclabs.dev/v1alpha1","kind":"ImageBuild",
-			"metadata":{"name":"script","namespace":%q},
-			"spec":{"source":{"baseImage":"alpine:3.20","script":"echo script-ok > /script-ok\n"},"destination":{"repository":"e2e/script","tags":["v1"]}}}`,
-			ns))
-		expectSucceeded(ns, "script")
-		Expect(jsonpath(ns, "imagebuild", "script", "{.status.images}")).To(ContainSubstring(registry + "/" + ns + "/e2e/script:v1"))
-	})
-
-	It("retains the Job when imgbuild.scclabs.dev/retain-job is true", func() {
-		apply(fmt.Sprintf(`{"apiVersion":"imgbuild.scclabs.dev/v1alpha1","kind":"ImageBuild",
-			"metadata":{"name":"retained","namespace":%q,"annotations":{"imgbuild.scclabs.dev/retain-job":"true"}},
-			"spec":{"source":{"dockerfile":"FROM alpine:3.20\nENV RETAINED=1\n"},"destination":{"repository":"e2e/retained","tags":["v1"]}}}`,
-			ns))
-		expectSucceeded(ns, "retained")
-		Consistently(func() string {
-			return jsonpath(bns, "job", "retained", "{.metadata.name}")
-		}, 5*time.Second, time.Second).Should(Equal("retained"))
-	})
-
-	It("builds from a Git repository", func() {
-		src := map[string]any{"git": map[string]any{"url": gitURL, "revision": "main"}}
-		if os.Getenv("E2E_GIT_USE_REPO_DOCKERFILE") != "true" {
-			src["dockerfile"] = "FROM alpine:3.20\nCOPY go.mod /repo/go.mod\nRUN test -s /repo/go.mod && grep -q '^module ' /repo/go.mod\n"
+		if ctx != nil {
+			ctx.cleanupAndVerifyZeroOrphans()
 		}
-		spec, err := json.Marshal(map[string]any{
-			"apiVersion": "imgbuild.scclabs.dev/v1alpha1",
-			"kind":       "ImageBuild",
-			"metadata":   map[string]any{"name": "git", "namespace": ns},
-			"spec": map[string]any{
-				"source":      src,
-				"destination": map[string]any{"repository": "e2e/git", "tags": []string{"v1"}},
+	})
+
+	It("enforces restricted build namespace isolation, credential boundaries, and builds a multi-stage heredoc image", func() {
+		name := ctx.name("multistage")
+		dockerfile := strings.Join([]string{
+			"ARG STAGE=builder",
+			"ARG BUILD_VAL=default-val",
+			"FROM alpine:3.20 AS builder",
+			"ARG BUILD_VAL",
+			"ENV GREETING=hello-e2e",
+			"COPY <<EOF /out/expanded.txt",
+			`msg="${GREETING}:${BUILD_VAL}"`,
+			"EOF",
+			"COPY <<'EOF' /out/literal.txt",
+			`msg="${GREETING}"`,
+			"EOF",
+			"RUN <<EOF",
+			"set -eu",
+			`test "$(cat /out/expanded.txt)" = 'msg="hello-e2e:custom-arg"'`,
+			`test "$(cat /out/literal.txt)" = 'msg="${GREETING}"'`,
+			`echo "imgbuild-e2e-ok" > /out/hello`,
+			"EOF",
+			"FROM alpine:3.20",
+			"ARG STAGE",
+			"USER 1000:1000",
+			"WORKDIR /app",
+			"COPY --from=${STAGE} --chown=1000:1000 /out/ /app/",
+			`RUN test "$(cat /app/hello)" = "imgbuild-e2e-ok" && test "$(id -u)" = "1000" && test "$(pwd)" = "/app"`,
+		}, "\n") + "\n"
+
+		spec := map[string]any{
+			"source": map[string]any{"dockerfile": dockerfile},
+			"build": map[string]any{
+				"args":        map[string]string{"BUILD_VAL": "custom-arg"},
+				"labels":      map[string]string{"com.example.e2e": ctx.runID},
+				"annotations": map[string]string{"com.example.e2e.suite": "functional"},
+			},
+			"destination": map[string]any{
+				"repository": ctx.repo("multistage"),
+				"tags":       []string{"v1", "latest"},
+			},
+		}
+
+		// Retain Job on this first build so we can strictly inspect the Pod/Job security
+		// template and volume mount isolation regardless of --succeeded-job-ttl.
+		ctx.applyBuild(name, spec, map[string]string{"imgbuild.scclabs.dev/retain-job": "true"})
+
+		if ctx.op.pushAuthMode != "token-exchange" {
+			By("waiting for the missing push Secret in build-namespace-secret mode")
+			Eventually(func() string {
+				return getImageBuildStatus(ctx.ns, name).Message
+			}, shortTimeout, time.Second).Should(ContainSubstring("waiting for the push Secret imgbuild-registry"))
+			credCond := findCondition(getImageBuildStatus(ctx.ns, name), "CredentialsReady")
+			Expect(credCond).NotTo(BeNil())
+			Expect(credCond.Status).To(Equal("False"))
+			ctx.ensurePushSecretIfNeeded()
+		}
+
+		st := ctx.expectSucceeded(name)
+		Expect(st.Images).To(ContainElements(ctx.fullRef("multistage", "v1"), ctx.fullRef("multistage", "latest")))
+		Expect(st.StageDurations).To(HaveKey("build"))
+		Expect(st.StageDurations).To(HaveKey("push"))
+
+		By("verifying build namespace Pod Security restricted labels and NetworkPolicy")
+		Expect(jsonpath("", "namespace", ctx.bns, `{.metadata.labels.pod-security\.kubernetes\.io/enforce}`)).To(Equal("restricted"))
+		Expect(jsonpath("", "namespace", ctx.bns, `{.metadata.labels.imgbuild\.scclabs\.dev/source-namespace}`)).To(Equal(ctx.ns))
+		if ctx.op.networkPolicyEnabled {
+			Expect(jsonpath(ctx.bns, "networkpolicy", "imgbuild-build", "{.metadata.name}")).To(Equal("imgbuild-build"))
+		}
+
+		By("verifying container SecurityContext and physical credential isolation on the Job template")
+		rawJob := mustKubectl("-n", ctx.bns, "get", "job", name, "-o", "json")
+		type containerSecCtx struct {
+			RunAsUser                *int64 `json:"runAsUser"`
+			RunAsGroup               *int64 `json:"runAsGroup"`
+			RunAsNonRoot             *bool  `json:"runAsNonRoot"`
+			ReadOnlyRootFilesystem   *bool  `json:"readOnlyRootFilesystem"`
+			AllowPrivilegeEscalation *bool  `json:"allowPrivilegeEscalation"`
+			SeccompProfile           struct {
+				Type string `json:"type"`
+			} `json:"seccompProfile"`
+			Capabilities struct {
+				Drop []string `json:"drop"`
+			} `json:"capabilities"`
+		}
+		type containerView struct {
+			Name            string          `json:"name"`
+			SecurityContext containerSecCtx `json:"securityContext"`
+			VolumeMounts    []struct {
+				Name      string `json:"name"`
+				MountPath string `json:"mountPath"`
+			} `json:"volumeMounts"`
+		}
+		var jobDoc struct {
+			Spec struct {
+				Template struct {
+					Spec struct {
+						InitContainers []containerView `json:"initContainers"`
+						Containers     []containerView `json:"containers"`
+					} `json:"spec"`
+				} `json:"template"`
+			} `json:"spec"`
+		}
+		Expect(json.Unmarshal([]byte(rawJob), &jobDoc)).To(Succeed())
+		podSpec := jobDoc.Spec.Template.Spec
+
+		verifyRestrictedSC := func(cName string, sc containerSecCtx) {
+			Expect(sc.RunAsNonRoot).NotTo(BeNil(), "container %s runAsNonRoot", cName)
+			Expect(*sc.RunAsNonRoot).To(BeTrue(), "container %s runAsNonRoot", cName)
+			Expect(sc.RunAsUser).NotTo(BeNil(), "container %s runAsUser", cName)
+			Expect(*sc.RunAsUser).To(Equal(int64(1000)), "container %s runAsUser", cName)
+			Expect(sc.RunAsGroup).NotTo(BeNil(), "container %s runAsGroup", cName)
+			Expect(*sc.RunAsGroup).To(Equal(int64(1000)), "container %s runAsGroup", cName)
+			Expect(sc.ReadOnlyRootFilesystem).NotTo(BeNil(), "container %s readOnlyRootFilesystem", cName)
+			Expect(*sc.ReadOnlyRootFilesystem).To(BeTrue(), "container %s readOnlyRootFilesystem", cName)
+			Expect(sc.AllowPrivilegeEscalation).NotTo(BeNil(), "container %s allowPrivilegeEscalation", cName)
+			Expect(*sc.AllowPrivilegeEscalation).To(BeFalse(), "container %s allowPrivilegeEscalation", cName)
+			Expect(sc.SeccompProfile.Type).To(Equal("RuntimeDefault"), "container %s seccompProfile", cName)
+			Expect(sc.Capabilities.Drop).To(ContainElement("ALL"), "container %s capabilities.drop", cName)
+		}
+
+		var sawBuild, sawPush bool
+		for _, ic := range podSpec.InitContainers {
+			verifyRestrictedSC(ic.Name, ic.SecurityContext)
+			if ic.Name == "build" {
+				sawBuild = true
+				for _, vm := range ic.VolumeMounts {
+					Expect(vm.Name).NotTo(Equal("push-auth"), "build container must never mount push-auth credentials")
+				}
+			}
+		}
+		for _, cc := range podSpec.Containers {
+			verifyRestrictedSC(cc.Name, cc.SecurityContext)
+			if cc.Name == "push" {
+				sawPush = true
+				var hasPushAuth bool
+				for _, vm := range cc.VolumeMounts {
+					if vm.Name == "push-auth" {
+						hasPushAuth = true
+					}
+				}
+				Expect(hasPushAuth).To(BeTrue(), "push container must mount push-auth")
+			}
+		}
+		Expect(sawBuild).To(BeTrue())
+		Expect(sawPush).To(BeTrue())
+
+		By("confirming retain-job keeps the completed Job")
+		Consistently(func() string {
+			return jsonpath(ctx.bns, "job", name, "{.metadata.name}")
+		}, 4*time.Second, time.Second).Should(Equal(name))
+	})
+
+	It("supports build.target stage pruning and skips unreachable trailing stages", func() {
+		name := ctx.name("target")
+		dockerfile := strings.Join([]string{
+			"FROM alpine:3.20 AS wanted",
+			"RUN echo reached-target > /target.txt",
+			"FROM alpine:3.20 AS broken",
+			"RUN echo should-be-pruned && exit 99",
+		}, "\n") + "\n"
+		spec := map[string]any{
+			"source": map[string]any{"dockerfile": dockerfile},
+			"build":  map[string]any{"target": "wanted"},
+			"destination": map[string]any{
+				"repository": ctx.repo("target"),
+				"tags":       []string{"v1"},
+			},
+		}
+		ctx.applyBuild(name, spec, nil)
+		ctx.expectSucceeded(name)
+
+		if ctx.op.succeededJobTTL == "0s" {
+			By("verifying immediate Job deletion when --succeeded-job-ttl=0s")
+			ctx.waitJobAndPodsGone(name)
+		}
+	})
+
+	It("pulls back the pushed image as a base image and handles merged-/usr rootfs semantics", func() {
+		reuseName := ctx.name("reuse")
+		reuseDF := fmt.Sprintf(
+			"FROM %s\nRUN test \"$(id -u)\" = \"1000\" && test \"$(cat /app/hello)\" = \"imgbuild-e2e-ok\"\n",
+			ctx.fullRef("multistage", "latest"),
+		)
+		ctx.applyBuild(reuseName, ctx.inlineSpec("reuse", reuseDF, "v1"), nil)
+		ctx.expectSucceeded(reuseName)
+
+		mergedName := ctx.name("mergedusr")
+		mergedDF := strings.Join([]string{
+			"FROM alpine:3.20 AS src",
+			"RUN echo merged-content > /f",
+			"FROM debian:bookworm-slim",
+			"COPY --from=src /f /bin/merged-file",
+			`RUN test -L /bin && test "$(cat /usr/bin/merged-file)" = "merged-content" && echo run-content > /bin/run-file`,
+			`RUN test -f /usr/bin/run-file && test "$(cat /usr/bin/run-file)" = "run-content"`,
+		}, "\n") + "\n"
+		ctx.applyBuild(mergedName, ctx.inlineSpec("mergedusr", mergedDF, "v1"), nil)
+		ctx.expectSucceeded(mergedName)
+	})
+
+	It("builds from baseImage+script, preserves base USER, and hits remote layer cache on rebuild", func() {
+		coldName := ctx.name("cache-cold")
+		baseRef := ctx.fullRef("multistage", "v1")
+		script := "set -eu\ntest \"$(id -u)\" = \"0\"\necho script-ok > /etc/e2e-script\n"
+		coldSpec := map[string]any{
+			"source": map[string]any{
+				"baseImage": baseRef,
+				"script":    script,
+			},
+			"cache": map[string]any{"enabled": true},
+			"destination": map[string]any{
+				"repository": ctx.repo("base-cache"),
+				"tags":       []string{"v1"},
+			},
+		}
+		ctx.applyBuild(coldName, coldSpec, nil)
+		ctx.expectSucceeded(coldName)
+
+		warmName := ctx.name("cache-warm")
+		warmSpec := map[string]any{
+			"source": map[string]any{
+				"baseImage": baseRef,
+				"script":    script,
+			},
+			"cache": map[string]any{"enabled": true},
+			"destination": map[string]any{
+				"repository": ctx.repo("base-cache"),
+				"tags":       []string{"v2"},
+			},
+		}
+		ctx.applyBuild(warmName, warmSpec, map[string]string{"imgbuild.scclabs.dev/retain-job": "true"})
+		ctx.expectSucceeded(warmName)
+
+		By("confirming warm build achieved a zero-download stage cache hit")
+		buildLogs := ctx.getBuildContainerLogs(warmName, "build")
+		Expect(buildLogs).To(ContainSubstring("Stage cache hit"))
+		Expect(buildLogs).To(ContainSubstring("localLayers=0"))
+
+		By("confirming the cached output image preserved original USER 1000:1000 and script output")
+		verifyName := ctx.name("preserve-user")
+		verifyDF := fmt.Sprintf(
+			"FROM %s\nRUN test \"$(id -u)\" = \"1000\" && test \"$(cat /etc/e2e-script)\" = \"script-ok\"\n",
+			ctx.fullRef("base-cache", "v2"),
+		)
+		ctx.applyBuild(verifyName, ctx.inlineSpec("preserve-user", verifyDF, "v1"), nil)
+		ctx.expectSucceeded(verifyName)
+	})
+
+	It("falls back cleanly from repo-scoped JWT to pull/anonymous auth on same registry host in token-exchange mode", func() {
+		if ctx.op.pushAuthMode != "token-exchange" {
+			Skip("JWT scope fallback applies to --push-auth-mode=token-exchange")
+		}
+		name := ctx.name("jwt-fallback")
+		df := fmt.Sprintf(strings.Join([]string{
+			"FROM %s",
+			"USER root",
+			"ENV EXT_IMG=alpine:3.20",
+			"COPY --from=${EXT_IMG} /etc/alpine-release /tmp/alpine-release",
+			"RUN test -s /tmp/alpine-release",
+		}, "\n")+"\n", ctx.fullRef("multistage", "v1"))
+
+		spec := map[string]any{
+			"source": map[string]any{"dockerfile": df},
+			"cache":  map[string]any{"enabled": true},
+			"destination": map[string]any{
+				"repository": ctx.repo("jwt-fallback"),
+				"tags":       []string{"v1"},
+			},
+		}
+		ctx.applyBuild(name, spec, nil)
+		ctx.expectSucceeded(name)
+	})
+
+	It("imports an external image directly via source.image (copy mode)", func() {
+		name := ctx.name("copy-import")
+		spec := map[string]any{
+			"source": map[string]any{
+				"image": map[string]any{"ref": "alpine:3.20"},
+			},
+			"destination": map[string]any{
+				"repository": ctx.repo("imported-alpine"),
+				"tags":       []string{"3.20"},
+			},
+		}
+		ctx.applyBuild(name, spec, map[string]string{"imgbuild.scclabs.dev/retain-job": "true"})
+		st := ctx.expectSucceeded(name)
+		Expect(st.StageDurations).To(HaveKey("copy"))
+		ready := findCondition(st, "Ready")
+		Expect(ready).NotTo(BeNil())
+		Expect(ready.Message).To(Equal("image imported and pushed successfully"))
+
+		// Copy mode must use 0 initContainers and 1 copy container.
+		initCount := jsonpath(ctx.bns, "job", name, "{.spec.template.spec.initContainers[*].name}")
+		Expect(initCount).To(BeEmpty())
+		Expect(jsonpath(ctx.bns, "job", name, "{.spec.template.spec.containers[0].name}")).To(Equal("copy"))
+	})
+
+	It("builds from a Git repository and records the resolved commit SHA", func() {
+		name := ctx.name("git-src")
+		gitSrc := map[string]any{
+			"url":   gitURL,
+			"depth": 1,
+		}
+		if strings.TrimSpace(gitRevision) != "" {
+			gitSrc["revision"] = strings.TrimSpace(gitRevision)
+		}
+		src := map[string]any{"git": gitSrc}
+		if os.Getenv("E2E_GIT_USE_REPO_DOCKERFILE") != "true" {
+			src["dockerfile"] = "FROM alpine:3.20\nCOPY . /repo/\nRUN test -n \"$(ls -A /repo)\"\n"
+		}
+		spec := map[string]any{
+			"source": src,
+			"destination": map[string]any{
+				"repository": ctx.repo("git-src"),
+				"tags":       []string{"v1"},
+			},
+		}
+		ctx.applyBuild(name, spec, nil)
+		st := ctx.expectSucceeded(name)
+		Expect(st.Commit).To(MatchRegexp(commitRE.String()))
+		Expect(st.StageDurations).To(HaveKey("clone"))
+	})
+
+	It("builds from a SHA-256 verified HTTPS archive with stripComponents and validates ADD --checksum", func() {
+		name := ctx.name("archive-src")
+		df := fmt.Sprintf(strings.Join([]string{
+			"FROM alpine:3.20",
+			"COPY PKG-INFO /fetched-pkg-info",
+			"RUN test -s /fetched-pkg-info && grep -q '^Name: six$' /fetched-pkg-info",
+			"ADD --checksum=sha256:%s %s /opt/six.tar.gz",
+			"RUN test -s /opt/six.tar.gz",
+		}, "\n")+"\n", archiveSHA256, archiveURL)
+		spec := map[string]any{
+			"source": map[string]any{
+				"archive": map[string]any{
+					"url":             archiveURL,
+					"sha256":          archiveSHA256,
+					"stripComponents": 1,
+				},
+				"dockerfile": df,
+			},
+			"destination": map[string]any{
+				"repository": ctx.repo("archive-src"),
+				"tags":       []string{"v1"},
+			},
+		}
+		ctx.applyBuild(name, spec, nil)
+		st := ctx.expectSucceeded(name)
+		Expect(st.StageDurations).To(HaveKey("clone"))
+	})
+
+	It("mounts labeled build secrets only during RUN without leaking them into the final image", func() {
+		secName := ctx.name("bsec")
+		ctx.trackSecret(secName)
+		secManifest, err := json.Marshal(map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Secret",
+			"metadata": map[string]any{
+				"name":      secName,
+				"namespace": ctx.bns,
+				"labels": map[string]string{
+					"imgbuild.scclabs.dev/build-secret": "true",
+				},
+			},
+			"data": map[string]string{
+				"token": base64.StdEncoding.EncodeToString([]byte("super-secret-e2e-val")),
 			},
 		})
 		Expect(err).NotTo(HaveOccurred())
-		apply(string(spec))
-		expectSucceeded(ns, "git")
+		applyManifest(string(secManifest))
+
+		buildName := ctx.name("with-secret")
+		df := strings.Join([]string{
+			"FROM alpine:3.20",
+			`RUN --mount=type=secret,id=e2e_tok test "$(cat /run/secrets/e2e_tok)" = "super-secret-e2e-val" && echo secret-verified > /verified.txt`,
+		}, "\n") + "\n"
+		spec := map[string]any{
+			"source": map[string]any{"dockerfile": df},
+			"build": map[string]any{
+				"secrets": []map[string]string{
+					{"id": "e2e_tok", "secretName": secName, "key": "token"},
+				},
+			},
+			"destination": map[string]any{
+				"repository": ctx.repo("with-secret"),
+				"tags":       []string{"v1"},
+			},
+		}
+		ctx.applyBuild(buildName, spec, nil)
+		ctx.expectSucceeded(buildName)
+
+		By("confirming the mounted secret file does not exist in the pushed image")
+		checkName := ctx.name("secret-no-leak")
+		checkDF := fmt.Sprintf(
+			"FROM %s\nRUN test \"$(cat /verified.txt)\" = \"secret-verified\" && test ! -e /run/secrets/e2e_tok\n",
+			ctx.fullRef("with-secret", "v1"),
+		)
+		ctx.applyBuild(checkName, ctx.inlineSpec("secret-no-leak", checkDF, "v1"), nil)
+		ctx.expectSucceeded(checkName)
 	})
 
-	It("reports the failing container and keeps the failed Job", func() {
-		apply(imageBuild(ns, "fails", "FROM alpine:3.20\nRUN echo about-to-fail && exit 3\n"))
-		phase, msg := waitPhase(ns, "fails")
-		Expect(phase).To(Equal("Failed"))
-		Expect(msg).To(ContainSubstring("the build container exited with code"))
-		Expect(jsonpath(bns, "job", "fails", "{.metadata.name}")).To(Equal("fails"))
-	})
+	It("reclaims the ImageBuild CR, Job, and ephemeral auth Secrets immediately when ttlSecondsAfterFinished is 0", func() {
+		name := ctx.name("ttl-zero")
+		spec := ctx.inlineSpec("ttl-zero", "FROM scratch\nCOPY <<EOF /hi\nok\nEOF\n", "v1")
+		spec["ttlSecondsAfterFinished"] = 0
+		ctx.applyBuild(name, spec, nil)
 
-	It("blocks SSRF to the metadata service", func() {
-		apply(imageBuild(ns, "ssrf", "FROM alpine:3.20\nADD http://169.254.169.254/latest/meta-data/ /meta\n"))
-		phase, msg := waitPhase(ns, "ssrf")
-		Expect(phase).To(Equal("Failed"))
-		Expect(msg).To(ContainSubstring("blocked"))
-
-		apply(fmt.Sprintf(`{"apiVersion":"imgbuild.scclabs.dev/v1alpha1","kind":"ImageBuild",
-			"metadata":{"name":"ssrf-git","namespace":%q},
-			"spec":{"source":{"git":{"url":"https://localhost/repo.git"}},"destination":{"repository":"e2e/x","tags":["v1"]}}}`, ns))
-		phase, msg = waitPhase(ns, "ssrf-git")
-		Expect(phase).To(Equal("Failed"))
-		Expect(msg).To(ContainSubstring("not allowed"))
-	})
-
-	It("deletes the build namespace with its source namespace", func() {
-		mustKubectl("delete", "namespace", ns, "--wait=false")
+		By("waiting for automatic deletion of the ImageBuild CR after completion")
 		Eventually(func() string {
-			out, _ := kubectl("get", "namespace", bns, "--ignore-not-found", "-o", "jsonpath={.status.phase}")
+			out, _ := kubectl("-n", ctx.ns, "get", "imagebuild", name, "--ignore-not-found", "-o", "name")
 			return strings.TrimSpace(out)
-		}, 3*time.Minute, 2*time.Second).Should(BeElementOf("", "Terminating"))
+		}, buildTimeout, pollInterval).Should(BeEmpty(), "ImageBuild %s/%s with ttlSecondsAfterFinished=0 was not auto-deleted", ctx.ns, name)
+
+		ctx.waitJobAndPodsGone(name)
+		ctx.assertNoJobAuthSecretsFor(name)
 	})
 })
