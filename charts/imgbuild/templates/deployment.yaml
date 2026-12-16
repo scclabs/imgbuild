@@ -144,8 +144,8 @@ spec:
             - --allowed-base-image-prefix={{ . }}
             {{- end }}
             - --job-ttl={{ .Values.config.jobTTL }}
-            {{- if and .Values.config.succeededJobTTL (ne .Values.config.succeededJobTTL "0s") }}
-            - --succeeded-job-ttl={{ .Values.config.succeededJobTTL }}
+            {{- with .Values.config.succeededJobTTL }}
+            - --succeeded-job-ttl={{ . }}
             {{- end }}
             {{- if and .Values.config.completedBuildTTL (ne .Values.config.completedBuildTTL "0s") }}
             - --completed-build-ttl={{ .Values.config.completedBuildTTL }}
