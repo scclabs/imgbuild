@@ -29,9 +29,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/google/go-containerregistry/pkg/registry"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/google/go-containerregistry/pkg/v1/empty"
 )
 
 func TestFetchArchiveRejectsChainedRelativeSymlinkEscape(t *testing.T) {
@@ -204,5 +207,61 @@ func TestInlineHeredocCopyAndAddChecksumVerification(t *testing.T) {
 	}
 	if _, err := ex.Build(context.Background()); err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
 		t.Fatalf("expected ADD --checksum mismatch error, got %v", err)
+	}
+}
+
+func TestRegistryPullRetriesMirrorOnceWhenUpstreamFails(t *testing.T) {
+	inner := registry.New()
+	var mirrorManifestHits atomic.Int32
+	mirrorSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/manifests/") {
+			if mirrorManifestHits.Add(1) == 1 {
+				// Simulate transient Harbor proxy cache 404 on first check.
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+		}
+		inner.ServeHTTP(w, r)
+	}))
+	defer mirrorSrv.Close()
+
+	// Upstream always fails (simulating blocked upstream in air-gapped/proxy cluster).
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer upstreamSrv.Close()
+
+	mirrorHost := strings.TrimPrefix(mirrorSrv.URL, "http://")
+	upstreamHost := strings.TrimPrefix(upstreamSrv.URL, "http://")
+
+	seedClient, err := NewRegistryClient(RegistryOptions{
+		InsecureRegistries: []string{mirrorHost},
+		AllowLoopback:      true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := seedClient.Push(context.Background(), empty.Image, []string{mirrorHost + "/proxy/app:v1"}); err != nil {
+		t.Fatalf("seed mirror image: %v", err)
+	}
+	mirrorManifestHits.Store(0)
+
+	pullClient, err := NewRegistryClient(RegistryOptions{
+		InsecureRegistries: []string{mirrorHost, upstreamHost},
+		RegistryMirrors:    map[string]string{upstreamHost: mirrorHost + "/proxy"},
+		AllowLoopback:      true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, repo, err := pullClient.PullWithRepo(context.Background(), upstreamHost+"/app:v1")
+	if err != nil {
+		t.Fatalf("expected PullWithRepo to recover via mirror retry, got err=%v", err)
+	}
+	if img == nil || !strings.HasPrefix(repo, mirrorHost+"/proxy/") {
+		t.Fatalf("unexpected pull result: img=%v repo=%q", img != nil, repo)
+	}
+	if mirrorManifestHits.Load() < 2 {
+		t.Fatalf("expected mirror to be tried at least twice, got %d", mirrorManifestHits.Load())
 	}
 }

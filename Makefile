@@ -75,13 +75,15 @@ test: manifests generate fmt vet setup-envtest ## Run tests.
 	KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" go test $$(go list ./... | grep -v /e2e) -coverprofile cover.out
 
 # The e2e tests run against the cluster of the current kubeconfig context (or
-# E2E_KUBE_CONTEXT) where the operator is deployed with `make deploy`. The
-# operator must run with config.succeededJobTTL=0s (chart default is 5m).
-# Environment: E2E_REGISTRY_HOST, E2E_REGISTRY_USER and E2E_REGISTRY_PASSWORD
-# select the push registry and credentials (default user/password: e2e/e2e).
+# E2E_KUBE_CONTEXT) where the operator is deployed with `make deploy`.
+# The suite auto-detects build-namespace-secret vs token-exchange auth mode,
+# succeededJobTTL, concurrency limits, and NetworkPolicy configuration.
+# Environment: E2E_NAMESPACE (optional existing tenant namespace, e.g. for Harbor),
+# E2E_REGISTRY_HOST, E2E_REGISTRY_USER, E2E_REGISTRY_PASSWORD, E2E_GIT_URL,
+# E2E_GIT_REVISION, E2E_ARCHIVE_URL, E2E_ARCHIVE_SHA256, E2E_SKIP_RESTART.
 .PHONY: test-e2e
 test-e2e: ## Run the e2e build scenarios against a cluster with the operator deployed.
-	go test -tags=e2e ./test/e2e/ -v -ginkgo.v -timeout 60m
+	go test -tags=e2e ./test/e2e/ -v -ginkgo.v -count=1 -timeout 60m
 
 .PHONY: lint
 lint: golangci-lint ## Run golangci-lint linter
