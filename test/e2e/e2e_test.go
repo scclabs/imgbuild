@@ -125,10 +125,11 @@ var _ = Describe("imgbuild", Ordered, func() {
 		// The deletion assertion in the inline-build case expects successful
 		// Jobs to be removed at once. That is --succeeded-job-ttl=0s; the chart
 		// default is 5m, so fail here with a clear cause instead of a timeout.
-		if ttl := regexp.MustCompile(`--succeeded-job-ttl=([^",]+)`).FindStringSubmatch(args); ttl != nil {
-			Expect(ttl[1]).To(Equal("0s"),
-				"the operator must run with --succeeded-job-ttl=0s for this suite (deploy with config.succeededJobTTL=0s)")
-		}
+		ttl := regexp.MustCompile(`--succeeded-job-ttl=([^",]+)`).FindStringSubmatch(args)
+		Expect(ttl).NotTo(BeNil(),
+			"the operator must run with --succeeded-job-ttl=0s for this suite (deploy with config.succeededJobTTL=0s)")
+		Expect(ttl[1]).To(Equal("0s"),
+			"the operator must run with --succeeded-job-ttl=0s for this suite (deploy with config.succeededJobTTL=0s)")
 		mustKubectl("create", "namespace", ns)
 	})
 
