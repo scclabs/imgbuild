@@ -79,8 +79,12 @@ func (r *ImageBuildReconciler) observeBuild(ctx context.Context, b *v1.ImageBuil
 		b.Status.LayerCount = result.LayerCount
 		b.Status.Warnings = result.Warnings
 		b.Status.CompletionTime = job.Status.CompletionTime
+		readyMsg := "image built and pushed successfully"
+		if b.Spec.Source.Image != nil {
+			readyMsg = "image imported and pushed successfully"
+		}
 		setBuildCondition(&b.Status.Conditions, b.Generation, v1.ConditionReady,
-			metav1.ConditionTrue, "BuildSucceeded", "image built and pushed successfully")
+			metav1.ConditionTrue, "BuildSucceeded", readyMsg)
 		return ctrl.Result{}
 	}
 	if c := jobCondition(job, batchv1.JobFailed); c != nil {

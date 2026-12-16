@@ -246,6 +246,10 @@ func TestImageBuildExternalImageCopyAndStatusMetadata(t *testing.T) {
 		len(finalIB.Status.Warnings) != 1 || finalIB.Status.StageDurations["copy"] != "12s" {
 		t.Fatalf("unexpected final status: %+v", finalIB.Status)
 	}
+	ready := meta.FindStatusCondition(finalIB.Status.Conditions, v1.ConditionReady)
+	if ready == nil || ready.Message != "image imported and pushed successfully" {
+		t.Fatalf("expected copy Ready message to say imported, got %+v", ready)
+	}
 }
 
 func TestImageBuildCachePVCExistsCheck(t *testing.T) {
