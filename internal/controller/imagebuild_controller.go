@@ -626,10 +626,20 @@ func (r *ImageBuildReconciler) recordPhase(b *v1.ImageBuild) {
 	case v1.ImageBuildSucceeded:
 		r.Recorder.Eventf(b, nil, corev1.EventTypeNormal, "BuildSucceeded", "Build", "Pushed %s", b.Status.Digest)
 	case v1.ImageBuildFailed:
-		r.Recorder.Eventf(b, nil, corev1.EventTypeWarning, "BuildFailed", "Build", "%s", b.Status.Message)
+		r.Recorder.Eventf(b, nil, corev1.EventTypeWarning, failureEventReason(b), "Build", "%s", b.Status.Message)
 	case v1.ImageBuildRunning:
 		r.Recorder.Eventf(b, nil, corev1.EventTypeNormal, "BuildRunning", "Build", "The build pod is running")
 	}
+}
+
+// failureEventReason returns the reason for a failure Event. It reuses the Ready
+// condition reason (for example ValidationFailed or Timeout) so the Event and the
+// condition agree; it falls back to BuildFailed when no reason is recorded.
+func failureEventReason(b *v1.ImageBuild) string {
+	if c := meta.FindStatusCondition(b.Status.Conditions, v1.ConditionReady); c != nil && c.Reason != "" {
+		return c.Reason
+	}
+	return reasonBuildFailed
 }
 
 func failBuildWithReason(b *v1.ImageBuild, reason, msg string) {
