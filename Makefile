@@ -75,7 +75,8 @@ test: manifests generate fmt vet setup-envtest ## Run tests.
 	KUBEBUILDER_ASSETS="$(shell "$(ENVTEST)" use $(ENVTEST_K8S_VERSION) --bin-dir "$(LOCALBIN)" -p path)" go test $$(go list ./... | grep -v /e2e) -coverprofile cover.out
 
 # The e2e tests run against the cluster of the current kubeconfig context (or
-# E2E_KUBE_CONTEXT) where the operator is deployed with `make deploy`.
+# E2E_KUBE_CONTEXT) where the operator is deployed with `make deploy`. The
+# operator must run with config.succeededJobTTL=0s (chart default is 5m).
 # Environment: E2E_REGISTRY_HOST, E2E_REGISTRY_USER and E2E_REGISTRY_PASSWORD
 # select the push registry and credentials (default user/password: e2e/e2e).
 .PHONY: test-e2e
