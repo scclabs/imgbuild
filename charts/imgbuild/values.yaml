@@ -70,6 +70,9 @@ metrics:
   port: 8080
   # Optional TLS Secret (tls.crt / tls.key) in the release namespace when metrics.secure=true.
   tlsSecret: ""
+  # Rendered only when both metrics.enabled and serviceMonitor.enabled are true.
+  # When secure=true, the scraping ServiceAccount needs get on the /metrics nonResourceURL
+  # (not granted by this chart); see docs/deployment.md.
   serviceMonitor:
     enabled: false
     interval: 30s
