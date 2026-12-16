@@ -94,13 +94,15 @@ func (r *ImageBuildReconciler) collectBuildPullRepos(b *v1.ImageBuild) []string 
 		))
 	}
 	if df := imagebuild.EffectiveDockerfile(b.Spec.Source); df != "" {
-		add(ocitoken.ExtractAllowedBaseReposWithMirrors(
-			r.Config.Registry, tenantPrefix, publicPrefix, df, buildArgs, r.Config.RegistryMirrors,
+		add(ocitoken.ExtractAllowedBaseReposForPlatform(
+			r.Config.Registry, tenantPrefix, publicPrefix, string(b.Spec.Platform), df, buildArgs, r.Config.RegistryMirrors,
 		))
 	}
 	if b.Spec.Cache != nil && b.Spec.Cache.Enabled {
 		add([]string{r.Config.TargetRepositoryPath(b.Namespace, b.Spec.Destination)})
-		add(ocitoken.FilterAllowedRepos(r.Config.Registry, tenantPrefix, publicPrefix, b.Spec.Cache.ExtraSources))
+		add(ocitoken.FilterAllowedReposWithMirrors(
+			r.Config.Registry, tenantPrefix, publicPrefix, b.Spec.Cache.ExtraSources, r.Config.RegistryMirrors,
+		))
 	}
 	slices.Sort(repos)
 	return repos
@@ -215,13 +217,27 @@ func (r *ImageBuildReconciler) upsertEphemeralAuthSecret(
 	}
 	err := r.Create(ctx, sec)
 	if apierrors.IsAlreadyExists(err) {
-		// Replace an orphaned ephemeral Secret left by an earlier interrupted reconcile.
-		if derr := client.IgnoreNotFound(r.Delete(ctx, &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: bns},
-		})); derr != nil {
-			return derr
+		// Patch in place rather than Delete+Create so concurrent kubelet volume
+		// mounts on a starting pod never observe a transiently deleted Secret.
+		patchBytes, merr := json.Marshal(map[string]any{
+			patchKeyMetadata: map[string]any{
+				patchKeyLabels: sec.Labels,
+			},
+			"data": map[string][]byte{
+				corev1.DockerConfigJsonKey: dockerCfg,
+			},
+		})
+		if merr != nil {
+			return merr
 		}
-		return r.Create(ctx, sec)
+		target := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: bns,
+				Labels:    sec.Labels,
+			},
+		}
+		return r.Patch(ctx, target, client.RawPatch(types.MergePatchType, patchBytes))
 	}
 	return err
 }

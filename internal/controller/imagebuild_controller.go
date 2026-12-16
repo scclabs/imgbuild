@@ -93,14 +93,15 @@ type ImageBuildReconciler struct {
 	ShardTotal int
 
 	// concurrencyMu guards O(1) active/pending/queued build accounting and wakeup queue.
-	concurrencyMu sync.Mutex
-	activeBuilds  map[string]string
-	activeByNS    map[string]int
-	pendingBuilds map[string]struct{}
-	queuedSet     map[types.NamespacedName]struct{}
-	queuedOrder   []types.NamespacedName
-	wakeCh        chan event.GenericEvent
-	activeSeeded  bool
+	concurrencyMu      sync.Mutex
+	activeBuilds       map[string]string
+	activeByNS         map[string]int
+	pendingBuilds      map[string]struct{}
+	queuedSet          map[types.NamespacedName]struct{}
+	queuedOrder        []types.NamespacedName
+	releasedBeforeSeed map[string]struct{}
+	wakeCh             chan event.GenericEvent
+	activeSeeded       bool
 }
 
 // +kubebuilder:rbac:groups=imgbuild.scclabs.dev,resources=imagebuilds,verbs=get;list;watch;patch;delete
@@ -118,6 +119,9 @@ func (r *ImageBuildReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	log := logf.FromContext(ctx)
 	b := &v1.ImageBuild{}
 	if err := r.Get(ctx, req.NamespacedName, b); err != nil {
+		if apierrors.IsNotFound(err) && !naming.IsProtectedNamespace(req.Namespace, r.OperatorNamespace) {
+			r.releaseConcurrencySlot(naming.BuildNamespace(req.Namespace), req.Name)
+		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if naming.IsProtectedNamespace(b.Namespace, r.OperatorNamespace) {
@@ -178,11 +182,19 @@ func (r *ImageBuildReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if err != nil {
 		return res, err
 	}
+	if !isTerminalPhase(origStatus.Phase) && isTerminalPhase(b.Status.Phase) {
+		r.releaseConcurrencySlot(bns, b.Name)
+		// Remove ephemeral per-Job Bearer token Secrets BEFORE patching terminal status
+		// so transient deletion errors retry cleanly without leaking Secrets.
+		if err := r.deleteBuildJobAuthSecrets(ctx, b.Name, bns); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
 	if err := r.patchStatusAndRecord(ctx, b, origStatus); err != nil {
 		return ctrl.Result{}, err
 	}
 	if isTerminalPhase(b.Status.Phase) {
-		termRes, termErr := r.reconcileTerminal(ctx, b, bns, true)
+		termRes, termErr := r.reconcileTerminal(ctx, b, bns, false)
 		if termErr != nil {
 			return termRes, termErr
 		}
@@ -223,7 +235,7 @@ func (r *ImageBuildReconciler) validateBuildStatic(b *v1.ImageBuild) (reason, ms
 	if err := r.Config.Validate(); err != nil {
 		return "InvalidConfig", err.Error()
 	}
-	if err := imagebuild.ValidateWithConfig(b.Name, b.Spec, r.Config); err != nil {
+	if err := imagebuild.ValidateInNamespace(b.Namespace, b.Name, b.Spec, r.Config); err != nil {
 		return "ValidationFailed", err.Error()
 	}
 	return "", ""
@@ -265,12 +277,15 @@ func (r *ImageBuildReconciler) reconcileTerminal(ctx context.Context, b *v1.Imag
 func (r *ImageBuildReconciler) collectCompletedCR(ctx context.Context, b *v1.ImageBuild) (ctrl.Result, error) {
 	var ttl time.Duration
 	if b.Spec.TTLSecondsAfterFinished != nil {
+		if *b.Spec.TTLSecondsAfterFinished < 0 {
+			return ctrl.Result{}, nil
+		}
 		ttl = time.Duration(*b.Spec.TTLSecondsAfterFinished) * time.Second
 	} else {
+		if r.Config.CompletedBuildTTL <= 0 {
+			return ctrl.Result{}, nil
+		}
 		ttl = r.Config.CompletedBuildTTL
-	}
-	if ttl <= 0 {
-		return ctrl.Result{}, nil
 	}
 	ref := b.CreationTimestamp.Time
 	if b.Status.CompletionTime != nil && !b.Status.CompletionTime.IsZero() {
@@ -279,9 +294,10 @@ func (r *ImageBuildReconciler) collectCompletedCR(ctx context.Context, b *v1.Ima
 	if ref.IsZero() {
 		return ctrl.Result{}, nil
 	}
-	remain := time.Until(ref.Add(ttl))
-	if remain > 0 {
-		return ctrl.Result{RequeueAfter: remain}, nil
+	if ttl > 0 {
+		if remain := time.Until(ref.Add(ttl)); remain > 0 {
+			return ctrl.Result{RequeueAfter: remain}, nil
+		}
 	}
 	return ctrl.Result{}, client.IgnoreNotFound(r.Delete(ctx, b))
 }
@@ -400,9 +416,14 @@ func (r *ImageBuildReconciler) prepareBuildPrerequisites(
 		return "", nil, &res, nil
 	}
 	releaseOnReturn := true
+	keepPendingOnRelease := false
 	defer func() {
 		if releaseOnReturn {
-			r.releaseConcurrencySlot(bns, b.Name)
+			if keepPendingOnRelease {
+				r.releaseSlotKeepPending(bns, b.Name)
+			} else {
+				r.releaseConcurrencySlot(bns, b.Name)
+			}
 		}
 	}()
 
@@ -424,6 +445,7 @@ func (r *ImageBuildReconciler) prepareBuildPrerequisites(
 			setBuildCondition(&b.Status.Conditions, b.Generation, v1.ConditionCredentialsReady,
 				metav1.ConditionFalse, "MissingPushSecret", msg)
 			r.setBuildPending(bns, b.Name, true)
+			keepPendingOnRelease = true
 			res := waitBuild(b, msg)
 			return "", nil, &res, nil
 		}
@@ -442,6 +464,7 @@ func (r *ImageBuildReconciler) prepareBuildPrerequisites(
 			setBuildCondition(&b.Status.Conditions, b.Generation, v1.ConditionCredentialsReady,
 				metav1.ConditionFalse, "MissingSourceSecret", waitMsg)
 			r.setBuildPending(bns, b.Name, true)
+			keepPendingOnRelease = true
 			res := waitBuild(b, waitMsg)
 			return "", nil, &res, nil
 		}
@@ -460,6 +483,7 @@ func (r *ImageBuildReconciler) prepareBuildPrerequisites(
 			setBuildCondition(&b.Status.Conditions, b.Generation, v1.ConditionCredentialsReady,
 				metav1.ConditionFalse, "MissingBuildSecret", waitMsg)
 			r.setBuildPending(bns, b.Name, true)
+			keepPendingOnRelease = true
 			res := waitBuild(b, waitMsg)
 			return "", nil, &res, nil
 		}
@@ -499,7 +523,12 @@ func (r *ImageBuildReconciler) startBuild(ctx context.Context, b *v1.ImageBuild,
 			return ctrl.Result{}, err
 		}
 		if waitRes != nil {
-			r.releaseConcurrencySlot(bns, b.Name)
+			if b.Status.Phase == v1.ImageBuildPending {
+				r.setBuildPending(bns, b.Name, true)
+				r.releaseSlotKeepPending(bns, b.Name)
+			} else {
+				r.releaseConcurrencySlot(bns, b.Name)
+			}
 			return *waitRes, nil
 		}
 		pushName = ephPush
@@ -529,7 +558,12 @@ func (r *ImageBuildReconciler) startBuild(ctx context.Context, b *v1.ImageBuild,
 			r.releaseConcurrencySlot(bns, b.Name)
 			return ctrl.Result{}, err
 		}
-		_ = r.Get(ctx, types.NamespacedName{Namespace: bns, Name: job.Name}, job)
+		jobKey := types.NamespacedName{Namespace: bns, Name: job.Name}
+		if gerr := r.Get(ctx, jobKey, job); gerr != nil || job.UID == "" {
+			if r.APIReader != nil {
+				_ = r.APIReader.Get(ctx, jobKey, job)
+			}
+		}
 	}
 	if ephPush != "" || ephPull != "" {
 		if oerr := r.attachJobOwnerRef(ctx, b, bns, job, ephPush, ephPull); oerr != nil {
@@ -561,8 +595,17 @@ func ensureManagedBuildNamespace(ctx context.Context, c client.Client, netpol *N
 	switch {
 	case apierrors.IsNotFound(err):
 		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: bns, Labels: managedLabels}}
-		if err := c.Create(ctx, ns); err != nil && !apierrors.IsAlreadyExists(err) {
-			return err
+		if cerr := c.Create(ctx, ns); cerr != nil {
+			if !apierrors.IsAlreadyExists(cerr) {
+				return cerr
+			}
+			// Namespace was just created before the informer synced; ensure restricted PSS is enforced immediately.
+			patch := client.RawPatch(types.MergePatchType, labelsPatch(map[string]string{
+				podSecurityEnforce: imagebuild.PodSecurityLevel,
+			}))
+			if perr := c.Patch(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: bns}}, patch); perr != nil {
+				return perr
+			}
 		}
 	case err != nil:
 		return err
@@ -645,6 +688,10 @@ func failureEventReason(b *v1.ImageBuild) string {
 func failBuildWithReason(b *v1.ImageBuild, reason, msg string) {
 	b.Status.Phase = v1.ImageBuildFailed
 	b.Status.Message = msg
+	if b.Status.CompletionTime == nil || b.Status.CompletionTime.IsZero() {
+		now := metav1.Now()
+		b.Status.CompletionTime = &now
+	}
 	setBuildCondition(&b.Status.Conditions, b.Generation, v1.ConditionReady, metav1.ConditionFalse, reason, msg)
 }
 

@@ -17,6 +17,7 @@ limitations under the License.
 package executor
 
 import (
+	"compress/bzip2"
 	"fmt"
 	"io"
 	"io/fs"
@@ -217,7 +218,13 @@ func isTarArchiveReader(f io.ReadSeeker) bool {
 		return looksLikeTarHeader(tarHead[:tn])
 	}
 	if len(header) >= 3 && string(header[:3]) == "BZh" {
-		return true
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return false
+		}
+		bz := bzip2.NewReader(f)
+		tarHead := make([]byte, 512)
+		tn, _ := io.ReadFull(bz, tarHead)
+		return looksLikeTarHeader(tarHead[:tn])
 	}
 	return looksLikeTarHeader(header)
 }

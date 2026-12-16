@@ -452,4 +452,40 @@ func TestHardenedValidationAndEphemeralPullPrecedence(t *testing.T) {
 	}); err == nil {
 		t.Fatal("expected error when <ns>-build exceeds 63 chars")
 	}
+
+	// 7. Source credentialsSecretRef must reject push Secret names, and host:port prefixes + traversal checks work.
+	if err := ValidateInNamespace("team-a", "git-push-sec", v1.ImageBuildSpec{
+		Source: v1.ImageBuildSource{
+			Git: &v1.GitSource{URL: "https://git.example.com/org/repo.git", CredentialsSecretRef: "imgbuild-registry"},
+		},
+		Destination: v1.ImageBuildDestination{Repository: "app", Tags: []v1.ImageBuildTag{"v1"}},
+	}, Config{Registry: "registry.example.com:7443"}); err == nil {
+		t.Fatal("expected git.credentialsSecretRef referencing push Secret to be rejected")
+	}
+	portCfg := Config{
+		Registry:                 "registry.example.com:7443",
+		AllowedBaseImagePrefixes: []string{"registry.example.com:7443/public/"},
+	}
+	if err := ValidateInNamespace("team-a", "port-base-ok", v1.ImageBuildSpec{
+		Source: v1.ImageBuildSource{
+			BaseImage: "registry.example.com:7443/public/ubuntu:24.04",
+			Script:    "echo ok",
+		},
+		Destination: v1.ImageBuildDestination{Repository: "app", Tags: []v1.ImageBuildTag{"v1"}},
+		Cache: &v1.ImageBuildCache{
+			Enabled:      true,
+			ExtraSources: []string{"registry.example.com:7443/team-a/app:cache"},
+		},
+	}, portCfg); err != nil {
+		t.Fatalf("expected host:port allowed prefix and tenant extraSource to succeed: %v", err)
+	}
+	if err := ValidateInNamespace("team-a", "dot-traversal-deny", v1.ImageBuildSpec{
+		Source: v1.ImageBuildSource{
+			BaseImage: "registry.example.com:7443/public/../team-b/secret:v1",
+			Script:    "echo nope",
+		},
+		Destination: v1.ImageBuildDestination{Repository: "app", Tags: []v1.ImageBuildTag{"v1"}},
+	}, portCfg); err == nil {
+		t.Fatal("expected .. traversal in baseImage to be rejected")
+	}
 }

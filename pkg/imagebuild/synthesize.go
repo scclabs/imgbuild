@@ -121,8 +121,13 @@ func CleanPath(p string) (string, error) {
 // container. An inline Dockerfile or synthesized baseImage+script wins over
 // the one in the repository/archive, and without a repo/archive the context is empty.
 func layout(src v1.ImageBuildSource) (contextDir, dockerfilePath string, err error) {
+	if src.Dockerfile != "" && (strings.TrimSpace(src.BaseImage) != "" ||
+		strings.TrimSpace(src.Script) != "" || hasAnyPackages(src.Packages) || strings.TrimSpace(src.Shell) != "") {
+		return "", "", fmt.Errorf("source.dockerfile cannot be combined with baseImage, script, packages, or shell")
+	}
 	if base := strings.TrimSpace(src.BaseImage); base != "" {
-		if hasControlOrSpace(base) || strings.HasPrefix(base, "-") || strings.ContainsAny(base, `"'#$\`) {
+		if hasControlOrSpace(base) || strings.HasPrefix(base, "-") || strings.ContainsAny(base, `"'#$\`) ||
+			hasInvalidImageRefPath(base) {
 			return "", "", fmt.Errorf("baseImage %q contains invalid characters", src.BaseImage)
 		}
 		if strings.TrimSpace(src.Script) == "" && !hasAnyPackages(src.Packages) {

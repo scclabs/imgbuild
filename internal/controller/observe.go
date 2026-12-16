@@ -65,7 +65,6 @@ func (r *ImageBuildReconciler) observeBuild(ctx context.Context, b *v1.ImageBuil
 			if t != nil && t.ExitCode == 0 {
 				result = imagebuild.ParseTerminationResult(t.Message)
 			}
-			observePodStageMetrics(pod)
 			if durs := extractStageDurations(pod); len(durs) > 0 {
 				b.Status.StageDurations = durs
 			}
@@ -78,7 +77,7 @@ func (r *ImageBuildReconciler) observeBuild(ctx context.Context, b *v1.ImageBuil
 		b.Status.SizeBytes = result.SizeBytes
 		b.Status.LayerCount = result.LayerCount
 		b.Status.Warnings = result.Warnings
-		b.Status.CompletionTime = job.Status.CompletionTime
+		b.Status.CompletionTime = resolveJobCompletionTime(job, c)
 		readyMsg := "image built and pushed successfully"
 		if b.Spec.Source.Image != nil {
 			readyMsg = "image imported and pushed successfully"
@@ -94,7 +93,6 @@ func (r *ImageBuildReconciler) observeBuild(ctx context.Context, b *v1.ImageBuil
 		}
 		reason := reasonBuildFailed
 		if pod != nil {
-			observePodStageMetrics(pod)
 			if durs := extractStageDurations(pod); len(durs) > 0 {
 				b.Status.StageDurations = durs
 			}
@@ -107,8 +105,8 @@ func (r *ImageBuildReconciler) observeBuild(ctx context.Context, b *v1.ImageBuil
 			reason = "Timeout"
 		}
 		msg = withoutExitStatusNote(msg, pod)
+		b.Status.CompletionTime = resolveJobCompletionTime(job, c)
 		failBuildWithReason(b, reason, truncate(msg, maxMessageBytes))
-		b.Status.CompletionTime = job.Status.CompletionTime
 		return ctrl.Result{}
 	}
 	if job.Status.Active > 0 {
@@ -165,21 +163,6 @@ func extractCloneCommit(pod *corev1.Pod) string {
 	return ""
 }
 
-func observePodStageMetrics(pod *corev1.Pod) {
-	if pod == nil {
-		return
-	}
-	for _, s := range allStatuses(pod) {
-		t := s.State.Terminated
-		if t == nil || t.StartedAt.IsZero() || t.FinishedAt.IsZero() {
-			continue
-		}
-		if dur := t.FinishedAt.Sub(t.StartedAt.Time); dur > 0 {
-			metrics.ObserveStageDuration(s.Name, dur)
-		}
-	}
-}
-
 func extractStageDurations(pod *corev1.Pod) map[string]string {
 	if pod == nil {
 		return nil
@@ -200,7 +183,25 @@ func extractStageDurations(pod *corev1.Pod) map[string]string {
 	return out
 }
 
+func resolveJobCompletionTime(job *batchv1.Job, cond *batchv1.JobCondition) *metav1.Time {
+	if job != nil && job.Status.CompletionTime != nil && !job.Status.CompletionTime.IsZero() {
+		t := *job.Status.CompletionTime
+		return &t
+	}
+	if cond != nil && !cond.LastTransitionTime.IsZero() {
+		t := cond.LastTransitionTime
+		return &t
+	}
+	now := metav1.Now()
+	return &now
+}
+
 func (r *ImageBuildReconciler) recordTerminalMetrics(b *v1.ImageBuild) {
+	for stage, rawDur := range b.Status.StageDurations {
+		if dur, err := time.ParseDuration(rawDur); err == nil && dur > 0 {
+			metrics.ObserveStageDuration(stage, dur)
+		}
+	}
 	reason := "Completed"
 	if c := meta.FindStatusCondition(b.Status.Conditions, v1.ConditionReady); c != nil && c.Reason != "" {
 		reason = c.Reason
@@ -209,7 +210,11 @@ func (r *ImageBuildReconciler) recordTerminalMetrics(b *v1.ImageBuild) {
 	if b.Status.StartTime != nil && b.Status.CompletionTime != nil {
 		dur = b.Status.CompletionTime.Sub(b.Status.StartTime.Time)
 	} else if !b.CreationTimestamp.IsZero() {
-		dur = time.Since(b.CreationTimestamp.Time)
+		end := time.Now()
+		if b.Status.CompletionTime != nil && !b.Status.CompletionTime.IsZero() {
+			end = b.Status.CompletionTime.Time
+		}
+		dur = end.Sub(b.CreationTimestamp.Time)
 	}
 	metrics.ObserveBuildCompleted(string(b.Status.Phase), reason, dur)
 }

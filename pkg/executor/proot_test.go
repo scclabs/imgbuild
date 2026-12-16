@@ -230,4 +230,47 @@ func TestIsSeccompErrorDoesNotMatchNormalFailure(t *testing.T) {
 	if !IsSeccompError(normalErr, "proot error: ptrace(TRACEME): Operation not permitted") {
 		t.Errorf("expected proot ptrace error to be classified as seccomp error")
 	}
+	if IsSeccompError(normalErr, "checking kernel seccomp support... failed") {
+		t.Errorf("user output mentioning 'seccomp' without proot prefix must not trigger retry")
+	}
+}
+
+func TestBuildChildEnvBlocksHostDynamicLinkerAndPRootInjection(t *testing.T) {
+	childEnv := BuildChildEnv(
+		[]string{
+			"LD_PRELOAD=/evil.so",
+			"LD_AUDIT=/evil_audit.so",
+			"LD_LIBRARY_PATH=/usr/local/nvidia/lib64",
+			"PROOT_LOADER=/evil_loader",
+			"PROOT_TMP_DIR=/evil_tmp",
+			"GCONV_PATH=/evil_gconv",
+		},
+		map[string]string{
+			"LD_DEBUG": "all",
+		},
+		"/root",
+		false,
+	)
+	for _, kv := range childEnv {
+		k, v, _ := strings.Cut(kv, "=")
+		switch k {
+		case "LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH", "LD_DEBUG", "PROOT_LOADER", "GCONV_PATH":
+			t.Fatalf("unsafe variable %q leaked into host proot process env: %v", k, childEnv)
+		case "PROOT_TMP_DIR":
+			if v == "/evil_tmp" {
+				t.Fatalf("user-supplied PROOT_TMP_DIR=/evil_tmp overrode trusted host temp dir: %v", childEnv)
+			}
+		}
+	}
+
+	args := BuildPRootArgs(PRootExecSpec{
+		Rootfs:    "/work/rootfs",
+		WorkDir:   "/",
+		Command:   []string{"/bin/sh", "-c", "true"},
+		ExtraEnv:  []string{"LD_PRELOAD=/skip.so"},
+		NoSeccomp: false,
+	})
+	if slices.Contains(args, "LD_PRELOAD=/skip.so") {
+		t.Fatalf("LD_PRELOAD must not be injected via ExtraEnv: %v", args)
+	}
 }

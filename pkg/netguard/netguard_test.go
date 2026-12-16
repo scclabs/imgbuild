@@ -257,3 +257,26 @@ func TestReadLimitedAndSanitizeSourceURL(t *testing.T) {
 		t.Fatalf("SanitizeSourceURL = %q", got)
 	}
 }
+
+func TestProxyAllowlistAppliesOnlyToExactHostPort(t *testing.T) {
+	p := &Policy{
+		HTTPProxy:  "http://10.0.0.50:8080",
+		HTTPSProxy: "https://10.0.0.50:8443",
+		NoProxy:    "10.0.0.50",
+	}
+	tr := p.Transport(false)
+	// Non-proxy admin port on the same private IP must be blocked even when NO_PROXY matches the host.
+	if _, err := tr.DialContext(context.Background(), "tcp", "10.0.0.50:9090"); !errors.Is(err, ErrBlocked) {
+		t.Fatalf("DialContext to non-proxy port on proxy host = %v, want ErrBlocked", err)
+	}
+	// Exact configured proxy endpoints are permitted while other ports on the same host are denied.
+	epPolicy := &Policy{
+		allowedEndpoints: map[string]bool{"10.0.0.50:8080": true, "10.0.0.50:8443": true},
+	}
+	if err := epPolicy.checkIPForEndpoint("10.0.0.50", "8080", netip.MustParseAddr("10.0.0.50")); err != nil {
+		t.Fatalf("expected configured proxy endpoint 10.0.0.50:8080 to be allowed: %v", err)
+	}
+	if err := epPolicy.checkIPForEndpoint("10.0.0.50", "9090", netip.MustParseAddr("10.0.0.50")); !errors.Is(err, ErrBlocked) {
+		t.Fatalf("expected non-proxy port 10.0.0.50:9090 to be blocked, got %v", err)
+	}
+}

@@ -17,7 +17,6 @@ limitations under the License.
 package executor
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -29,7 +28,6 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -134,8 +132,21 @@ func resolveCloneTarget(ctx context.Context, o CloneOptions) (*cloneTarget, erro
 	return resolveHTTPSURL(ctx, o.URL, o.policy())
 }
 
+func hasURLControlOrSpace(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] <= 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 func resolveHTTPSURL(ctx context.Context, rawURL string, policy *netguard.Policy) (*cloneTarget, error) {
-	u, err := url.Parse(strings.TrimSpace(rawURL))
+	trimmed := strings.TrimSpace(rawURL)
+	if hasURLControlOrSpace(trimmed) {
+		return nil, fmt.Errorf("git url must not contain whitespace or control characters")
+	}
+	u, err := url.Parse(trimmed)
 	if err != nil {
 		return nil, fmt.Errorf("parse git url: %w", err)
 	}
@@ -145,16 +156,17 @@ func resolveHTTPSURL(ctx context.Context, rawURL string, policy *netguard.Policy
 	if u.User != nil {
 		return nil, fmt.Errorf("git url must not contain credentials")
 	}
+	safeURL := netguard.SanitizeSourceURL(u.String())
 	host := u.Hostname()
 	if host == "" {
-		return nil, fmt.Errorf("git url %q has no host", rawURL)
+		return nil, fmt.Errorf("git url %q has no host", safeURL)
 	}
 	port := u.Port()
 	if port == "" {
 		port = "443"
 	}
 	if err := policy.CheckHost(host); err != nil {
-		return nil, fmt.Errorf("git url %q is not reachable under the network policy: %w", rawURL, err)
+		return nil, fmt.Errorf("git url %q is not reachable under the network policy: %w", safeURL, err)
 	}
 	if proxyURL, useProxy, perr := resolveProxyForURL(ctx, policy, u); perr != nil {
 		return nil, perr
@@ -163,7 +175,7 @@ func resolveHTTPSURL(ctx context.Context, rawURL string, policy *netguard.Policy
 	}
 	ip, err := policy.Resolve(ctx, host)
 	if err != nil {
-		return nil, fmt.Errorf("git url %q is not reachable under the network policy: %w", rawURL, err)
+		return nil, fmt.Errorf("git url %q is not reachable under the network policy: %w", safeURL, err)
 	}
 	return &cloneTarget{url: u, host: host, port: port, ip: ip}, nil
 }
@@ -576,14 +588,24 @@ func checkoutSubmodules(
 	if depth > maxSubmoduleDepth {
 		return fmt.Errorf("submodule nesting exceeds maximum depth (%d)", maxSubmoduleDepth)
 	}
-	gitmodulesPath := filepath.Join(repoDir, ".gitmodules")
-	if _, err := os.Stat(gitmodulesPath); os.IsNotExist(err) {
+	root, rerr := os.OpenRoot(repoDir)
+	if rerr != nil {
+		return fmt.Errorf("open submodule root %q: %w", repoDir, rerr)
+	}
+	defer func() { _ = root.Close() }()
+
+	gmInfo, err := root.Lstat(".gitmodules")
+	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	} else if err != nil {
 		return fmt.Errorf("stat .gitmodules: %w", err)
 	}
+	if !gmInfo.Mode().IsRegular() {
+		return fmt.Errorf(".gitmodules must be a regular file")
+	}
+	gitmodulesPath := filepath.Join(repoDir, ".gitmodules")
 
-	// Use git config to parse .gitmodules accurately (handles quoting, continuations, etc.).
+	// Use git config --null to parse .gitmodules accurately even when submodule names contain spaces.
 	urlsOut, err := gitConfigRegexp(ctx, gitBin, gitmodulesPath, env, `^submodule\..*\.url$`)
 	if err != nil {
 		return err
@@ -591,14 +613,44 @@ func checkoutSubmodules(
 	if len(urlsOut) == 0 {
 		return nil
 	}
+	pathsOut, err := gitConfigRegexp(ctx, gitBin, gitmodulesPath, env, `^submodule\..*\.path$`)
+	if err != nil {
+		return err
+	}
+
+	// Validate every submodule path BEFORE running `git submodule update --init` so
+	// git never writes through a parent symlink or outside repoDir.
+	cleanPaths := make([]string, 0, len(pathsOut))
+	for _, subPath := range pathsOut {
+		cleanSub, ok, cerr := cleanArchiveRelPath(subPath, 0)
+		if cerr != nil {
+			return fmt.Errorf("submodule path %q rejected: %w", subPath, cerr)
+		}
+		if !ok {
+			continue
+		}
+		if err := ensureNoParentSymlinkInRoot(root, cleanSub); err != nil {
+			return fmt.Errorf("submodule path %q rejected: %w", subPath, err)
+		}
+		if info, lerr := root.Lstat(filepath.FromSlash(cleanSub)); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("submodule path %q must not be a symlink", subPath)
+		}
+		childDir := filepath.Join(repoDir, filepath.FromSlash(cleanSub))
+		if !isWithinRoot(repoDir, childDir) {
+			return fmt.Errorf("submodule path %q escapes repository root", subPath)
+		}
+		cleanPaths = append(cleanPaths, cleanSub)
+	}
 
 	policy := o.policy()
 	var extraCfg []string
 	for _, subURL := range urlsOut {
 		subTarget, rerr := resolveHTTPSURL(ctx, subURL, policy)
 		if rerr != nil {
-			return fmt.Errorf("submodule url %q rejected: %w", subURL, rerr)
+			return fmt.Errorf("submodule url %q rejected: %w", netguard.SanitizeSourceURL(subURL), rerr)
 		}
+		origin := subTarget.url.Scheme + "://" + subTarget.url.Host
+		extraCfg = append(extraCfg, "-c", "http."+origin+".proxy="+subTarget.proxyURL)
 		if subTarget.proxyURL == "" && subTarget.ip.IsValid() {
 			extraCfg = append(extraCfg, "-c", "http.curloptResolve="+subTarget.curlResolve())
 		}
@@ -618,32 +670,14 @@ func checkoutSubmodules(
 		return err
 	}
 
-	pathsOut, err := gitConfigRegexp(ctx, gitBin, gitmodulesPath, env, `^submodule\..*\.path$`)
-	if err != nil {
-		return err
-	}
-	root, rerr := os.OpenRoot(repoDir)
-	if rerr != nil {
-		return fmt.Errorf("open submodule root %q: %w", repoDir, rerr)
-	}
-	defer func() { _ = root.Close() }()
-
-	for _, subPath := range pathsOut {
-		cleanSub := path.Clean("/" + strings.ReplaceAll(subPath, "\\", "/"))
-		cleanSub = strings.TrimPrefix(cleanSub, "/")
-		if cleanSub == "" || cleanSub == "." {
-			continue
-		}
+	for _, cleanSub := range cleanPaths {
 		if err := ensureNoParentSymlinkInRoot(root, cleanSub); err != nil {
-			return fmt.Errorf("submodule path %q rejected: %w", subPath, err)
+			return fmt.Errorf("submodule path %q rejected: %w", cleanSub, err)
 		}
 		if info, lerr := root.Lstat(filepath.FromSlash(cleanSub)); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("submodule path %q must not be a symlink", subPath)
+			return fmt.Errorf("submodule path %q must not be a symlink", cleanSub)
 		}
 		childDir := filepath.Join(repoDir, filepath.FromSlash(cleanSub))
-		if !isWithinRoot(repoDir, childDir) {
-			return fmt.Errorf("submodule path %q escapes repository root", subPath)
-		}
 		if err := checkoutSubmodules(ctx, gitBin, o, env, childDir, depth+1, run); err != nil {
 			return err
 		}
@@ -652,7 +686,7 @@ func checkoutSubmodules(
 }
 
 func gitConfigRegexp(ctx context.Context, gitBin, file string, env []string, pattern string) ([]string, error) {
-	cmd := exec.CommandContext(ctx, gitBin, "config", "--file", file, "--get-regexp", pattern)
+	cmd := exec.CommandContext(ctx, gitBin, "config", "--file", file, "--null", "--get-regexp", pattern)
 	cmd.Env = env
 	out, err := cmd.Output()
 	if err != nil {
@@ -663,21 +697,20 @@ func gitConfigRegexp(ctx context.Context, gitBin, file string, env []string, pat
 		return nil, fmt.Errorf("parse .gitmodules (%s): %w", pattern, err)
 	}
 	var vals []string
-	scanner := bufio.NewScanner(bytes.NewReader(out))
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
+	for rec := range bytes.SplitSeq(out, []byte{0}) {
+		if len(rec) == 0 {
 			continue
 		}
-		_, val, ok := strings.Cut(line, " ")
+		// With --null, git config --get-regexp emits "<key>\n<value>\x00".
+		_, valBytes, ok := bytes.Cut(rec, []byte{'\n'})
 		if !ok {
 			continue
 		}
-		if v := strings.TrimSpace(val); v != "" {
+		if v := strings.TrimSpace(string(valBytes)); v != "" {
 			vals = append(vals, v)
 		}
 	}
-	return vals, scanner.Err()
+	return vals, nil
 }
 
 func writeCloneMetadata(ctx context.Context, gitBin, dest, repoURL, metaDir, termLog string, env []string) error {

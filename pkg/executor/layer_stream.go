@@ -205,18 +205,22 @@ func (l *blobLayer) Uncompressed() (io.ReadCloser, error) {
 			return rc.Close()
 		}}, nil
 	}
-	gz, err := pgzip.NewReader(br)
-	if err != nil {
-		_ = rc.Close()
-		return nil, err
-	}
-	return &readCloser{Reader: gz, close: func() error {
-		gerr := gz.Close()
-		if cerr := rc.Close(); gerr == nil {
-			gerr = cerr
+	// Gzip magic: 1F 8B
+	if len(magic) >= 2 && magic[0] == 0x1f && magic[1] == 0x8b {
+		gz, gerr := pgzip.NewReader(br)
+		if gerr != nil {
+			_ = rc.Close()
+			return nil, gerr
 		}
-		return gerr
-	}}, nil
+		return &readCloser{Reader: gz, close: func() error {
+			cerr := gz.Close()
+			if rerr := rc.Close(); cerr == nil {
+				cerr = rerr
+			}
+			return cerr
+		}}, nil
+	}
+	return &readCloser{Reader: br, close: rc.Close}, nil
 }
 
 func isUncompressedLayer(mt types.MediaType) bool {

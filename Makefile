@@ -139,17 +139,21 @@ docker-buildx: ## Build and push docker image for the manager for cross-platform
 	sed -e '1 s/\(^FROM\)/FROM --platform=\$$\{BUILDPLATFORM\}/; t' -e ' 1,// s//FROM --platform=\$$\{BUILDPLATFORM\}/' Dockerfile > Dockerfile.cross
 	- $(CONTAINER_TOOL) buildx create --name imgbuild-builder
 	$(CONTAINER_TOOL) buildx use imgbuild-builder
-	- $(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) --tag ${IMG} -f Dockerfile.cross .
-	- $(CONTAINER_TOOL) buildx rm imgbuild-builder
-	rm Dockerfile.cross
+	$(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) --tag ${IMG} -f Dockerfile.cross .; \
+	status=$$?; \
+	$(CONTAINER_TOOL) buildx rm imgbuild-builder || true; \
+	rm -f Dockerfile.cross; \
+	exit $$status
 
 EXECUTOR_PLATFORMS ?= linux/arm64,linux/amd64
 .PHONY: docker-buildx-executor
 docker-buildx-executor: ## Build and push multi-arch docker image for the userspace executor.
 	- $(CONTAINER_TOOL) buildx create --name imgbuild-executor-builder
 	$(CONTAINER_TOOL) buildx use imgbuild-executor-builder
-	- $(CONTAINER_TOOL) buildx build --push --platform=$(EXECUTOR_PLATFORMS) $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) --tag ${EXECUTOR_IMG} -f Dockerfile.executor .
-	- $(CONTAINER_TOOL) buildx rm imgbuild-executor-builder
+	$(CONTAINER_TOOL) buildx build --push --platform=$(EXECUTOR_PLATFORMS) $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) --tag ${EXECUTOR_IMG} -f Dockerfile.executor .; \
+	status=$$?; \
+	$(CONTAINER_TOOL) buildx rm imgbuild-executor-builder || true; \
+	exit $$status
 
 ##@ Deployment
 
@@ -171,8 +175,10 @@ HELM_NAMESPACE ?= imgbuild-system
 .PHONY: deploy
 deploy: manifests ## Deploy the operator with the Helm chart. Set IMG, EXECUTOR_IMG and HELM_ARGS.
 	$(HELM) upgrade --install $(HELM_RELEASE) $(CHART_DIR) --namespace $(HELM_NAMESPACE) --create-namespace \
-		--set image.repository=$(firstword $(subst :, ,$(IMG))) --set image.tag=$(lastword $(subst :, ,$(IMG))) \
-		--set executorImage.repository=$(firstword $(subst :, ,$(EXECUTOR_IMG))) --set executorImage.tag=$(lastword $(subst :, ,$(EXECUTOR_IMG))) $(HELM_ARGS)
+		--set image.repository="$(shell printf '%s' '$(IMG)' | sed -E 's/:[^:/]+$$//')" \
+		--set image.tag="$(shell printf '%s' '$(IMG)' | sed -E 's/^.*:([^:/]+)$$/\1/')" \
+		--set executorImage.repository="$(shell printf '%s' '$(EXECUTOR_IMG)' | sed -E 's/:[^:/]+$$//')" \
+		--set executorImage.tag="$(shell printf '%s' '$(EXECUTOR_IMG)' | sed -E 's/^.*:([^:/]+)$$/\1/')" $(HELM_ARGS)
 
 .PHONY: undeploy
 undeploy: ## Uninstall the Helm release of the operator.

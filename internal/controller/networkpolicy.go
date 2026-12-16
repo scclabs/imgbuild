@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"net/netip"
@@ -156,10 +157,31 @@ func ensureBuildNetworkPolicy(ctx context.Context, c client.Client, cfg *Network
 	err := c.Get(ctx, types.NamespacedName{Namespace: bns, Name: NetworkPolicyName}, have)
 	switch {
 	case apierrors.IsNotFound(err):
-		if err := c.Create(ctx, want); err != nil && !apierrors.IsAlreadyExists(err) {
-			return err
+		cerr := c.Create(ctx, want)
+		if cerr == nil {
+			return nil
 		}
-		return nil
+		if !apierrors.IsAlreadyExists(cerr) {
+			return cerr
+		}
+		// An unlabeled NetworkPolicy with the same name exists outside our label-filtered
+		// cache (or just raced into existence); enforce our labels and spec via merge patch.
+		patchBytes, merr := json.Marshal(map[string]any{
+			patchKeyMetadata: map[string]any{
+				patchKeyLabels: want.Labels,
+			},
+			"spec": want.Spec,
+		})
+		if merr != nil {
+			return merr
+		}
+		target := &networkingv1.NetworkPolicy{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      NetworkPolicyName,
+				Namespace: bns,
+			},
+		}
+		return c.Patch(ctx, target, client.RawPatch(types.MergePatchType, patchBytes))
 	case err != nil:
 		return err
 	}

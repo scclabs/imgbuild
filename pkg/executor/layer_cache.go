@@ -22,6 +22,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -32,14 +33,16 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
-	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
+	"github.com/google/go-containerregistry/pkg/v1/partial"
 	"github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/moby/buildkit/frontend/dockerfile/instructions"
+	"github.com/moby/buildkit/frontend/dockerfile/parser"
 )
 
 const (
@@ -74,7 +77,11 @@ type CacheMetadata struct {
 
 // loadRemoteCaches pulls cache metadata labels from CacheFrom references using pull credentials.
 // Missing or unreadable cache tags are logged and skipped so builds never fail due to a cold cache.
-func loadRemoteCaches(ctx context.Context, reg *RegistryClient, refs []string) map[string]CachedStageRecord {
+func loadRemoteCaches(
+	ctx context.Context,
+	reg *RegistryClient,
+	refs, allowedPrefixes []string,
+) map[string]CachedStageRecord {
 	out := make(map[string]CachedStageRecord)
 	if reg == nil || len(refs) == 0 {
 		return out
@@ -84,9 +91,16 @@ func loadRemoteCaches(ctx context.Context, reg *RegistryClient, refs []string) m
 		if raw == "" {
 			continue
 		}
-		img, err := reg.Pull(ctx, raw)
+		if len(allowedPrefixes) > 0 && !matchesAllowedBaseImage(raw, allowedPrefixes) {
+			reg.logger("Skipping remote cache source disallowed by allowed-base-image-prefix ref=%s", raw)
+			continue
+		}
+		img, repoName, err := reg.PullWithRepo(ctx, raw)
 		if err != nil {
 			reg.logger("Remote cache miss ref=%s err=%v", raw, err)
+			continue
+		}
+		if repoName == "" {
 			continue
 		}
 		cf, err := img.ConfigFile()
@@ -102,19 +116,11 @@ func loadRemoteCaches(ctx context.Context, reg *RegistryClient, refs []string) m
 			reg.logger("Ignoring malformed remote cache metadata ref=%s err=%v", raw, err)
 			continue
 		}
-		parsedRef, _, perr := reg.parseReference(raw)
-		repoName := ""
-		if perr == nil {
-			repoName = parsedRef.Context().Name()
-		}
-		if repoName == "" {
-			continue
-		}
 		merge := func(src map[string]CachedStageRecord) {
 			for k, rec := range src {
 				if _, exists := out[k]; !exists {
-					// Always bind SourceRepo to the trusted --cache-from reference so a
-					// poisoned cache manifest cannot redirect layer pulls to another repo.
+					// Always bind SourceRepo to the actual repository (mirror or upstream)
+					// that served the trusted --cache-from manifest.
 					rec.SourceRepo = repoName
 					out[k] = rec
 				}
@@ -144,6 +150,8 @@ type stageCacheInputs struct {
 
 // computeSecretFileDigests computes one-way SHA-256 digests of mounted secret files
 // so rotating a secret invalidates stale cache entries without ever storing secret values.
+// Do NOT pass O_NOFOLLOW here: Kubernetes ProjectedVolume secret mounts are kubelet
+// symlinks to ..data/<key>, and O_NONBLOCK + IsRegular() still rejects FIFOs/devices.
 func computeSecretFileDigests(secretFiles map[string]string) map[string]string {
 	if len(secretFiles) == 0 {
 		return nil
@@ -151,14 +159,18 @@ func computeSecretFileDigests(secretFiles map[string]string) map[string]string {
 	out := make(map[string]string, len(secretFiles))
 	for id, p := range secretFiles {
 		h := sha256.New()
-		f, err := openRegularNoFollow(p)
+		f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 		if err == nil {
-			_, _ = io.Copy(h, io.LimitReader(f, 4*1024*1024))
+			info, serr := f.Stat()
+			if serr == nil && info.Mode().IsRegular() {
+				_, _ = io.Copy(h, io.LimitReader(f, 4*1024*1024))
+				_ = f.Close()
+				out[id] = hex.EncodeToString(h.Sum(nil))
+				continue
+			}
 			_ = f.Close()
-			out[id] = hex.EncodeToString(h.Sum(nil))
-		} else {
-			out[id] = "missing:" + p
 		}
+		out[id] = "missing:" + p
 	}
 	return out
 }
@@ -214,6 +226,7 @@ func computeStepCacheKeys(
 		h := sha256.New()
 		_, _ = io.WriteString(h, curKey+"\n")
 		_, _ = io.WriteString(h, "CMD:"+cmd.Name()+":"+fmt.Sprint(cmd)+"\n")
+		writeCommandInlinePayloads(h, cmd)
 		ctxHash, herr := hashCommandContextInputs(cmd, contextDir, plan, fallbackContextHash)
 		if herr != nil {
 			return nil, "", herr
@@ -253,15 +266,7 @@ func hashCommandContextInputs(
 			}
 		}
 	case *instructions.RunCommand:
-		for _, m := range instructions.GetMounts(c) {
-			if m.Type == instructions.MountTypeBind && strings.TrimSpace(m.From) == "" {
-				src := strings.TrimSpace(m.Source)
-				if src == "" {
-					src = "."
-				}
-				patterns = append(patterns, src)
-			}
-		}
+		patterns = extractUnexpandedRunBindSources(c)
 	default:
 		return "", nil
 	}
@@ -277,6 +282,66 @@ func hashCommandContextInputs(
 		}
 	}
 	return hashMatchedContextPatterns(contextDir, patterns, plan)
+}
+
+func writeCommandInlinePayloads(w io.Writer, cmd instructions.Command) {
+	switch c := cmd.(type) {
+	case *instructions.RunCommand:
+		for _, f := range c.Files {
+			_, _ = fmt.Fprintf(w, "FILE:%s:%t:%d:%s\n", f.Name, f.Chomp, len(f.Data), f.Data)
+		}
+	case *instructions.CopyCommand:
+		for _, sc := range c.SourceContents {
+			_, _ = fmt.Fprintf(w, "SC:%s:%t:%d:%s\n", sc.Path, sc.Expand, len(sc.Data), sc.Data)
+		}
+	case *instructions.AddCommand:
+		for _, sc := range c.SourceContents {
+			_, _ = fmt.Fprintf(w, "SC:%s:%t:%d:%s\n", sc.Path, sc.Expand, len(sc.Data), sc.Data)
+		}
+	}
+}
+
+// extractUnexpandedRunBindSources parses raw `--mount=...` flags on RunCommand
+// directly because BuildKit's instructions.GetMounts leaves m.Type=bind and
+// m.Source="" for ALL mount types (including cache and secret!) prior to cmd.Expand.
+func extractUnexpandedRunBindSources(cmd *instructions.RunCommand) []string {
+	if !slices.Contains(cmd.FlagsUsed, "mount") {
+		return nil
+	}
+	var src strings.Builder
+	src.WriteString(cmd.String())
+	for _, f := range cmd.Files {
+		src.WriteByte('\n')
+		src.WriteString(f.Data)
+		src.WriteString(f.Name)
+	}
+	src.WriteByte('\n')
+	parsed, err := parser.Parse(strings.NewReader(src.String()))
+	if err != nil || len(parsed.AST.Children) == 0 {
+		return nil
+	}
+	cloned, err := instructions.ParseCommand(parsed.AST.Children[0])
+	if err != nil {
+		return nil
+	}
+	rc, ok := cloned.(*instructions.RunCommand)
+	if !ok {
+		return nil
+	}
+	// Expand with an identity expander that preserves $VAR literals so m.Type, m.From,
+	// and m.Source are populated without losing variable-detection for fallback hashing.
+	_ = rc.Expand(func(word string) (string, error) { return word, nil })
+	var patterns []string
+	for _, m := range instructions.GetMounts(rc) {
+		if m.Type == instructions.MountTypeBind && strings.TrimSpace(m.From) == "" {
+			src := strings.TrimSpace(m.Source)
+			if src == "" {
+				src = "."
+			}
+			patterns = append(patterns, src)
+		}
+	}
+	return patterns
 }
 
 func hashMatchedContextPatterns(contextDir string, patterns []string, plan *PlannedDockerfile) (string, error) {
@@ -442,7 +507,8 @@ func hashOneContextPath(contextDir, rel string) ([sha256.Size]byte, error) {
 }
 
 // reconstructCachedImage rebuilds a v1.Image from a CachedStageRecord using remote
-// mountable layers so push can cross-repo mount them without downloading or re-uploading.
+// mountable layers without eagerly downloading or decompressing blobs, so push can
+// cross-repo mount them directly and cache hits make zero blob GETs unless unpacked.
 func reconstructCachedImage(
 	ctx context.Context,
 	reg *RegistryClient,
@@ -461,17 +527,16 @@ func reconstructCachedImage(
 			len(rec.Layers), len(cf.RootFS.DiffIDs),
 		)
 	}
-	img := empty.Image
 	mt := types.OCIManifestSchema1
 	if rec.MediaType != "" {
 		mt = rec.MediaType
 	}
-	img = mutate.MediaType(img, mt)
 	repo, err := name.NewRepository(rec.SourceRepo)
 	if err != nil {
 		return nil, err
 	}
 	insecure := reg.isInsecure(repo.RegistryStr())
+	layers := make([]v1.Layer, 0, len(rec.Layers))
 	for _, desc := range rec.Layers {
 		layer, lerr := reg.RemoteLayer(ctx, rec.SourceRepo, desc.Digest)
 		if lerr != nil {
@@ -480,15 +545,86 @@ func reconstructCachedImage(
 		reg.mu.Lock()
 		reg.sources[desc.Digest.String()] = LayerSource{Repository: rec.SourceRepo, Insecure: insecure}
 		reg.mu.Unlock()
-		img, err = mutate.Append(img, mutate.Addendum{
-			Layer:     layer,
-			MediaType: desc.MediaType,
-		})
-		if err != nil {
-			return nil, err
+		layers = append(layers, layer)
+	}
+	cfgHash, cfgSize, err := v1.SHA256(bytes.NewReader(rec.ConfigJSON))
+	if err != nil {
+		return nil, err
+	}
+	cfgMT := types.OCIConfigJSON
+	if mt == types.DockerManifestSchema2 {
+		cfgMT = types.DockerConfigJSON
+	}
+	manifest := &v1.Manifest{
+		SchemaVersion: 2,
+		MediaType:     mt,
+		Config: v1.Descriptor{
+			MediaType: cfgMT,
+			Size:      cfgSize,
+			Digest:    cfgHash,
+		},
+		Layers: slices.Clone(rec.Layers),
+	}
+	rawManifest, err := json.Marshal(manifest)
+	if err != nil {
+		return nil, err
+	}
+	manifestDigest, _, err := v1.SHA256(bytes.NewReader(rawManifest))
+	if err != nil {
+		return nil, err
+	}
+	return &remoteCachedImage{
+		rawManifest: rawManifest,
+		manifest:    manifest,
+		rawConfig:   slices.Clone(rec.ConfigJSON),
+		digest:      manifestDigest,
+		layers:      layers,
+	}, nil
+}
+
+type remoteCachedImage struct {
+	rawManifest []byte
+	manifest    *v1.Manifest
+	rawConfig   []byte
+	digest      v1.Hash
+	layers      []v1.Layer
+}
+
+var _ v1.Image = (*remoteCachedImage)(nil)
+
+func (i *remoteCachedImage) Layers() ([]v1.Layer, error)         { return i.layers, nil }
+func (i *remoteCachedImage) MediaType() (types.MediaType, error) { return i.manifest.MediaType, nil }
+func (i *remoteCachedImage) Size() (int64, error)                { return int64(len(i.rawManifest)), nil }
+func (i *remoteCachedImage) ConfigName() (v1.Hash, error)        { return i.manifest.Config.Digest, nil }
+func (i *remoteCachedImage) RawConfigFile() ([]byte, error)      { return i.rawConfig, nil }
+func (i *remoteCachedImage) Digest() (v1.Hash, error)            { return i.digest, nil }
+func (i *remoteCachedImage) Manifest() (*v1.Manifest, error)     { return i.manifest.DeepCopy(), nil }
+func (i *remoteCachedImage) RawManifest() ([]byte, error)        { return i.rawManifest, nil }
+func (i *remoteCachedImage) ConfigFile() (*v1.ConfigFile, error) {
+	return v1.ParseConfigFile(bytes.NewReader(i.rawConfig))
+}
+func (i *remoteCachedImage) LayerByDiffID(h v1.Hash) (v1.Layer, error) {
+	cf, err := i.ConfigFile()
+	if err != nil {
+		return nil, err
+	}
+	for idx, d := range cf.RootFS.DiffIDs {
+		if d == h && idx < len(i.layers) {
+			return i.layers[idx], nil
 		}
 	}
-	return mutate.ConfigFile(img, cf)
+	return nil, fmt.Errorf("cached layer with diffID %s not found", h)
+}
+func (i *remoteCachedImage) LayerByDigest(h v1.Hash) (v1.Layer, error) {
+	if h == i.manifest.Config.Digest {
+		return partial.ConfigLayer(i)
+	}
+	for idx, d := range i.manifest.Layers {
+		if d.Digest == h {
+			return i.layers[idx], nil
+		}
+	}
+	return nil, fmt.Errorf("cached layer with digest %s not found", h)
 }
 
 // pushCacheManifest reads OCILayout/imgbuild-cache.json via os.Root and pushes a
@@ -506,7 +642,7 @@ func pushCacheManifest(
 	}
 	var meta CacheMetadata
 	if err := readJSONInRoot(img.root, CacheMetadataFile, maxSourcesFileBytes, &meta); err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}
 		return err
@@ -564,8 +700,13 @@ func pruneCacheDir(cacheDir string, maxBytes int64, logger func(string, ...any))
 			if d.IsDir() {
 				return nil
 			}
-			// Never evict lock files or in-flight atomic temp files.
+			// Never evict lock files; reclaim abandoned .put-* temp files older than 2h.
 			if strings.HasPrefix(d.Name(), ".") {
+				if strings.HasPrefix(d.Name(), ".put-") {
+					if info, serr := d.Info(); serr == nil && time.Since(info.ModTime()) > 2*time.Hour {
+						_ = os.Remove(p)
+					}
+				}
 				return nil
 			}
 			info, serr := d.Info()

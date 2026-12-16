@@ -229,7 +229,10 @@ func mirrorHost(spec string) string {
 type Options struct {
 	RegistryOptions
 
-	ContextDir     string
+	ContextDir string
+	// ContextRoot optionally bounds ContextDir and in-repo DockerfilePath so
+	// symlinks inside a cloned/extracted source workspace cannot escape outside it.
+	ContextRoot    string
 	DockerfilePath string
 	// OCILayout is the directory the built image is written to.
 	OCILayout string
@@ -302,8 +305,21 @@ func (o *Options) Validate() error {
 	if o.ContextDir, err = absPath("context directory", o.ContextDir); err != nil {
 		return err
 	}
+	if strings.TrimSpace(o.ContextRoot) != "" {
+		if o.ContextRoot, err = absPath("context root", o.ContextRoot); err != nil {
+			return err
+		}
+		if err := verifyPathContainedInRoot(o.ContextRoot, o.ContextDir); err != nil {
+			return fmt.Errorf("context directory escapes context root: %w", err)
+		}
+	}
 	if o.DockerfilePath, err = absPath("dockerfile path", o.DockerfilePath); err != nil {
 		return err
+	}
+	if o.ContextRoot != "" && isWithinRoot(o.ContextRoot, o.DockerfilePath) {
+		if err := verifyPathContainedInRoot(o.ContextRoot, o.DockerfilePath); err != nil {
+			return fmt.Errorf("dockerfile path escapes context root: %w", err)
+		}
 	}
 	if strings.TrimSpace(o.OCILayout) == "" {
 		o.OCILayout = DefaultOCILayout
@@ -461,5 +477,24 @@ func (o *PushOptions) Validate() error {
 	if o.MaxLayoutBytes <= 0 {
 		o.MaxLayoutBytes = DefaultMaxLayoutBytes
 	}
+	if o.MaxImageBytes < 0 {
+		return fmt.Errorf("max-image-bytes must not be negative")
+	}
 	return o.normalize()
+}
+
+// verifyPathContainedInRoot checks that targetPath lies lexically within rootDir
+// and resolves without traversing any symlink that escapes rootDir.
+func verifyPathContainedInRoot(rootDir, targetPath string) error {
+	if !isWithinRoot(rootDir, targetPath) {
+		return fmt.Errorf("%q is outside %q", targetPath, rootDir)
+	}
+	relOS, err := filepath.Rel(rootDir, targetPath)
+	if err != nil {
+		return err
+	}
+	if relOS == "." {
+		return nil
+	}
+	return verifySymlinkTargetInDir(rootDir, "", filepath.ToSlash(relOS))
 }

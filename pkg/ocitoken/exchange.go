@@ -741,6 +741,17 @@ func ExtractAllowedBaseReposWithMirrors(
 	buildArgs map[string]string,
 	mirrors map[string]string,
 ) []string {
+	return ExtractAllowedBaseReposForPlatform(registry, tenantPrefix, publicPrefix, "", dockerfile, buildArgs, mirrors)
+}
+
+// ExtractAllowedBaseReposForPlatform behaves like ExtractAllowedBaseReposWithMirrors
+// while seeding TARGETOS/TARGETARCH/TARGETVARIANT/TARGETPLATFORM from platform
+// (e.g. "linux/arm64") when non-empty, and scoping buildArgs strictly to declared ARGs.
+func ExtractAllowedBaseReposForPlatform(
+	registry, tenantPrefix, publicPrefix, platform, dockerfile string,
+	buildArgs map[string]string,
+	mirrors map[string]string,
+) []string {
 	if strings.TrimSpace(dockerfile) == "" {
 		return nil
 	}
@@ -753,17 +764,7 @@ func ExtractAllowedBaseReposWithMirrors(
 		return nil
 	}
 	shlex := shell.NewLex(parsed.EscapeToken)
-	globalArgs := map[string]string{
-		"TARGETOS":       "linux",
-		"TARGETARCH":     runtime.GOARCH,
-		"TARGETVARIANT":  "",
-		"TARGETPLATFORM": "linux/" + runtime.GOARCH,
-		"BUILDOS":        runtime.GOOS,
-		"BUILDARCH":      runtime.GOARCH,
-		"BUILDVARIANT":   "",
-		"BUILDPLATFORM":  runtime.GOOS + "/" + runtime.GOARCH,
-	}
-	maps.Copy(globalArgs, buildArgs)
+	globalArgs := seedPlatformGlobalArgs(platform)
 	for _, argCmd := range metaArgs {
 		for _, kv := range argCmd.Args {
 			if v, ok := buildArgs[kv.Key]; ok {
@@ -795,6 +796,36 @@ func ExtractAllowedBaseReposWithMirrors(
 		collectStageExternalRefs(shlex, st, stageIdx, globalArgs, buildArgs, stages, addRef)
 	}
 	return FilterAllowedRepos(registry, tenantPrefix, publicPrefix, refs)
+}
+
+func seedPlatformGlobalArgs(platform string) map[string]string {
+	targetOS := "linux"
+	targetArch := runtime.GOARCH
+	targetVariant := ""
+	if p := strings.TrimSpace(platform); p != "" {
+		parts := strings.Split(p, "/")
+		if len(parts) >= 2 && parts[0] != "" && parts[1] != "" {
+			targetOS = parts[0]
+			targetArch = parts[1]
+			if len(parts) >= 3 {
+				targetVariant = parts[2]
+			}
+		}
+	}
+	targetPlatform := targetOS + "/" + targetArch
+	if targetVariant != "" {
+		targetPlatform += "/" + targetVariant
+	}
+	return map[string]string{
+		"TARGETOS":       targetOS,
+		"TARGETARCH":     targetArch,
+		"TARGETVARIANT":  targetVariant,
+		"TARGETPLATFORM": targetPlatform,
+		"BUILDOS":        runtime.GOOS,
+		"BUILDARCH":      runtime.GOARCH,
+		"BUILDVARIANT":   "",
+		"BUILDPLATFORM":  runtime.GOOS + "/" + runtime.GOARCH,
+	}
 }
 
 func collectStageExternalRefs(

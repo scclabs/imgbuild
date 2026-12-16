@@ -41,9 +41,11 @@ type PRootExecSpec struct {
 	WorkDir    string
 	Command    []string
 	Env        []string
+	GuestEnv   []string
 	ExtraBinds []string
 	ExtraEnv   []string
 	NoSeccomp  bool
+	Stdin      io.Reader
 	Stdout     io.Writer
 	Stderr     io.Writer
 }
@@ -78,6 +80,9 @@ func (DefaultPRootRunner) Run(ctx context.Context, spec PRootExecSpec) error {
 	args := BuildPRootArgs(spec)
 	cmd := exec.CommandContext(ctx, spec.PRootBin, args...)
 	cmd.Env = slices.Clone(spec.Env)
+	if spec.Stdin != nil {
+		cmd.Stdin = spec.Stdin
+	}
 	if spec.Stdout != nil {
 		cmd.Stdout = spec.Stdout
 	}
@@ -141,46 +146,99 @@ func BuildPRootArgs(spec PRootExecSpec) []string {
 			args = append(args, "-b", b)
 		}
 	}
-	args = append(args, spec.Command...)
+	cmd := spec.Command
+	if len(spec.GuestEnv) > 0 && spec.Rootfs != "" {
+		if envBin := resolveGuestEnvBinary(spec.Rootfs); envBin != "" {
+			wrapped := make([]string, 0, 1+len(spec.GuestEnv)+len(cmd))
+			wrapped = append(wrapped, envBin)
+			wrapped = append(wrapped, spec.GuestEnv...)
+			wrapped = append(wrapped, cmd...)
+			cmd = wrapped
+		}
+	}
+	args = append(args, cmd...)
 	return args
 }
 
+func resolveGuestEnvBinary(rootfs string) string {
+	for _, cand := range []string{"usr/bin/env", "bin/env"} {
+		if _, hostPath, err := ResolveInRootfs(rootfs, cand, true); err == nil {
+			if info, serr := os.Stat(hostPath); serr == nil && info.Mode().IsRegular() {
+				return "/" + cand
+			}
+		}
+	}
+	return ""
+}
+
 func isBlockedChildEnvKey(k string) bool {
-	return k == "DOCKER_CONFIG" || k == "PROOT_NO_SECCOMP" || k == "PROOT_TMP_DIR"
+	if k == "DOCKER_CONFIG" || strings.HasPrefix(k, "PROOT_") {
+		return true
+	}
+	switch k {
+	case "GCONV_PATH", "LOCPATH", "HOSTALIASES", "NLSPATH", "RES_OPTIONS":
+		return true
+	}
+	return false
+}
+
+func isGuestOnlyLoaderEnvKey(k string) bool {
+	return strings.HasPrefix(k, "LD_")
 }
 
 // BuildChildEnv constructs an isolated child environment containing ONLY image ENV,
 // active stage ARGs, default PATH/HOME if missing, and PRoot's runtime knobs.
-// Host secrets such as DOCKER_CONFIG are never inherited.
+// Host secrets (DOCKER_CONFIG), arbitrary PROOT_* loader variables, and glibc
+// host dynamic-linker variables (LD_*) are never passed in PRoot's own host env.
 func BuildChildEnv(imageEnv []string, stageArgs map[string]string, homeDir string, noSeccomp bool) []string {
-	env := make([]string, 0, len(imageEnv)+len(stageArgs)+4)
-	seen := make(map[string]bool, len(imageEnv)+len(stageArgs)+4)
+	env, _ := buildChildAndGuestEnv(imageEnv, stageArgs, nil, homeDir, noSeccomp)
+	return env
+}
 
-	for _, kv := range imageEnv {
-		k, _, ok := strings.Cut(kv, "=")
-		if !ok || k == "" {
-			continue
-		}
-		if isBlockedChildEnvKey(k) {
-			continue
+func buildChildAndGuestEnv(
+	imageEnv []string,
+	stageArgs map[string]string,
+	extraEnv []string,
+	homeDir string,
+	noSeccomp bool,
+) (hostEnv, guestEnv []string) {
+	hostEnv = make([]string, 0, len(imageEnv)+len(stageArgs)+len(extraEnv)+4)
+	seen := make(map[string]bool, len(imageEnv)+len(stageArgs)+len(extraEnv)+4)
+
+	addKV := func(k, kv string) {
+		if k == "" || seen[k] || isBlockedChildEnvKey(k) {
+			return
 		}
 		seen[k] = true
-		env = append(env, kv)
+		if isGuestOnlyLoaderEnvKey(k) {
+			// Pass safe LD_LIBRARY_PATH inside the guest rootfs only (never LD_PRELOAD/LD_AUDIT on host proot).
+			if k == "LD_LIBRARY_PATH" {
+				guestEnv = append(guestEnv, kv)
+			}
+			return
+		}
+		hostEnv = append(hostEnv, kv)
 	}
 
-	for _, k := range slices.Sorted(maps.Keys(stageArgs)) {
-		if seen[k] || isBlockedChildEnvKey(k) {
-			continue
+	for _, kv := range imageEnv {
+		if k, _, ok := strings.Cut(kv, "="); ok {
+			addKV(k, kv)
 		}
-		seen[k] = true
-		env = append(env, k+"="+stageArgs[k])
+	}
+	for _, k := range slices.Sorted(maps.Keys(stageArgs)) {
+		addKV(k, k+"="+stageArgs[k])
+	}
+	for _, kv := range extraEnv {
+		if k, _, ok := strings.Cut(kv, "="); ok {
+			addKV(k, kv)
+		}
 	}
 
 	if !seen["PATH"] {
-		env = append(env, "PATH="+DefaultPATH)
+		hostEnv = append(hostEnv, "PATH="+DefaultPATH)
 	}
 	if !seen["HOME"] && homeDir != "" {
-		env = append(env, "HOME="+homeDir)
+		hostEnv = append(hostEnv, "HOME="+homeDir)
 	}
 
 	prootTmp := strings.TrimSpace(os.Getenv("PROOT_TMP_DIR"))
@@ -190,29 +248,33 @@ func BuildChildEnv(imageEnv []string, stageArgs map[string]string, homeDir strin
 	if prootTmp == "" {
 		prootTmp = "/tmp"
 	}
-	env = append(env, "PROOT_TMP_DIR="+prootTmp)
+	hostEnv = append(hostEnv, "PROOT_TMP_DIR="+prootTmp)
 
 	if noSeccomp {
-		env = append(env, "PROOT_NO_SECCOMP=1")
+		hostEnv = append(hostEnv, "PROOT_NO_SECCOMP=1")
 	}
-	return env
+	return hostEnv, guestEnv
 }
 
 // IsSeccompError reports whether a PRoot execution failure indicates seccomp/ptrace
-// incompatibility (such as Linux 5.15 + containerd RuntimeDefault seccomp).
+// incompatibility from PRoot itself (such as Linux 5.15 + containerd RuntimeDefault seccomp),
+// without falsely matching user commands that happen to mention "seccomp" in stderr.
 func IsSeccompError(err error, stderr string) bool {
 	if err == nil {
 		return false
 	}
 	combined := strings.ToLower(err.Error() + "\n" + stderr)
 	if strings.Contains(combined, "proot_no_seccomp") ||
-		strings.Contains(combined, "seccomp") ||
-		strings.Contains(combined, "ptrace(") ||
 		strings.Contains(combined, "bad system call") ||
 		strings.Contains(combined, "sigsys") {
 		return true
 	}
-	if strings.Contains(combined, "proot error:") && (strings.Contains(combined, "operation not permitted") ||
+	hasPRootPrefix := strings.Contains(combined, "proot error:") ||
+		strings.Contains(combined, "proot warning:") ||
+		strings.Contains(combined, "proot info:")
+	if hasPRootPrefix && (strings.Contains(combined, "seccomp") ||
+		strings.Contains(combined, "ptrace(") ||
+		strings.Contains(combined, "operation not permitted") ||
 		strings.Contains(combined, "function not implemented") ||
 		strings.Contains(combined, "not permitted") ||
 		strings.Contains(combined, "invalid argument") ||
@@ -330,7 +392,7 @@ func executePRootWithFallback(
 	useNoSeccomp := resolveNoSeccomp(noSeccompMode, stickyNoSeccomp)
 	spec := baseSpec
 	spec.NoSeccomp = useNoSeccomp
-	spec.Env = mergeExtraEnv(BuildChildEnv(imageEnv, stageArgs, homeDir, useNoSeccomp), baseSpec.ExtraEnv)
+	spec.Env, spec.GuestEnv = buildChildAndGuestEnv(imageEnv, stageArgs, baseSpec.ExtraEnv, homeDir, useNoSeccomp)
 
 	err := runner.Run(ctx, spec)
 	if err == nil {
@@ -355,32 +417,8 @@ func executePRootWithFallback(
 	}
 	retrySpec := baseSpec
 	retrySpec.NoSeccomp = true
-	retrySpec.Env = mergeExtraEnv(BuildChildEnv(imageEnv, stageArgs, homeDir, true), baseSpec.ExtraEnv)
+	retrySpec.Env, retrySpec.GuestEnv = buildChildAndGuestEnv(imageEnv, stageArgs, baseSpec.ExtraEnv, homeDir, true)
 	return runner.Run(ctx, retrySpec)
-}
-
-func mergeExtraEnv(base, extra []string) []string {
-	if len(extra) == 0 {
-		return base
-	}
-	seen := make(map[string]bool, len(base))
-	for _, kv := range base {
-		if k, _, ok := strings.Cut(kv, "="); ok {
-			seen[k] = true
-		}
-	}
-	out := slices.Clone(base)
-	for _, kv := range extra {
-		k, _, ok := strings.Cut(kv, "=")
-		if !ok || k == "" || isBlockedChildEnvKey(k) {
-			continue
-		}
-		if !seen[k] {
-			seen[k] = true
-			out = append(out, kv)
-		}
-	}
-	return out
 }
 
 func resolveNoSeccomp(mode string, sticky *bool) bool {

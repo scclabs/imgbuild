@@ -19,6 +19,8 @@ package executor
 import (
 	"archive/tar"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"maps"
@@ -95,7 +97,7 @@ func (e *Executor) Build(ctx context.Context) (*BuildResult, error) {
 		return nil, err
 	}
 
-	remoteCache := loadRemoteCaches(ctx, e.reg, e.opts.CacheFrom)
+	remoteCache := loadRemoteCaches(ctx, e.reg, e.opts.CacheFrom, e.opts.AllowedBaseImagePrefixes)
 	sess := &buildSession{
 		exec:                e,
 		plan:                plan,
@@ -114,6 +116,7 @@ func (e *Executor) Build(ctx context.Context) (*BuildResult, error) {
 		secretDigests:       computeSecretFileDigests(e.opts.SecretFiles),
 		now:                 time.Now().UTC(),
 	}
+	defer sess.cleanupExternalStages()
 
 	allFast := true
 	var finalImg v1.Image
@@ -209,7 +212,10 @@ func Push(ctx context.Context, opts PushOptions) (string, error) {
 	}
 	defer func() { _ = img.Close() }()
 
-	sizeBytes, layerCount := imageSizeAndLayerCount(img.rawManifest, img.manifest)
+	sizeBytes, layerCount, err := imageSizeAndLayerCount(img.rawManifest, img.manifest)
+	if err != nil {
+		return "", fmt.Errorf("inspect image size in %q: %w", opts.OCILayout, err)
+	}
 	if opts.MaxImageBytes > 0 && sizeBytes > opts.MaxImageBytes {
 		return "", fmt.Errorf("image size %d bytes exceeds maximum allowed size %d bytes", sizeBytes, opts.MaxImageBytes)
 	}
@@ -242,15 +248,20 @@ func Push(ctx context.Context, opts PushOptions) (string, error) {
 	return digest, nil
 }
 
-func imageSizeAndLayerCount(rawManifest []byte, manifest *v1.Manifest) (int64, int32) {
+func imageSizeAndLayerCount(rawManifest []byte, manifest *v1.Manifest) (int64, int32, error) {
 	if manifest == nil {
-		return int64(len(rawManifest)), 0
+		return int64(len(rawManifest)), 0, nil
 	}
-	total := int64(len(rawManifest)) + manifest.Config.Size
+	total, err := addBoundedInt64(int64(len(rawManifest)), manifest.Config.Size)
+	if err != nil {
+		return 0, 0, err
+	}
 	for _, l := range manifest.Layers {
-		total += l.Size
+		if total, err = addBoundedInt64(total, l.Size); err != nil {
+			return 0, 0, err
+		}
 	}
-	return total, int32(len(manifest.Layers))
+	return total, int32(len(manifest.Layers)), nil
 }
 
 func readLayoutWarnings(root *os.Root) []string {
@@ -307,6 +318,14 @@ type buildSession struct {
 	now                 time.Time
 }
 
+func (s *buildSession) cleanupExternalStages() {
+	for key, rootfs := range s.extRootfs {
+		_ = os.RemoveAll(filepath.Dir(rootfs))
+		delete(s.extRootfs, key)
+		delete(s.extMeta, key)
+	}
+}
+
 func (s *buildSession) reclaimFinishedStages(completedIdx, finalIdx int) {
 	for idx, rootfs := range s.stageRootfs {
 		if idx == finalIdx || idx > completedIdx {
@@ -350,6 +369,7 @@ func (s *buildSession) runStage(ctx context.Context, ps PlannedStage) (v1.Image,
 	if err != nil {
 		return nil, fmt.Errorf("read base image config: %w", err)
 	}
+	origBaseUser := origCF.Config.User
 	parentOnBuild := slices.Clone(origCF.Config.OnBuild)
 	onBuildCmds, err := parseOnBuildTriggers(parentOnBuild)
 	if err != nil {
@@ -386,8 +406,11 @@ func (s *buildSession) runStage(ctx context.Context, ps PlannedStage) (v1.Image,
 	}
 
 	if s.exec.opts.LayerCompression == LayerCompressionZstd {
-		// OCI 1.1 zstd layers require an OCI image manifest media type.
-		stageBaseImg = mutate.MediaType(stageBaseImg, types.OCIManifestSchema1)
+		// OCI 1.1 zstd layers require an OCI image manifest and OCI config media type.
+		stageBaseImg = mutate.ConfigMediaType(
+			mutate.MediaType(stageBaseImg, types.OCIManifestSchema1),
+			types.OCIConfigJSON,
+		)
 	}
 	st := &stageState{
 		index:          ps.Index,
@@ -396,7 +419,7 @@ func (s *buildSession) runStage(ctx context.Context, ps PlannedStage) (v1.Image,
 		cfg:            cf,
 		env:            slices.Clone(cf.Config.Env),
 		args:           make(map[string]string),
-		explicitLabels: make(map[string]bool),
+		explicitLabels: collectCommandLabelKeys(allCommands[:startIdx]),
 		shellCmd:       shellCmd,
 		layerMT:        layerMediaType(stageBaseImg, s.exec.opts.LayerCompression),
 	}
@@ -426,7 +449,7 @@ func (s *buildSession) runStage(ctx context.Context, ps PlannedStage) (v1.Image,
 	}
 
 	if s.exec.opts.PreserveBaseUser && isFinalStage {
-		st.cfg.Config.User = origCF.Config.User
+		st.cfg.Config.User = origBaseUser
 	}
 
 	finalImg, err := applyStageConfig(st.img, st.cfg, st.env, st.emptyHistories, s.now)
@@ -989,6 +1012,7 @@ func (s *buildSession) applyVolumeCommand(
 	if st.cfg.Config.Volumes == nil {
 		st.cfg.Config.Volumes = make(map[string]struct{}, len(cmd.Volumes))
 	}
+	ensuredInRootfs := false
 	for _, rawVol := range cmd.Volumes {
 		vol := path.Clean(rawVol)
 		if vol == "" || vol == "." {
@@ -996,19 +1020,16 @@ func (s *buildSession) applyVolumeCommand(
 		}
 		st.cfg.Config.Volumes[vol] = struct{}{}
 		rel := strings.TrimPrefix(vol, "/")
-		if rel != "" {
-			if st.mode == ModeFast {
-				if err := st.fastBuilder.WriteDir(rel, 0, 0, defaultDirPerm, false); err != nil {
-					return err
-				}
-			} else {
-				if err := s.ensureDirWithDiff(st, rel, "VOLUME "+vol); err != nil {
-					return err
-				}
+		if rel != "" && st.mode != ModeFast {
+			ensuredInRootfs = true
+			if err := s.ensureDirWithDiff(st, rel, 0, 0, false, "VOLUME "+vol); err != nil {
+				return err
 			}
 		}
 	}
-	st.emptyHistories = append(st.emptyHistories, emptyHistory(s.now, "VOLUME"))
+	if !ensuredInRootfs {
+		st.emptyHistories = append(st.emptyHistories, emptyHistory(s.now, "VOLUME"))
+	}
 	return nil
 }
 
@@ -1023,24 +1044,37 @@ func (s *buildSession) applyWorkdirCommand(
 	nextWD := resolveWorkdirPath(st.cfg.Config.WorkingDir, cmd.Path)
 	st.cfg.Config.WorkingDir = nextWD
 	rel := strings.TrimPrefix(nextWD, "/")
+	workUID, workGID := 0, 0
+	if userSpec := strings.TrimSpace(st.cfg.Config.User); userSpec != "" {
+		if u, g, _, uerr := s.resolveChown(st, userSpec); uerr == nil {
+			workUID, workGID = u, g
+		}
+	}
+	explicit := workUID != 0 || workGID != 0
 	if st.mode == ModeFast {
-		if err := st.fastBuilder.WriteDir(rel, 0, 0, defaultDirPerm, false); err != nil {
+		if err := st.fastBuilder.EnsureDir(rel, workUID, workGID, defaultDirPerm, explicit); err != nil {
 			return err
 		}
 		st.emptyHistories = append(st.emptyHistories, emptyHistory(s.now, "WORKDIR "+nextWD))
 		return nil
 	}
-	return s.ensureDirWithDiff(st, rel, "WORKDIR "+nextWD)
+	return s.ensureDirWithDiff(st, rel, workUID, workGID, explicit, "WORKDIR "+nextWD)
 }
 
-func (s *buildSession) ensureDirWithDiff(st *stageState, rel, createdBy string) error {
+func (s *buildSession) ensureDirWithDiff(
+	st *stageState,
+	rel string,
+	uid, gid int,
+	explicitOwner bool,
+	createdBy string,
+) error {
 	if rel == "" {
 		st.emptyHistories = append(st.emptyHistories, emptyHistory(s.now, createdBy))
 		return nil
 	}
 	sink := &rootfsCopySink{rootfs: st.rootfs, ms: st.ms, now: s.now}
-	return s.trackedStep(st, 0, 0, createdBy, func() error {
-		return sink.EnsureDir(rel, 0, 0, defaultDirPerm, false)
+	return s.trackedStep(st, uid, gid, createdBy, func() error {
+		return sink.EnsureDir(rel, uid, gid, defaultDirPerm, explicitOwner)
 	})
 }
 
@@ -1050,6 +1084,12 @@ func (s *buildSession) applyCopyCommand(
 	cmd *instructions.CopyCommand,
 	expander instructions.SingleWordExpander,
 ) error {
+	if len(cmd.ExcludePatterns) > 0 {
+		return fmt.Errorf("COPY --exclude is not supported")
+	}
+	if cmd.Parents {
+		return fmt.Errorf("COPY --parents is not supported")
+	}
 	fromSpec := cmd.From
 	if fromSpec != "" {
 		expandedFrom, err := expander(fromSpec)
@@ -1060,6 +1100,12 @@ func (s *buildSession) applyCopyCommand(
 	}
 	if err := cmd.Expand(expander); err != nil {
 		return fmt.Errorf("expand COPY: %w", err)
+	}
+	if len(cmd.SourceContents) > 0 {
+		rawExp := newRawWordExpander(mergeEnvAndArgs(st.env, st.args))
+		if err := cmd.ExpandRaw(rawExp); err != nil {
+			return fmt.Errorf("expand COPY heredoc: %w", err)
+		}
 	}
 
 	uid, gid, explicitOwner, err := s.resolveChown(st, cmd.Chown)
@@ -1075,6 +1121,9 @@ func (s *buildSession) applyCopyCommand(
 	var srcMeta *MetaStore
 	respectIgnore := true
 	if fromSpec != "" {
+		if len(cmd.SourceContents) > 0 {
+			return fmt.Errorf("COPY --from cannot be combined with inline heredoc sources")
+		}
 		var ferr error
 		srcRoot, srcMeta, ferr = s.resolveCopyFromSource(ctx, fromSpec, st.index)
 		if ferr != nil {
@@ -1083,21 +1132,35 @@ func (s *buildSession) applyCopyCommand(
 		respectIgnore = false
 	}
 
-	if st.mode == ModeFast {
-		return copySourcesToSink(
-			cmd.SourcePaths, cmd.DestPath, st.cfg.Config.WorkingDir,
-			srcRoot, srcMeta, s.plan, respectIgnore,
-			st.fastBuilder, uid, gid, explicitOwner, chmodMode,
+	totalSources := len(cmd.SourcePaths) + len(cmd.SourceContents)
+	tmpDir := filepath.Join(s.exec.opts.WorkDir, "tmp")
+	apply := func(sink copySink) error {
+		if len(cmd.SourcePaths) > 0 {
+			dest := cmd.DestPath
+			if totalSources > 1 && len(cmd.SourcePaths) == 1 && !strings.HasSuffix(dest, "/") {
+				dest += "/"
+			}
+			if err := copySourcesToSink(
+				cmd.SourcePaths, dest, st.cfg.Config.WorkingDir,
+				srcRoot, srcMeta, s.plan, respectIgnore,
+				sink, uid, gid, explicitOwner, chmodMode,
+			); err != nil {
+				return err
+			}
+		}
+		return copyInlineSourcesToSink(
+			cmd.SourceContents, totalSources, cmd.DestPath, st.cfg.Config.WorkingDir, tmpDir,
+			sink, uid, gid, explicitOwner, chmodMode, s.now,
 		)
+	}
+
+	if st.mode == ModeFast {
+		return apply(st.fastBuilder)
 	}
 
 	sink := &rootfsCopySink{rootfs: st.rootfs, ms: st.ms, now: s.now}
 	return s.trackedStep(st, uid, gid, "COPY", func() error {
-		return copySourcesToSink(
-			cmd.SourcePaths, cmd.DestPath, st.cfg.Config.WorkingDir,
-			srcRoot, srcMeta, s.plan, respectIgnore,
-			sink, uid, gid, explicitOwner, chmodMode,
-		)
+		return apply(sink)
 	})
 }
 
@@ -1107,8 +1170,31 @@ func (s *buildSession) applyAddCommand(
 	cmd *instructions.AddCommand,
 	expander instructions.SingleWordExpander,
 ) error {
+	if len(cmd.ExcludePatterns) > 0 {
+		return fmt.Errorf("ADD --exclude is not supported")
+	}
 	if err := cmd.Expand(expander); err != nil {
 		return fmt.Errorf("expand ADD: %w", err)
+	}
+	if len(cmd.SourceContents) > 0 {
+		rawExp := newRawWordExpander(mergeEnvAndArgs(st.env, st.args))
+		if err := cmd.ExpandRaw(rawExp); err != nil {
+			return fmt.Errorf("expand ADD heredoc: %w", err)
+		}
+	}
+	expectedChecksum := ""
+	if strings.TrimSpace(cmd.Checksum) != "" {
+		expandedCS, cerr := expander(cmd.Checksum)
+		if cerr != nil {
+			return fmt.Errorf("expand ADD --checksum: %w", cerr)
+		}
+		expectedChecksum, cerr = parseAddChecksum(expandedCS)
+		if cerr != nil {
+			return cerr
+		}
+		if len(cmd.SourcePaths)+len(cmd.SourceContents) != 1 {
+			return fmt.Errorf("ADD --checksum requires exactly one source")
+		}
 	}
 	uid, gid, explicitOwner, err := s.resolveChown(st, cmd.Chown)
 	if err != nil {
@@ -1129,14 +1215,32 @@ func (s *buildSession) applyAddCommand(
 		}
 	}
 
+	totalSources := len(cmd.SourcePaths) + len(cmd.SourceContents)
+	tmpDir := filepath.Join(s.exec.opts.WorkDir, "tmp")
 	apply := func(sink copySink) error {
 		if len(urlSources) > 0 {
-			if err := s.applyAddURLs(ctx, st, urlSources, cmd, sink, uid, gid, chmodMode); err != nil {
+			if err := s.applyAddURLs(ctx, st, urlSources, cmd, sink, uid, gid, chmodMode, expectedChecksum); err != nil {
 				return err
 			}
 		}
 		if len(localPaths) > 0 {
-			return s.applyAddLocal(st, localPaths, cmd, sink, uid, gid, explicitOwner, chmodMode)
+			if err := s.applyAddLocal(
+				st, localPaths, cmd, sink, uid, gid, explicitOwner, chmodMode, expectedChecksum,
+			); err != nil {
+				return err
+			}
+		}
+		if len(cmd.SourceContents) > 0 {
+			if expectedChecksum != "" {
+				sum := sha256.Sum256([]byte(cmd.SourceContents[0].Data))
+				if actual := hex.EncodeToString(sum[:]); actual != expectedChecksum {
+					return fmt.Errorf("ADD --checksum mismatch: got sha256:%s, want sha256:%s", actual, expectedChecksum)
+				}
+			}
+			return copyInlineSourcesToSink(
+				cmd.SourceContents, totalSources, cmd.DestPath, st.cfg.Config.WorkingDir, tmpDir,
+				sink, uid, gid, explicitOwner, chmodMode, s.now,
+			)
 		}
 		return nil
 	}
@@ -1155,9 +1259,10 @@ func (s *buildSession) applyAddURLs(
 	sink copySink,
 	uid, gid int,
 	chmodMode *int64,
+	expectedChecksum string,
 ) error {
 	destRel, trailingSlash := resolveDestPath(st.cfg.Config.WorkingDir, cmd.DestPath)
-	destIsDir := trailingSlash || len(cmd.SourcePaths) > 1 || sink.IsDir(destRel)
+	destIsDir := trailingSlash || (len(cmd.SourcePaths)+len(cmd.SourceContents)) > 1 || sink.IsDir(destRel)
 	tmpDir := filepath.Join(s.exec.opts.WorkDir, "tmp")
 
 	for _, rawURL := range urlSources {
@@ -1165,6 +1270,10 @@ func (s *buildSession) applyAddURLs(
 			ctx, s.exec.opts.HTTPClient, rawURL, tmpDir, s.exec.opts.MaxDownloadBytes, s.exec.opts.DownloadTimeout,
 		)
 		if err != nil {
+			return err
+		}
+		if err := verifySourceChecksum(sourceFile{temp: tmpPath}, expectedChecksum); err != nil {
+			_ = os.Remove(tmpPath)
 			return err
 		}
 		if st.mode != ModeFast && cmd.Unpack != nil && *cmd.Unpack && isTarArchiveFile(tmpPath) {
@@ -1206,9 +1315,10 @@ func (s *buildSession) applyAddLocal(
 	uid, gid int,
 	explicitOwner bool,
 	chmodMode *int64,
+	expectedChecksum string,
 ) error {
 	unpack := cmd.Unpack == nil || *cmd.Unpack
-	var plainSrcs []string
+	var plainMatches []matchedSource
 
 	for _, rawSrc := range localPaths {
 		matches, err := matchSourcePattern(s.exec.opts.ContextDir, rawSrc, s.plan, true)
@@ -1218,6 +1328,16 @@ func (s *buildSession) applyAddLocal(
 		if len(matches) == 0 {
 			return fmt.Errorf("ADD source %q matched no files", rawSrc)
 		}
+		if expectedChecksum != "" {
+			if len(matches) != 1 || !matches[0].info.Mode().IsRegular() {
+				return fmt.Errorf("ADD --checksum requires a single regular file source")
+			}
+			if cerr := verifySourceChecksum(
+				sourceFile{root: s.exec.opts.ContextDir, rel: matches[0].rootRel}, expectedChecksum,
+			); cerr != nil {
+				return cerr
+			}
+		}
 
 		ctxDir := s.exec.opts.ContextDir
 		isArchive := func(m matchedSource) bool {
@@ -1225,7 +1345,7 @@ func (s *buildSession) applyAddLocal(
 		}
 		allPlain := !unpack || st.mode == ModeFast || !slices.ContainsFunc(matches, isArchive)
 		if allPlain {
-			plainSrcs = append(plainSrcs, rawSrc)
+			plainMatches = append(plainMatches, matches...)
 			continue
 		}
 
@@ -1235,7 +1355,8 @@ func (s *buildSession) applyAddLocal(
 			uPtr, gPtr = &uid, &gid
 		}
 		destForSingle := cmd.DestPath
-		if len(matches) > 1 && !strings.HasSuffix(destForSingle, "/") {
+		if (len(matches) > 1 || len(cmd.SourcePaths)+len(cmd.SourceContents) > 1) &&
+			!strings.HasSuffix(destForSingle, "/") {
 			destForSingle += "/"
 		}
 		for _, m := range matches {
@@ -1249,8 +1370,8 @@ func (s *buildSession) applyAddLocal(
 				}
 				continue
 			}
-			if err := copySourcesToSink(
-				[]string{m.relPath}, destForSingle, st.cfg.Config.WorkingDir,
+			if err := copyMatchedSourcesToSink(
+				[]matchedSource{m}, destForSingle, st.cfg.Config.WorkingDir,
 				s.exec.opts.ContextDir, nil, s.plan, true,
 				sink, uid, gid, explicitOwner, chmodMode,
 			); err != nil {
@@ -1259,9 +1380,13 @@ func (s *buildSession) applyAddLocal(
 		}
 	}
 
-	if len(plainSrcs) > 0 {
-		return copySourcesToSink(
-			plainSrcs, cmd.DestPath, st.cfg.Config.WorkingDir,
+	if len(plainMatches) > 0 {
+		dest := cmd.DestPath
+		if (len(cmd.SourcePaths)+len(cmd.SourceContents)) > 1 && len(plainMatches) == 1 && !strings.HasSuffix(dest, "/") {
+			dest += "/"
+		}
+		return copyMatchedSourcesToSink(
+			plainMatches, dest, st.cfg.Config.WorkingDir,
 			s.exec.opts.ContextDir, nil, s.plan, true,
 			sink, uid, gid, explicitOwner, chmodMode,
 		)
@@ -1314,7 +1439,12 @@ func (s *buildSession) applyRunCommand(
 	}
 	maps.Copy(excludeUnchanged, runMounts.exclude)
 
-	runCmd := resolveCmdLine(st.shellCmd, cmd.ShellDependantCmdLine)
+	runCmd, heredocCleanup, err := s.prepareRunCommandLine(st, cmd, &runMounts.binds, excludeUnchanged)
+	if err != nil {
+		runMounts.cleanup()
+		restore()
+		return err
+	}
 	spec := PRootExecSpec{
 		PRootBin:   s.exec.opts.PRootBin,
 		Rootfs:     st.rootfs,
@@ -1338,6 +1468,7 @@ func (s *buildSession) applyRunCommand(
 		&s.stickyNoSeccomp,
 		s.exec.opts.Logger,
 	)
+	heredocCleanup()
 	runMounts.cleanup()
 	restore()
 	if runErr != nil {
@@ -1480,7 +1611,7 @@ func (s *buildSession) resolveCopyFromSource(
 	fromSpec string,
 	curStageIdx int,
 ) (string, *MetaStore, error) {
-	if idx, ok := resolveStageRef(fromSpec, curStageIdx, s.stageByName); ok {
+	if idx, ok := resolveStageRefMapped(fromSpec, curStageIdx, s.stageByName, s.plan.StageIndexMap); ok {
 		rootfs, ok := s.stageRootfs[idx]
 		if !ok {
 			return "", nil, fmt.Errorf("COPY --from=%q stage %d rootfs was not materialized", fromSpec, idx)
@@ -1519,6 +1650,98 @@ func resolveCmdLine(shellCmd []string, line instructions.ShellDependantCmdLine) 
 		return out
 	}
 	return slices.Clone(line.CmdLine)
+}
+
+func newRawWordExpander(envSlice []string) instructions.SingleWordExpander {
+	lex := shell.NewLex('\\')
+	lex.SkipProcessQuotes = true
+	envs := shell.EnvsFromSlice(envSlice)
+	return func(word string) (string, error) {
+		res, err := lex.ProcessWordWithMatches(word, envs)
+		if err != nil {
+			return "", err
+		}
+		return res.Result, nil
+	}
+}
+
+func (s *buildSession) prepareRunCommandLine(
+	st *stageState,
+	cmd *instructions.RunCommand,
+	extraBinds *[]string,
+	exclude map[string]bool,
+) ([]string, func(), error) {
+	noop := func() {}
+	if len(cmd.Files) == 0 {
+		return resolveCmdLine(st.shellCmd, cmd.ShellDependantCmdLine), noop, nil
+	}
+	args := slices.Clone(cmd.CmdLine)
+	if len(args) != 1 || !cmd.PrependShell {
+		return nil, noop, fmt.Errorf("invalid RUN heredoc command: %v", args)
+	}
+	if heredoc := parser.MustParseHeredoc(args[0]); heredoc != nil {
+		data := cmd.Files[0].Data
+		if cmd.Files[0].Chomp {
+			data = parser.ChompHeredocContent(data)
+		}
+		if strings.HasPrefix(data, "#!") {
+			tmpDir := filepath.Join(s.exec.opts.WorkDir, "tmp")
+			if err := os.MkdirAll(tmpDir, defaultDirPerm); err != nil {
+				return nil, noop, err
+			}
+			tmpFile, err := os.CreateTemp(tmpDir, "run-heredoc-*")
+			if err != nil {
+				return nil, noop, err
+			}
+			if _, werr := io.WriteString(tmpFile, data); werr != nil {
+				_ = tmpFile.Close()
+				_ = os.Remove(tmpFile.Name())
+				return nil, noop, werr
+			}
+			if cerr := tmpFile.Close(); cerr != nil {
+				_ = os.Remove(tmpFile.Name())
+				return nil, noop, cerr
+			}
+			if merr := os.Chmod(tmpFile.Name(), 0o755); merr != nil {
+				_ = os.Remove(tmpFile.Name())
+				return nil, noop, merr
+			}
+			name := path.Base(strings.TrimSpace(cmd.Files[0].Name))
+			if name == "" || name == "." || name == "/" {
+				name = "script"
+			}
+			target := "/dev/pipes/" + name
+			rel, restoreTarget, err := ensureBindFileTarget(st.rootfs, target)
+			if err != nil {
+				_ = os.Remove(tmpFile.Name())
+				return nil, noop, fmt.Errorf("prepare RUN heredoc script target %q: %w", target, err)
+			}
+			exclude[rel] = true
+			*extraBinds = append(*extraBinds, tmpFile.Name()+":"+target)
+			cleanup := func() {
+				if restoreTarget != nil {
+					restoreTarget()
+				}
+				_ = os.Remove(tmpFile.Name())
+			}
+			return []string{target}, cleanup, nil
+		}
+		out := make([]string, 0, len(st.shellCmd)+1)
+		out = append(out, st.shellCmd...)
+		out = append(out, data)
+		return out, noop, nil
+	}
+	var b strings.Builder
+	b.WriteString(args[0])
+	for _, file := range cmd.Files {
+		b.WriteByte('\n')
+		b.WriteString(file.Data)
+		b.WriteString(file.Name)
+	}
+	out := make([]string, 0, len(st.shellCmd)+1)
+	out = append(out, st.shellCmd...)
+	out = append(out, b.String())
+	return out, noop, nil
 }
 
 func mergeEnvAndArgs(env []string, args map[string]string) []string {
