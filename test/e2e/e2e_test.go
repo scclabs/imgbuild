@@ -25,6 +25,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -112,9 +113,11 @@ var _ = Describe("imgbuild", Ordered, func() {
 
 	BeforeAll(func() {
 		By("checking that the operator is running")
-		Eventually(func() string {
-			return jsonpath(operatorNS, "deployment", "imgbuild", "{.status.availableReplicas}")
-		}, 2*time.Minute, 2*time.Second).Should(Equal("1"))
+		Eventually(func() int {
+			raw := strings.TrimSpace(jsonpath(operatorNS, "deployment", "imgbuild", "{.status.availableReplicas}"))
+			n, _ := strconv.Atoi(raw)
+			return n
+		}, 2*time.Minute, 2*time.Second).Should(BeNumerically(">=", 1))
 		args := jsonpath(operatorNS, "deployment", "imgbuild", "{.spec.template.spec.containers[0].args}")
 		m := regexp.MustCompile(`--registry=([^",]+)`).FindStringSubmatch(args)
 		Expect(m).NotTo(BeNil(), "the operator has no --registry")

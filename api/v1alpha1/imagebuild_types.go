@@ -136,6 +136,7 @@ type ImageBuildCache struct {
 // +kubebuilder:validation:XValidation:rule="has(self.git) || has(self.archive) || has(self.image) || has(self.dockerfile) || (has(self.baseImage) && (has(self.script) || has(self.packages)))",message="a git repository, an archive, an image, a Dockerfile, or baseImage with script/packages is required"
 // +kubebuilder:validation:XValidation:rule="!(has(self.git) && has(self.archive))",message="git and archive cannot both be set"
 // +kubebuilder:validation:XValidation:rule="!has(self.image) || (!has(self.git) && !has(self.archive) && !has(self.dockerfile) && !has(self.baseImage) && !has(self.script) && !has(self.packages) && !has(self.shell))",message="source.image cannot be combined with other source fields"
+// +kubebuilder:validation:XValidation:rule="!has(self.dockerfile) || (!has(self.baseImage) && !has(self.script) && !has(self.packages) && !has(self.shell))",message="source.dockerfile cannot be combined with baseImage, script, packages, or shell"
 // +kubebuilder:validation:XValidation:rule="(!has(self.script) && !has(self.packages) && !has(self.shell)) || has(self.baseImage)",message="baseImage is required when script, packages, or shell is set"
 // +kubebuilder:validation:XValidation:rule="!has(self.baseImage) || has(self.script) || has(self.packages)",message="script or packages is required when baseImage is set"
 type ImageBuildSource struct {
@@ -153,15 +154,18 @@ type ImageBuildSource struct {
 	// dockerfile is the Dockerfile content. When set it is used instead of the
 	// Dockerfile of the repository or archive.
 	// +optional
+	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=65536
 	Dockerfile string `json:"dockerfile,omitempty"`
 	// baseImage is the base image reference used with script and/or packages when no Dockerfile is provided.
 	// +optional
+	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=512
 	BaseImage string `json:"baseImage,omitempty"`
 	// script is a shell script run as root on top of baseImage when no Dockerfile is set.
 	// The base image's original USER is restored on the resulting image.
 	// +optional
+	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=65536
 	Script string `json:"script,omitempty"`
 	// packages installs structured apt, pip, and/or conda packages on top of baseImage

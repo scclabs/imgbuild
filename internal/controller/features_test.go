@@ -26,6 +26,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -303,5 +304,100 @@ func TestImageBuildCachePVCExistsCheck(t *testing.T) {
 		if v.PersistentVolumeClaim != nil {
 			t.Fatalf("missing cache PVC must not be mounted: %+v", v)
 		}
+	}
+}
+
+func TestFailedBuildSetsCompletionTimeAndRespectsTTLAndGuardBlocksUnstructured(t *testing.T) {
+	s := newTestScheme(t)
+	createdAt := metav1.NewTime(time.Now().Add(-2 * time.Hour))
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "team-a"}}
+	bns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+		Name: "team-a-build",
+		Labels: map[string]string{
+			naming.LabelManagedBy:       naming.ManagedBy,
+			naming.LabelSourceNamespace: "team-a",
+			podSecurityEnforce:          imagebuild.PodSecurityLevel,
+		},
+	}}
+	pushSec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: naming.DefaultPushSecretName, Namespace: "team-a-build"},
+		Type:       corev1.SecretTypeDockerConfigJson,
+		Data:       map[string][]byte{corev1.DockerConfigJsonKey: []byte(`{"auths":{}}`)},
+	}
+	ib := &v1.ImageBuild{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "failed-ttl-build",
+			Namespace:         "team-a",
+			CreationTimestamp: createdAt,
+		},
+		Spec: v1.ImageBuildSpec{
+			Source:      v1.ImageBuildSource{Dockerfile: "FROM scratch\n"},
+			Destination: v1.ImageBuildDestination{Repository: "app", Tags: []v1.ImageBuildTag{"v1"}},
+		},
+	}
+	failedJob := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "failed-ttl-build",
+			Namespace: "team-a-build",
+			Labels:    map[string]string{naming.LabelImageBuild: "failed-ttl-build"},
+		},
+		Status: batchv1.JobStatus{
+			Conditions: []batchv1.JobCondition{{
+				Type:    batchv1.JobFailed,
+				Status:  corev1.ConditionTrue,
+				Reason:  "BackoffLimitExceeded",
+				Message: "Job has reached the specified backoff limit",
+			}},
+		},
+	}
+
+	c := fake.NewClientBuilder().
+		WithScheme(s).
+		WithStatusSubresource(&v1.ImageBuild{}).
+		WithObjects(ns, bns, pushSec, ib, failedJob).
+		WithIndex(&corev1.Pod{}, indexPodBuildKey, func(o client.Object) []string {
+			return []string{podBuildKey(o.GetNamespace(), o.GetLabels()[naming.LabelImageBuild])}
+		}).
+		Build()
+
+	guarded := NewGuardedClient(c, "imgbuild-system")
+	u := &unstructured.Unstructured{}
+	u.SetAPIVersion("v1")
+	u.SetKind("Secret")
+	u.SetNamespace("team-a-build")
+	u.SetName("sneaky")
+	if err := guarded.Create(context.Background(), u); err == nil {
+		t.Fatal("expected guardedClient to block unstructured Secret write")
+	}
+
+	r := &ImageBuildReconciler{
+		Client:    guarded,
+		APIReader: c,
+		Config:    imagebuild.Config{Registry: "harbor.example.com", CompletedBuildTTL: time.Hour},
+	}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "team-a", Name: "failed-ttl-build"}}
+
+	// First reconcile transitions ImageBuild to Failed with a non-nil CompletionTime.
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("reconcile failed build: %v", err)
+	}
+	var got v1.ImageBuild
+	if err := c.Get(context.Background(), req.NamespacedName, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != v1.ImageBuildFailed || got.Status.CompletionTime == nil {
+		t.Fatalf("expected Failed phase with non-nil CompletionTime, got %+v", got.Status)
+	}
+
+	// Second reconcile must NOT immediately delete the failed build despite CreationTimestamp being 2h old.
+	res, err := r.Reconcile(context.Background(), req)
+	if err != nil {
+		t.Fatalf("reconcile terminal TTL check: %v", err)
+	}
+	if res.RequeueAfter <= 0 {
+		t.Fatalf("expected positive RequeueAfter before CompletedBuildTTL expires, got %v", res.RequeueAfter)
+	}
+	if err := c.Get(context.Background(), req.NamespacedName, &got); err != nil {
+		t.Fatalf("failed build was prematurely deleted before CompletedBuildTTL: %v", err)
 	}
 }

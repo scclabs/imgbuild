@@ -156,6 +156,10 @@ type Policy struct {
 	// StrictProxyDNS causes proxy routing to fail closed when the target hostname
 	// cannot be resolved locally before forwarding to an upstream HTTP/HTTPS proxy.
 	StrictProxyDNS bool
+
+	// allowedEndpoints permits exact host:port proxy endpoints at private IPs
+	// without opening unrelated ports on the proxy host when NO_PROXY matches.
+	allowedEndpoints map[string]bool
 }
 
 // LoadRootCAs loads PEM certificates from caFile and appends them to a copy of the
@@ -256,11 +260,18 @@ func (p *Policy) hostAllowed(host string) bool {
 	return false
 }
 
-// CheckIP reports whether host may be reached at ip.
-// Loopback, link-local (including cloud metadata), unspecified, multicast and
-// broadcast addresses are always blocked and cannot be bypassed by AllowedCIDRs
-// or AllowedHosts (except loopback in tests via AllowLoopback).
-func (p *Policy) CheckIP(host string, ip netip.Addr) error {
+func (p *Policy) endpointAllowed(host, port string) bool {
+	if len(p.allowedEndpoints) == 0 {
+		return false
+	}
+	h := NormalizeHost(host)
+	if h == "" || port == "" {
+		return false
+	}
+	return p.allowedEndpoints[net.JoinHostPort(h, port)]
+}
+
+func (p *Policy) checkIPForEndpoint(host, port string, ip netip.Addr) error {
 	ip = ip.Unmap()
 	if ip.IsLoopback() && p.AllowLoopback {
 		return nil
@@ -273,10 +284,18 @@ func (p *Policy) CheckIP(host string, ip netip.Addr) error {
 			return nil
 		}
 	}
-	if isPrivate(ip) && !p.hostAllowed(host) {
+	if isPrivate(ip) && !p.hostAllowed(host) && !p.endpointAllowed(host, port) {
 		return fmt.Errorf("%w: %s resolves to private address %s", ErrBlocked, host, ip)
 	}
 	return nil
+}
+
+// CheckIP reports whether host may be reached at ip.
+// Loopback, link-local (including cloud metadata), unspecified, multicast and
+// broadcast addresses are always blocked and cannot be bypassed by AllowedCIDRs
+// or AllowedHosts (except loopback in tests via AllowLoopback).
+func (p *Policy) CheckIP(host string, ip netip.Addr) error {
+	return p.checkIPForEndpoint(host, "", ip)
 }
 
 // CheckHost rejects host names that are always blocked, unless allowed.
@@ -359,7 +378,7 @@ func (p *Policy) DialContext(d *net.Dialer) func(ctx context.Context, network, a
 		}
 		var lastErr error
 		for _, a := range addrs {
-			if cerr := p.CheckIP(host, a); cerr != nil {
+			if cerr := p.checkIPForEndpoint(host, port, a); cerr != nil {
 				lastErr = cerr
 				continue
 			}
@@ -385,9 +404,18 @@ func (p *Policy) Transport(insecureTLS bool) *http.Transport {
 	if strings.TrimSpace(p.HTTPProxy) != "" || strings.TrimSpace(p.HTTPSProxy) != "" {
 		cp := *p
 		cp.AllowedHosts = slices.Clone(p.AllowedHosts)
+		cp.allowedEndpoints = make(map[string]bool, 2)
 		for _, raw := range []string{p.HTTPProxy, p.HTTPSProxy} {
 			if u, err := parseProxyURL(raw); err == nil && u != nil && u.Hostname() != "" {
-				cp.AllowedHosts = append(cp.AllowedHosts, u.Hostname())
+				port := u.Port()
+				if port == "" {
+					if u.Scheme == schemeHTTPS {
+						port = "443"
+					} else {
+						port = "80"
+					}
+				}
+				cp.allowedEndpoints[net.JoinHostPort(NormalizeHost(u.Hostname()), port)] = true
 			}
 		}
 		dialPolicy = &cp

@@ -101,7 +101,10 @@ func Copy(ctx context.Context, opts CopyOptions) (*TerminationResult, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse source manifest %q: %w", opts.Source, err)
 	}
-	sizeBytes, layerCount := imageSizeAndLayerCount(rawManifest, manifest)
+	sizeBytes, layerCount, err := imageSizeAndLayerCount(rawManifest, manifest)
+	if err != nil {
+		return nil, fmt.Errorf("inspect source manifest %q: %w", opts.Source, err)
+	}
 	if opts.MaxImageBytes > 0 && sizeBytes > opts.MaxImageBytes {
 		return nil, fmt.Errorf("source image size %d bytes exceeds maximum allowed size %d bytes",
 			sizeBytes, opts.MaxImageBytes)
@@ -133,45 +136,85 @@ func addBoundedInt64(cur, delta int64) (int64, error) {
 	return cur + delta, nil
 }
 
+const maxNestedIndexDepth = 8
+
 func computeIndexSizeAndCount(idx v1.ImageIndex) (int64, int32, error) {
-	raw, err := idx.RawManifest()
+	seenBlobs := map[string]bool{}
+	seenIndexes := map[string]bool{}
+	var total int64
+	count, err := accumulateIndexSize(idx, 0, &total, seenBlobs, seenIndexes)
 	if err != nil {
 		return 0, 0, err
+	}
+	return total, count, nil
+}
+
+func accumulateIndexSize(
+	idx v1.ImageIndex,
+	depth int,
+	total *int64,
+	seenBlobs, seenIndexes map[string]bool,
+) (int32, error) {
+	if depth > maxNestedIndexDepth {
+		return 0, fmt.Errorf("image index nesting exceeds maximum depth (%d)", maxNestedIndexDepth)
+	}
+	raw, err := idx.RawManifest()
+	if err != nil {
+		return 0, err
 	}
 	im, err := idx.IndexManifest()
 	if err != nil {
-		return 0, 0, err
+		return 0, err
 	}
-	seenBlobs := map[string]bool{}
-	total := int64(len(raw))
+	if *total, err = addBoundedInt64(*total, int64(len(raw))); err != nil {
+		return 0, err
+	}
 	for _, desc := range im.Manifests {
-		if total, err = addBoundedInt64(total, desc.Size); err != nil {
-			return 0, 0, err
-		}
-		if desc.MediaType.IsImage() {
+		switch {
+		case desc.MediaType.IsIndex():
+			key := desc.Digest.String()
+			if seenIndexes[key] {
+				continue
+			}
+			seenIndexes[key] = true
+			childIdx, ierr := idx.ImageIndex(desc.Digest)
+			if ierr != nil {
+				return 0, fmt.Errorf("read nested image index %s: %w", desc.Digest, ierr)
+			}
+			if _, nerr := accumulateIndexSize(childIdx, depth+1, total, seenBlobs, seenIndexes); nerr != nil {
+				return 0, nerr
+			}
+		case desc.MediaType.IsImage():
+			if *total, err = addBoundedInt64(*total, desc.Size); err != nil {
+				return 0, err
+			}
 			img, ierr := idx.Image(desc.Digest)
 			if ierr != nil {
-				return 0, 0, fmt.Errorf("read child image %s: %w", desc.Digest, ierr)
+				return 0, fmt.Errorf("read child image %s: %w", desc.Digest, ierr)
 			}
 			m, merr := img.Manifest()
 			if merr != nil || m == nil {
-				return 0, 0, fmt.Errorf("read child manifest %s: %w", desc.Digest, merr)
+				return 0, fmt.Errorf("read child manifest %s: %w", desc.Digest, merr)
 			}
 			if !seenBlobs[m.Config.Digest.String()] {
 				seenBlobs[m.Config.Digest.String()] = true
-				if total, err = addBoundedInt64(total, m.Config.Size); err != nil {
-					return 0, 0, err
+				if *total, err = addBoundedInt64(*total, m.Config.Size); err != nil {
+					return 0, err
 				}
 			}
 			for _, l := range m.Layers {
 				if !seenBlobs[l.Digest.String()] {
 					seenBlobs[l.Digest.String()] = true
-					if total, err = addBoundedInt64(total, l.Size); err != nil {
-						return 0, 0, err
+					if *total, err = addBoundedInt64(*total, l.Size); err != nil {
+						return 0, err
 					}
 				}
 			}
+		default:
+			if *total, err = addBoundedInt64(*total, desc.Size); err != nil {
+				return 0, err
+			}
 		}
 	}
-	return total, int32(len(im.Manifests)), nil
+	return int32(len(im.Manifests)), nil
 }

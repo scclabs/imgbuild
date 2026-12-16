@@ -75,6 +75,9 @@ type PlannedDockerfile struct {
 	// that consumes it via COPY --from or RUN --mount=type=bind,from= so its
 	// unpacked rootfs can be reclaimed immediately once no later stage needs it.
 	LastConsumerStage map[int]int
+	// StageIndexMap maps original pre-pruned stage indices to pruned stage indices
+	// when --target removes unused stages.
+	StageIndexMap map[int]int
 }
 
 // maxDockerfileBytes bounds the Dockerfile read by PlanDockerfile.
@@ -105,7 +108,7 @@ func PlanDockerfileWithOptions(
 	buildArgs map[string]string,
 	opts PlanOptions,
 ) (*PlannedDockerfile, error) {
-	dfFile, err := os.Open(dockerfilePath)
+	dfFile, err := openSandboxedDockerfile(dockerfilePath, contextDir)
 	if err != nil {
 		return nil, fmt.Errorf("open dockerfile %q: %w", dockerfilePath, err)
 	}
@@ -113,6 +116,45 @@ func PlanDockerfileWithOptions(
 	return planDockerfile(
 		io.LimitReader(dfFile, maxDockerfileBytes), dockerfilePath, contextDir, platform, buildArgs, opts,
 	)
+}
+
+func openSandboxedDockerfile(dockerfilePath, contextDir string) (*os.File, error) {
+	absDF, err1 := filepath.Abs(dockerfilePath)
+	absCtx, err2 := filepath.Abs(contextDir)
+	if err1 == nil && err2 == nil && isWithinRoot(absCtx, absDF) {
+		rel, rerr := filepath.Rel(absCtx, absDF)
+		if rerr != nil {
+			return nil, rerr
+		}
+		f, oerr := os.OpenInRoot(absCtx, rel)
+		if oerr != nil {
+			return nil, oerr
+		}
+		info, serr := f.Stat()
+		if serr != nil {
+			_ = f.Close()
+			return nil, serr
+		}
+		if !info.Mode().IsRegular() {
+			_ = f.Close()
+			return nil, fmt.Errorf("dockerfile %q is not a regular file", dockerfilePath)
+		}
+		return f, nil
+	}
+	f, err := os.Open(dockerfilePath)
+	if err != nil {
+		return nil, err
+	}
+	info, serr := f.Stat()
+	if serr != nil {
+		_ = f.Close()
+		return nil, serr
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("dockerfile %q is not a regular file", dockerfilePath)
+	}
+	return f, nil
 }
 
 func planDockerfile(
@@ -198,9 +240,12 @@ func planDockerfile(
 		copyFromDeps[idx] = deps
 	}
 
+	var stageIndexMap map[int]int
 	if target := strings.TrimSpace(opts.Target); target != "" {
 		var perr error
-		planned, needCopyFrom, copyFromDeps, perr = pruneStagesForTarget(planned, stageByName, copyFromDeps, target)
+		planned, needCopyFrom, copyFromDeps, stageIndexMap, perr = pruneStagesForTarget(
+			planned, stageByName, copyFromDeps, target,
+		)
 		if perr != nil {
 			return nil, perr
 		}
@@ -229,6 +274,7 @@ func planDockerfile(
 		HasIgnoreExceptions: hasIgnoreExceptions,
 		NeedCopyFrom:        needCopyFrom,
 		LastConsumerStage:   lastConsumer,
+		StageIndexMap:       stageIndexMap,
 	}, nil
 }
 
@@ -249,10 +295,10 @@ func pruneStagesForTarget(
 	stageByName map[string]int,
 	copyFromDeps map[int][]int,
 	target string,
-) ([]PlannedStage, map[int]bool, map[int][]int, error) {
+) ([]PlannedStage, map[int]bool, map[int][]int, map[int]int, error) {
 	targetIdx, ok := stageByName[strings.ToLower(target)]
 	if !ok {
-		return nil, nil, nil, fmt.Errorf("target stage %q not found in Dockerfile", target)
+		return nil, nil, nil, nil, fmt.Errorf("target stage %q not found in Dockerfile", target)
 	}
 	reachable := map[int]bool{targetIdx: true}
 	queue := []int{targetIdx}
@@ -286,30 +332,6 @@ func pruneStagesForTarget(
 		}
 		out = append(out, cp)
 	}
-	// Rewrite numeric stage references in COPY --from=<idx> and RUN --mount=type=bind,from=<idx>
-	// so pruned stages keep pointing to the right renumbered stage index.
-	for i := range out {
-		for _, cmd := range out[i].Commands {
-			switch c := cmd.(type) {
-			case *instructions.CopyCommand:
-				if idx, err := strconv.Atoi(c.From); err == nil {
-					if mapped, ok := oldToNew[idx]; ok {
-						c.From = strconv.Itoa(mapped)
-					}
-				}
-			case *instructions.RunCommand:
-				for _, m := range instructions.GetMounts(c) {
-					if m.Type == instructions.MountTypeBind && m.From != "" {
-						if idx, err := strconv.Atoi(m.From); err == nil {
-							if mapped, ok := oldToNew[idx]; ok {
-								m.From = strconv.Itoa(mapped)
-							}
-						}
-					}
-				}
-			}
-		}
-	}
 	newNeedCopy := make(map[int]bool)
 	newCopyDeps := make(map[int][]int, len(out))
 	for oldIdx := range reachable {
@@ -321,23 +343,44 @@ func pruneStagesForTarget(
 			}
 		}
 	}
-	return out, newNeedCopy, newCopyDeps, nil
+	return out, newNeedCopy, newCopyDeps, oldToNew, nil
+}
+
+func stripExecutorImageTagAndDigest(imageRef string) string {
+	noDigest, _, _ := strings.Cut(imageRef, "@")
+	lastSlash := strings.LastIndex(noDigest, "/")
+	if colon := strings.Index(noDigest[lastSlash+1:], ":"); colon >= 0 {
+		return noDigest[:lastSlash+1+colon]
+	}
+	return noDigest
+}
+
+func hasInvalidExecutorImagePath(imageRef string) bool {
+	repo := stripExecutorImageTagAndDigest(strings.TrimSpace(imageRef))
+	if repo == "" || strings.HasPrefix(repo, "/") || strings.HasSuffix(repo, "/") || strings.Contains(repo, "//") {
+		return true
+	}
+	for seg := range strings.SplitSeq(repo, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 func matchesAllowedBaseImage(baseImage string, prefixes []string) bool {
 	img := strings.ToLower(strings.TrimSpace(baseImage))
-	// Strip digest/tag suffix when comparing exact match against a prefix.
-	imgNoTag := img
-	if i := strings.IndexAny(imgNoTag, "@:"); i > strings.LastIndex(imgNoTag, "/") {
-		imgNoTag = imgNoTag[:i]
+	if hasInvalidExecutorImagePath(img) {
+		return false
 	}
+	imgNoTag := stripExecutorImageTagAndDigest(img)
 	for _, raw := range prefixes {
 		p := strings.ToLower(strings.TrimSpace(raw))
 		if p == "" {
 			continue
 		}
 		trimmed := strings.TrimSuffix(p, "/")
-		if imgNoTag == trimmed || strings.HasPrefix(img, trimmed+"/") {
+		if imgNoTag == trimmed || strings.HasPrefix(imgNoTag, trimmed+"/") {
 			return true
 		}
 	}
@@ -373,8 +416,10 @@ func seedBuiltinPlatformArgs(platform v1.Platform) map[string]string {
 }
 
 func loadDockerIgnore(contextDir string) (*patternmatcher.PatternMatcher, bool, error) {
-	ignorePath := filepath.Join(contextDir, ".dockerignore")
-	f, err := os.Open(ignorePath)
+	if strings.TrimSpace(contextDir) == "" {
+		return nil, false, nil
+	}
+	f, err := os.OpenInRoot(contextDir, ".dockerignore")
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, false, nil
@@ -382,8 +427,15 @@ func loadDockerIgnore(contextDir string) (*patternmatcher.PatternMatcher, bool, 
 		return nil, false, fmt.Errorf("open .dockerignore: %w", err)
 	}
 	defer func() { _ = f.Close() }()
+	info, serr := f.Stat()
+	if serr != nil {
+		return nil, false, fmt.Errorf("stat .dockerignore: %w", serr)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, false, fmt.Errorf(".dockerignore must be a regular file")
+	}
 
-	patterns, err := ignorefile.ReadAll(f)
+	patterns, err := ignorefile.ReadAll(io.LimitReader(f, maxDockerfileBytes))
 	if err != nil {
 		return nil, false, fmt.Errorf("parse .dockerignore: %w", err)
 	}
@@ -535,7 +587,18 @@ func markCopyFromReferences(
 }
 
 func resolveStageRef(from string, curStage int, stageByName map[string]int) (int, bool) {
+	return resolveStageRefMapped(from, curStage, stageByName, nil)
+}
+
+func resolveStageRefMapped(from string, curStage int, stageByName map[string]int, indexMap map[int]int) (int, bool) {
 	if idx, err := strconv.Atoi(from); err == nil {
+		if indexMap != nil {
+			mapped, ok := indexMap[idx]
+			if !ok || mapped < 0 || mapped >= curStage {
+				return 0, false
+			}
+			return mapped, true
+		}
 		if idx >= 0 && idx < curStage {
 			return idx, true
 		}

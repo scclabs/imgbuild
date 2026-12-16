@@ -147,7 +147,7 @@ spec:
             {{- with .Values.config.succeededJobTTL }}
             - --succeeded-job-ttl={{ . }}
             {{- end }}
-            {{- if and .Values.config.completedBuildTTL (ne .Values.config.completedBuildTTL "0s") }}
+            {{- if and .Values.config.completedBuildTTL (ne (toString .Values.config.completedBuildTTL) "0s") }}
             - --completed-build-ttl={{ .Values.config.completedBuildTTL }}
             {{- end }}
             {{- $conc := .Values.config.concurrency | default dict }}

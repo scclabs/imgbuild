@@ -53,9 +53,14 @@ func namespaceMeta() *metav1.PartialObjectMetadata {
 	return ns
 }
 
+const (
+	patchKeyMetadata = "metadata"
+	patchKeyLabels   = "labels"
+)
+
 // labelsPatch is a JSON merge patch that sets the given labels.
 func labelsPatch(l map[string]string) []byte {
-	b, _ := json.Marshal(map[string]any{"metadata": map[string]any{"labels": l}})
+	b, _ := json.Marshal(map[string]any{patchKeyMetadata: map[string]any{patchKeyLabels: l}})
 	return b
 }
 
@@ -287,8 +292,16 @@ func hasBuildLabel(o client.Object) bool {
 
 func imageBuildPredicate() predicate.Predicate {
 	return predicate.Funcs{
-		CreateFunc:  func(event.CreateEvent) bool { return true },
-		DeleteFunc:  func(event.DeleteEvent) bool { return false },
+		CreateFunc: func(event.CreateEvent) bool { return true },
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			b, ok := e.Object.(*v1.ImageBuild)
+			if !ok {
+				return true
+			}
+			// Reconcile deleted non-terminal builds so concurrency slots and pending
+			// gauges are released even when finalizers were stripped externally.
+			return !isTerminalPhase(b.Status.Phase) || len(b.Finalizers) > 0
+		},
 		GenericFunc: func(event.GenericEvent) bool { return false },
 		UpdateFunc: func(e event.UpdateEvent) bool {
 			if e.ObjectOld == nil || e.ObjectNew == nil {

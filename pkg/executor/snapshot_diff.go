@@ -48,6 +48,7 @@ type SnapshotEntry struct {
 	Mode        fs.FileMode
 	Size        int64
 	ModTimeNano int64
+	CtimeNano   int64
 	Linkname    string
 	DevIno      devIno
 	IsDir       bool
@@ -229,6 +230,7 @@ func snapshotEntryFor(fullPath string, info fs.FileInfo) (SnapshotEntry, bool) {
 		Mode:        m,
 		Size:        info.Size(),
 		ModTimeNano: info.ModTime().UnixNano(),
+		CtimeNano:   statCtimeNano(info),
 		IsDir:       info.IsDir(),
 		IsSymlink:   m&os.ModeSymlink != 0,
 		IsFifo:      m&os.ModeNamedPipe != 0,
@@ -329,7 +331,8 @@ func BuildDiffLayer(
 	// Scan post without sorting all N entries up front; only the K changed items are sorted below.
 	for relPath, cur := range post {
 		prev, existed := pre[relPath]
-		if existed && snapshotEqual(prev, cur) {
+		metaAttrChanged := existed && isAttrOnlyChange(prev, cur, ms, relPath)
+		if existed && snapshotEqual(prev, cur) && !metaAttrChanged {
 			continue
 		}
 		if excludeUnchanged[relPath] && existed &&
@@ -337,10 +340,13 @@ func BuildDiffLayer(
 			continue
 		}
 		// Skip existing directories whose file type and full mode bits did not change (only mtime bumped by child edits).
-		if cur.IsDir && existed && prev.IsDir && fullModeFromFS(cur.Mode) == fullModeFromFS(prev.Mode) {
+		if cur.IsDir && existed && prev.IsDir && fullModeFromFS(cur.Mode) == fullModeFromFS(prev.Mode) && !metaAttrChanged {
 			continue
 		}
-		meta := mergeSnapshotMeta(relPath, cur, prev, existed, ms, defaultUID, defaultGID)
+		if existed && prev.IsDir && !cur.IsDir {
+			ms.DeleteTree(relPath)
+		}
+		meta := mergeSnapshotMeta(relPath, cur, prev, existed, metaAttrChanged, ms, defaultUID, defaultGID)
 		ms.Set(relPath, meta)
 		items = append(items, diffItem{relPath: relPath, entry: cur, meta: meta})
 	}
@@ -358,6 +364,27 @@ func BuildDiffLayer(
 	return true, nil
 }
 
+func hasNonDirAncestorInPost(relPath string, post map[string]SnapshotEntry) bool {
+	for p := path.Dir(relPath); p != "." && p != ""; p = path.Dir(p) {
+		if entry, exists := post[p]; exists && !entry.IsDir {
+			return true
+		}
+	}
+	return false
+}
+
+func isAttrOnlyChange(prev, cur SnapshotEntry, ms *MetaStore, relPath string) bool {
+	if cur.IsSymlink || cur.CtimeNano == 0 || prev.CtimeNano == 0 || cur.CtimeNano == prev.CtimeNano {
+		return false
+	}
+	if cur.ModTimeNano != prev.ModTimeNano || cur.Size != prev.Size ||
+		cur.IsDir != prev.IsDir || cur.IsFifo != prev.IsFifo {
+		return false
+	}
+	oldMeta, ok := ms.Get(relPath)
+	return ok && oldMeta.Mode != fullModeFromFS(cur.Mode)
+}
+
 func collectDeletedPaths(pre, post map[string]SnapshotEntry, excluded map[string]bool) []string {
 	var raw []string
 	for relPath := range pre {
@@ -365,6 +392,9 @@ func collectDeletedPaths(pre, post map[string]SnapshotEntry, excluded map[string
 			continue
 		}
 		if _, exists := post[relPath]; !exists {
+			if hasNonDirAncestorInPost(relPath, post) {
+				continue
+			}
 			raw = append(raw, relPath)
 		}
 	}
@@ -382,7 +412,7 @@ func collectDeletedPaths(pre, post map[string]SnapshotEntry, excluded map[string
 func mergeSnapshotMeta(
 	relPath string,
 	cur, prev SnapshotEntry,
-	existed bool,
+	existed, metaAttrChanged bool,
 	ms *MetaStore,
 	defaultUID, defaultGID int,
 ) FileMeta {
@@ -398,7 +428,7 @@ func mergeSnapshotMeta(
 	}
 
 	mode := fullModeFromFS(cur.Mode)
-	if sameType && hasOld {
+	if sameType && hasOld && !metaAttrChanged {
 		if fullModeFromFS(cur.Mode) == fullModeFromFS(prev.Mode) {
 			mode = oldMeta.Mode
 		} else {

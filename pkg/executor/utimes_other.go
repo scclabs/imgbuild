@@ -18,7 +18,10 @@ limitations under the License.
 
 package executor
 
-import "time"
+import (
+	"io/fs"
+	"time"
+)
 
 // restoreSymlinkTimes is a no-op where symlink timestamps cannot be set.
 func restoreSymlinkTimes(string, time.Time) {}
@@ -26,3 +29,5 @@ func restoreSymlinkTimes(string, time.Time) {}
 func isReadOnlyFS(string) bool { return false }
 
 func withDirLock(_ string, _ bool, fn func() error) error { return fn() }
+
+func statCtimeNano(fs.FileInfo) int64 { return 0 }

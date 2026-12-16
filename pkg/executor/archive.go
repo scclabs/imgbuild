@@ -86,7 +86,7 @@ func FetchArchive(ctx context.Context, o ArchiveOptions) error {
 		return fmt.Errorf("archive url must not embed credentials")
 	}
 	if u.Hostname() == "" {
-		return fmt.Errorf("archive url %q has no host", o.URL)
+		return fmt.Errorf("archive url %q has no host", netguard.SanitizeSourceURL(o.URL))
 	}
 
 	rootCAs, err := loadOptionalRootCAs(o.CAFile)
@@ -131,13 +131,14 @@ func FetchArchive(ctx context.Context, o ArchiveOptions) error {
 			req.SetBasicAuth(user, secret)
 		}
 	}
+	safeURL := netguard.SanitizeSourceURL(u.String())
 	resp, err := client.Do(req)
 	if err != nil {
-		return redactSecret(fmt.Errorf("download archive %q: %w", o.URL, err), secretVal)
+		return redactSecret(fmt.Errorf("download archive %q: %w", safeURL, err), secretVal)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("download archive %q: unexpected HTTP status %d", o.URL, resp.StatusCode)
+		return fmt.Errorf("download archive %q: unexpected HTTP status %d", safeURL, resp.StatusCode)
 	}
 
 	tmpDir := os.Getenv("TMPDIR")
@@ -271,7 +272,7 @@ func extractArchiveFile(archivePath, dest string, strip int, limits Limits) erro
 			return err
 		}
 	}
-	return nil
+	return verifyAllSymlinksInRoot(root, dest)
 }
 
 func extractZipFile(archivePath, dest string, strip int, limits Limits) error {
@@ -319,7 +320,7 @@ func extractZipFile(archivePath, dest string, strip int, limits Limits) error {
 			}
 		}
 	}
-	return nil
+	return verifyAllSymlinksInRoot(root, dest)
 }
 
 func extractZipRegFile(root *os.Root, rel string, zf *zip.File, limits Limits, totalBytes *int64) error {
@@ -482,21 +483,12 @@ func extractArchiveRegFile(
 }
 
 func extractArchiveSymlink(root *os.Root, dest, rel string, hdr *tar.Header) error {
-	linkDest := path.Clean(strings.ReplaceAll(hdr.Linkname, "\\", "/"))
-	if strings.HasPrefix(linkDest, "/") || filepath.IsAbs(hdr.Linkname) {
-		return fmt.Errorf("archive symlink %q points to absolute path %q", hdr.Name, hdr.Linkname)
-	}
 	parentRel := path.Dir(rel)
 	if parentRel == "." {
 		parentRel = ""
 	}
-	joinedRel := path.Clean(path.Join(parentRel, linkDest))
-	if joinedRel == ".." || strings.HasPrefix(joinedRel, "../") {
-		return fmt.Errorf("archive symlink %q escapes destination", hdr.Name)
-	}
-	resolvedHost := filepath.Join(dest, filepath.FromSlash(joinedRel))
-	if !isWithinRoot(dest, resolvedHost) {
-		return fmt.Errorf("archive symlink %q escapes destination", hdr.Name)
+	if err := verifySymlinkTargetInRoot(root, parentRel, hdr.Linkname); err != nil {
+		return fmt.Errorf("archive symlink %q: %w", hdr.Name, err)
 	}
 	if parentRel != "" {
 		if err := mkdirAllInRoot(root, parentRel); err != nil {
@@ -504,7 +496,118 @@ func extractArchiveSymlink(root *os.Root, dest, rel string, hdr *tar.Header) err
 		}
 	}
 	_ = root.Remove(filepath.FromSlash(rel))
-	return root.Symlink(hdr.Linkname, filepath.FromSlash(rel))
+	if err := root.Symlink(hdr.Linkname, filepath.FromSlash(rel)); err != nil {
+		return err
+	}
+	_ = dest
+	return nil
+}
+
+func verifyAllSymlinksInRoot(root *os.Root, dest string) error {
+	return filepath.WalkDir(dest, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.Type()&os.ModeSymlink == 0 {
+			return nil
+		}
+		relOS, rerr := filepath.Rel(dest, p)
+		if rerr != nil || relOS == "." {
+			return rerr
+		}
+		rel := filepath.ToSlash(relOS)
+		target, lerr := root.Readlink(relOS)
+		if lerr != nil {
+			return lerr
+		}
+		parentRel := path.Dir(rel)
+		if parentRel == "." {
+			parentRel = ""
+		}
+		if verr := verifySymlinkTargetInRoot(root, parentRel, target); verr != nil {
+			return fmt.Errorf("archive symlink %q: %w", rel, verr)
+		}
+		return nil
+	})
+}
+
+func verifySymlinkTargetInRoot(root *os.Root, parentRel, linkTarget string) error {
+	return verifySymlinkWalk(
+		func(rel string) (os.FileInfo, error) { return root.Lstat(filepath.FromSlash(rel)) },
+		func(rel string) (string, error) { return root.Readlink(filepath.FromSlash(rel)) },
+		parentRel,
+		linkTarget,
+	)
+}
+
+func verifySymlinkTargetInDir(rootDir, parentRel, linkTarget string) error {
+	return verifySymlinkWalk(
+		func(rel string) (os.FileInfo, error) {
+			return os.Lstat(filepath.Join(rootDir, filepath.FromSlash(rel)))
+		},
+		func(rel string) (string, error) { return os.Readlink(filepath.Join(rootDir, filepath.FromSlash(rel))) },
+		parentRel,
+		linkTarget,
+	)
+}
+
+func verifySymlinkWalk(
+	lstatFn func(rel string) (os.FileInfo, error),
+	readlinkFn func(rel string) (string, error),
+	parentRel, linkTarget string,
+) error {
+	normTarget := strings.ReplaceAll(linkTarget, "\\", "/")
+	if strings.HasPrefix(normTarget, "/") || filepath.IsAbs(linkTarget) {
+		return fmt.Errorf("points to absolute path %q", linkTarget)
+	}
+	var stack []string
+	if parentRel != "" && parentRel != "." {
+		for seg := range strings.SplitSeq(parentRel, "/") {
+			if seg != "" && seg != "." {
+				stack = append(stack, seg)
+			}
+		}
+	}
+	remaining := strings.Split(normTarget, "/")
+	hops := 0
+	for idx := 0; idx < len(remaining); idx++ {
+		seg := remaining[idx]
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if len(stack) == 0 {
+				return fmt.Errorf("escapes destination (%q)", linkTarget)
+			}
+			stack = stack[:len(stack)-1]
+			continue
+		}
+		stack = append(stack, seg)
+		curRel := strings.Join(stack, "/")
+		info, err := lstatFn(curRel)
+		if err == nil && info.Mode()&os.ModeSymlink != 0 {
+			hops++
+			if hops > maxSymlinkHops {
+				return fmt.Errorf("too many symbolic links resolving %q", linkTarget)
+			}
+			subTarget, rerr := readlinkFn(curRel)
+			if rerr != nil {
+				return rerr
+			}
+			subNorm := strings.ReplaceAll(subTarget, "\\", "/")
+			if strings.HasPrefix(subNorm, "/") || filepath.IsAbs(subTarget) {
+				return fmt.Errorf("points to absolute path %q via %q", subTarget, curRel)
+			}
+			stack = stack[:len(stack)-1]
+			subParts := strings.Split(subNorm, "/")
+			next := make([]string, 0, len(subParts)+len(remaining)-idx-1)
+			next = append(next, subParts...)
+			next = append(next, remaining[idx+1:]...)
+			remaining = next
+			idx = -1
+		}
+	}
+	return nil
 }
 
 // ensureNoParentSymlinkInRoot verifies that none of the parent directory

@@ -202,3 +202,41 @@ func TestCloneRetriesFailedFetch(t *testing.T) {
 		})
 	}
 }
+
+func TestCloneSubmoduleNameWithSpacesBlocksSSRF(t *testing.T) {
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "src")
+	calls := filepath.Join(dir, "calls")
+	bin := filepath.Join(dir, "git")
+	// Fake git creates .gitmodules on checkout and serves `git config --file .gitmodules --null ...`.
+	script := "#!/bin/sh\n" +
+		"echo \"$*\" >> '" + calls + "'\n" +
+		"case \" $* \" in\n" +
+		"  *\" checkout \"*)\n" +
+		"    printf '[submodule \"foo bar\"]\\n\\tpath = sub\\n\\turl = https://169.254.169.254/latest/meta-data.git\\n' > '" + dest + "/.gitmodules'\n" +
+		"    exit 0;;\n" +
+		"  *\" --null --get-regexp \"*url*)\n" +
+		"    printf 'submodule.foo bar.url\\nhttps://169.254.169.254/latest/meta-data.git\\0'\n" +
+		"    exit 0;;\n" +
+		"  *\" --null --get-regexp \"*path*)\n" +
+		"    printf 'submodule.foo bar.path\\nsub\\0'\n" +
+		"    exit 0;;\n" +
+		"esac\n"
+	writeTestFile(t, bin, script, 0o755)
+
+	err := Clone(context.Background(), CloneOptions{
+		URL:           "https://127.0.0.1:8443/org/repo.git",
+		Dest:          dest,
+		Submodules:    true,
+		AllowLoopback: true,
+		GitBin:        bin,
+		Stderr:        io.Discard,
+	})
+	if err == nil {
+		t.Fatal("expected submodule with space in name pointing at 169.254.169.254 to be blocked")
+	}
+	logged, _ := os.ReadFile(calls)
+	if strings.Contains(string(logged), "submodule update") {
+		t.Fatalf("git submodule update must not execute when submodule URL fails SSRF validation:\n%s", logged)
+	}
+}

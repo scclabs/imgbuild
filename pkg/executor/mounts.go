@@ -252,16 +252,15 @@ func (s *buildSession) prepareBindMount(
 		return fmt.Errorf("stat bind mount source %q: %w", m.Source, err)
 	}
 	// PRoot -b mounts are read-write at the PRoot layer.
-	// - When binding from an earlier stage or external image (m.From != ""), ALWAYS
-	//   stage an isolated scratch copy (even for rw) so RUN mutations never corrupt
-	//   source stages or their MetaStores (matching BuildKit overlay semantics).
-	// - When binding read-only from ContextDir: if the mount itself is already
-	//   read-only at the OS layer (as in Kubernetes pods where /workspace/src is
-	//   mounted ReadOnly: true), verify no escaping symlinks and bind directly
-	//   without copying gigabytes of context; otherwise stage an isolated copy.
+	// - When binding from an earlier stage or external image (m.From != "") or rw (!m.ReadOnly),
+	//   ALWAYS stage an isolated scratch copy so RUN mutations never corrupt source stages,
+	//   MetaStores, or ContextDir (matching BuildKit overlay semantics).
+	// - When binding read-only from ContextDir on an already read-only OS mount (as in
+	//   Kubernetes pods where /workspace/src is mounted ReadOnly: true), verify no
+	//   escaping symlinks and bind directly without copying gigabytes of context.
 	bindHost := hostPath
-	needScratchCopy := strings.TrimSpace(m.From) != "" || (m.ReadOnly && !isReadOnlyFS(hostPath))
-	if !needScratchCopy && m.ReadOnly {
+	needScratchCopy := strings.TrimSpace(m.From) != "" || !m.ReadOnly || !isReadOnlyFS(hostPath)
+	if !needScratchCopy {
 		if err := verifyTreeNoEscapingSymlinks(srcRoot, hostPath); err != nil {
 			return fmt.Errorf("bind mount source %q contains escaping symlink: %w", m.Source, err)
 		}
@@ -332,15 +331,14 @@ func ensureBindDirTarget(rootfs, target string) (rel string, restore func(), err
 	} else if !errors.Is(serr, fs.ErrNotExist) {
 		return "", nil, serr
 	}
-	// Track the highest non-existent directory along the resolved path so placeholder dirs clean up accurately.
-	createdTop := firstMissingDir(rootfs, resolvedRel)
+	// Record every newly-created directory so restore removes only empty placeholders
+	// bottom-up, never destroying sibling files installed by RUN (e.g. under /etc/ssl).
+	createdDirs := collectMissingDirs(rootfs, resolvedRel)
 	if err := os.MkdirAll(hostPath, defaultDirPerm); err != nil {
 		return "", nil, err
 	}
 	return resolvedRel, func() {
-		if createdTop != "" {
-			_ = os.RemoveAll(createdTop)
-		}
+		removeEmptyDirsBottomUp(createdDirs)
 	}, nil
 }
 
@@ -356,26 +354,22 @@ func ensureBindFileTarget(rootfs, target string) (rel string, restore func(), er
 		return "", nil, serr
 	}
 	parentRel := path.Dir(resolvedRel)
-	var createdTop string
+	var createdDirs []string
 	if parentRel != "." && parentRel != "" {
-		createdTop = firstMissingDir(rootfs, parentRel)
+		createdDirs = collectMissingDirs(rootfs, parentRel)
 		if err := os.MkdirAll(filepath.Dir(hostPath), defaultDirPerm); err != nil {
 			return "", nil, err
 		}
 	}
 	f, ferr := os.OpenFile(hostPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, defaultRegPerm)
 	if ferr != nil {
-		if createdTop != "" {
-			_ = os.RemoveAll(createdTop)
-		}
+		removeEmptyDirsBottomUp(createdDirs)
 		return "", nil, ferr
 	}
 	_ = f.Close()
 	return resolvedRel, func() {
 		_ = os.Remove(hostPath)
-		if createdTop != "" {
-			_ = os.RemoveAll(createdTop)
-		}
+		removeEmptyDirsBottomUp(createdDirs)
 	}, nil
 }
 
@@ -477,12 +471,16 @@ func copyTreeSandboxed(srcRoot, srcDir, dstDir string) error {
 			if err != nil {
 				return err
 			}
-			// Ensure symlink target resolves inside srcRoot.
+			// Ensure symlink target resolves strictly inside srcRoot without clamping.
 			relFromRoot, err := filepath.Rel(srcRoot, p)
 			if err != nil {
 				return err
 			}
-			if _, _, err := ResolveInRootfs(srcRoot, filepath.ToSlash(relFromRoot), true); err != nil {
+			parentRel := path.Dir(filepath.ToSlash(relFromRoot))
+			if parentRel == "." {
+				parentRel = ""
+			}
+			if err := verifySymlinkTargetInDir(srcRoot, parentRel, target); err != nil {
 				return fmt.Errorf("symlink %q escapes bind root: %w", rel, err)
 			}
 			return os.Symlink(target, dst)
@@ -502,6 +500,34 @@ func copyTreeSandboxed(srcRoot, srcDir, dstDir string) error {
 }
 
 func verifyTreeNoEscapingSymlinks(srcRoot, target string) error {
+	info, err := os.Lstat(target)
+	if err != nil {
+		return err
+	}
+	checkOne := func(p string) error {
+		linkTarget, lerr := os.Readlink(p)
+		if lerr != nil {
+			return lerr
+		}
+		relFromRoot, rerr := filepath.Rel(srcRoot, p)
+		if rerr != nil {
+			return rerr
+		}
+		parentRel := path.Dir(filepath.ToSlash(relFromRoot))
+		if parentRel == "." {
+			parentRel = ""
+		}
+		if verr := verifySymlinkTargetInDir(srcRoot, parentRel, linkTarget); verr != nil {
+			return fmt.Errorf("symlink %q escapes bind root: %w", relFromRoot, verr)
+		}
+		return nil
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return checkOne(target)
+	}
+	if !info.IsDir() {
+		return nil
+	}
 	return filepath.WalkDir(target, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -509,28 +535,29 @@ func verifyTreeNoEscapingSymlinks(srcRoot, target string) error {
 		if d.Type()&os.ModeSymlink == 0 {
 			return nil
 		}
-		relFromRoot, err := filepath.Rel(srcRoot, p)
-		if err != nil {
-			return err
-		}
-		if _, _, err := ResolveInRootfs(srcRoot, filepath.ToSlash(relFromRoot), true); err != nil {
-			return fmt.Errorf("symlink %q escapes bind root: %w", relFromRoot, err)
-		}
-		return nil
+		return checkOne(p)
 	})
 }
 
-func firstMissingDir(rootfs, rel string) string {
-	parts := strings.Split(rel, "/")
+func collectMissingDirs(rootfs, rel string) []string {
+	var created []string
 	cur := rootfs
-	for _, p := range parts {
+	for p := range strings.SplitSeq(rel, "/") {
 		if p == "" || p == "." {
 			continue
 		}
 		cur = filepath.Join(cur, p)
 		if _, err := os.Lstat(cur); errors.Is(err, fs.ErrNotExist) {
-			return cur
+			created = append(created, cur)
 		}
 	}
-	return ""
+	return created
+}
+
+func removeEmptyDirsBottomUp(dirs []string) {
+	for _, d := range slices.Backward(dirs) {
+		if err := os.Remove(d); err != nil {
+			return
+		}
+	}
 }

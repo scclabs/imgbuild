@@ -94,10 +94,19 @@ func IsBuildNamespace(ns string) bool {
 }
 
 // IsProtectedNamespace reports whether ns is a system, reserved, or operator
-// namespace that imgbuild must never mutate. Build namespaces (<tenant>-build)
-// are not considered protected unless they match a protected prefix (e.g. kube-*)
-// or equal operatorNamespace.
+// namespace (or the derived *-build namespace of one) that imgbuild must never
+// mutate. Tenant build namespaces (<tenant>-build) remain writable.
 func IsProtectedNamespace(ns, operatorNamespace string) bool {
+	if isBaseProtectedNamespace(ns, operatorNamespace) {
+		return true
+	}
+	if IsBuildNamespace(ns) {
+		return isBaseProtectedNamespace(SourceOfBuildNamespace(ns), operatorNamespace)
+	}
+	return false
+}
+
+func isBaseProtectedNamespace(ns, operatorNamespace string) bool {
 	if ns == "" || strings.HasPrefix(ns, "kube-") || ns == "default" {
 		return true
 	}

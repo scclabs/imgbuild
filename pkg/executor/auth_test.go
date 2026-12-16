@@ -18,6 +18,7 @@ package executor
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -27,6 +28,8 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/google/go-containerregistry/pkg/authn"
+	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
 	"github.com/google/go-containerregistry/pkg/v1/empty"
 
@@ -100,5 +103,70 @@ func TestPushWithPreExchangedRegistryTokenSendsBearerDirectly(t *testing.T) {
 	}
 	if sawTokenServer {
 		t.Fatal("executor unexpectedly contacted /service/token instead of using pre-exchanged Bearer token")
+	}
+}
+
+func TestKeychainScopedJWTFallsBackForOtherReposOnSameRegistry(t *testing.T) {
+	payload := base64.RawURLEncoding.EncodeToString([]byte(
+		`{"access":[{"type":"repository","name":"team-a/app","actions":["pull"]}]}`,
+	))
+	scopedToken := "eyJhbGciOiJSUzI1NiJ9." + payload + ".sig"
+
+	userPullDir := t.TempDir()
+	jobPullDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(userPullDir, "01-user.json"), []byte(
+		`{"auths":{"harbor.example.com:7443":{"username":"user","password":"secret"}}}`,
+	), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	jobCfg, err := ocitoken.DockerConfigJSON("harbor.example.com:7443", scopedToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(jobPullDir, "02-job.json"), jobCfg, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	kc, err := LoadKeychain([]string{userPullDir, jobPullDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Covered repo uses the pre-exchanged Bearer token.
+	appRepo, err := name.NewRepository("harbor.example.com:7443/team-a/app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	appAuth, err := kc.Resolve(appRepo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	appCfg, err := appAuth.Authorization()
+	if err != nil || appCfg.RegistryToken != scopedToken {
+		t.Fatalf("expected scoped RegistryToken for team-a/app, got %+v err=%v", appCfg, err)
+	}
+
+	// Uncovered repo (e.g. proxy cache base image in Git/Archive build) falls back to user pull secret!
+	proxyRepo, err := name.NewRepository("harbor.example.com:7443/proxy/docker.io/library/alpine")
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxyAuth, err := kc.Resolve(proxyRepo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxyCfg, err := proxyAuth.Authorization()
+	if err != nil || proxyCfg.Username != "user" || proxyCfg.RegistryToken != "" {
+		t.Fatalf("expected fallback to user pull credentials for uncovered repo, got %+v err=%v", proxyCfg, err)
+	}
+
+	// Without user pull secret, uncovered repo falls back to Anonymous instead of sending wrong-scope Bearer token.
+	kcOnlyJob, err := LoadKeychain([]string{jobPullDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	anonAuth, err := kcOnlyJob.Resolve(proxyRepo)
+	if err != nil || anonAuth != authn.Anonymous {
+		t.Fatalf("expected Anonymous fallback for uncovered repo without user pull secret, got %v err=%v", anonAuth, err)
 	}
 }

@@ -39,13 +39,20 @@ func Validate(name string, spec v1.ImageBuildSpec) error {
 
 // ValidateWithConfig checks both static spec validity and platform upper bounds.
 func ValidateWithConfig(name string, spec v1.ImageBuildSpec, cfg Config) error {
+	return ValidateInNamespace("", name, spec, cfg)
+}
+
+// ValidateInNamespace checks static spec validity, platform upper bounds, and
+// namespace-scoped policy constraints when namespace is non-empty.
+func ValidateInNamespace(namespace, name string, spec v1.ImageBuildSpec, cfg Config) error {
 	if errs := validation.IsDNS1123Label(name); len(errs) > 0 {
 		return fmt.Errorf("name %q is not a DNS label: %s", name, strings.Join(errs, "; "))
 	}
 	if err := validateDestination(spec.Destination, cfg); err != nil {
 		return err
 	}
-	if err := validateSource(spec.Source, spec.Destination.CredentialsSecretRef, cfg); err != nil {
+	effPrefixes := cfg.effectiveAllowedBasePrefixes(namespace, spec.Destination)
+	if err := validateSource(spec.Source, spec.Destination.CredentialsSecretRef, effPrefixes); err != nil {
 		return err
 	}
 	if spec.Source.Image != nil {
@@ -62,7 +69,7 @@ func ValidateWithConfig(name string, spec v1.ImageBuildSpec, cfg Config) error {
 	if err := validateBuildOptions(spec.Build, spec.Destination.CredentialsSecretRef); err != nil {
 		return err
 	}
-	if err := validateCacheOptions(spec.Cache); err != nil {
+	if err := validateCacheOptions(spec.Cache, effPrefixes); err != nil {
 		return err
 	}
 	if err := validatePlatform(spec.Platform); err != nil {
@@ -121,30 +128,60 @@ func validateDestination(dest v1.ImageBuildDestination, cfg Config) error {
 	return nil
 }
 
-func validateSource(src v1.ImageBuildSource, pushSecretRef string, cfg Config) error {
+func (c Config) effectiveAllowedBasePrefixes(namespace string, dest v1.ImageBuildDestination) []string {
+	if len(c.AllowedBaseImagePrefixes) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(c.AllowedBaseImagePrefixes)+1)
+	for _, p := range c.AllowedBaseImagePrefixes {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	if reg := c.EffectiveRegistry(dest); reg != "" {
+		if ns := strings.TrimSpace(namespace); ns != "" {
+			out = append(out, reg+"/"+c.RepositoryPath(ns, dest)+"/")
+		} else {
+			out = append(out, reg+"/")
+		}
+	}
+	return out
+}
+
+func validateSource(src v1.ImageBuildSource, pushSecretRef string, allowedPrefixes []string) error {
 	if src.Image != nil {
 		if src.Git != nil || src.Archive != nil || src.Dockerfile != "" ||
 			strings.TrimSpace(src.BaseImage) != "" || strings.TrimSpace(src.Script) != "" ||
 			src.Packages != nil || strings.TrimSpace(src.Shell) != "" {
 			return fmt.Errorf("source.image cannot be combined with other source fields")
 		}
-		return validateImageSource(src.Image, pushSecretRef, cfg)
+		return validateImageSource(src.Image, pushSecretRef, allowedPrefixes)
+	}
+	if src.Dockerfile != "" && (strings.TrimSpace(src.BaseImage) != "" ||
+		strings.TrimSpace(src.Script) != "" || src.Packages != nil || strings.TrimSpace(src.Shell) != "") {
+		return fmt.Errorf("source.dockerfile cannot be combined with baseImage, script, packages, or shell")
 	}
 	if src.Git != nil && src.Archive != nil {
 		return fmt.Errorf("source.git and source.archive cannot both be set")
 	}
 	if src.Git != nil {
-		if err := validateGitSource(src.Git); err != nil {
+		if err := validateGitSource(src.Git, pushSecretRef); err != nil {
 			return err
 		}
 	}
 	if src.Archive != nil {
-		if err := validateArchiveSource(src.Archive); err != nil {
+		if err := validateArchiveSource(src.Archive, pushSecretRef); err != nil {
 			return err
 		}
 	}
-	if base := strings.TrimSpace(src.BaseImage); base != "" && len(cfg.AllowedBaseImagePrefixes) > 0 {
-		if !matchesAllowedBasePrefix(base, cfg.AllowedBaseImagePrefixes) {
+	if base := strings.TrimSpace(src.BaseImage); base != "" {
+		if hasInvalidImageRefPath(base) {
+			return fmt.Errorf("source.baseImage %q contains invalid path segments", src.BaseImage)
+		}
+		if len(allowedPrefixes) > 0 && !matchesAllowedBasePrefix(base, allowedPrefixes) {
 			return fmt.Errorf("source.baseImage %q is not allowed by allowed-base-image-prefix policy", base)
 		}
 	}
@@ -174,20 +211,33 @@ func validateGitRevision(rev string) error {
 	return nil
 }
 
-func validateGitSource(g *v1.GitSource) error {
+func validateSourceCredentialsRef(field, rawRef, pushSecretRef string) error {
+	ref := strings.TrimSpace(rawRef)
+	if ref == "" {
+		return nil
+	}
+	if errs := validation.IsDNS1123Subdomain(ref); len(errs) > 0 {
+		return fmt.Errorf("%s %q is invalid: %s", field, ref, strings.Join(errs, "; "))
+	}
+	pushName := strings.TrimSpace(pushSecretRef)
+	if pushName == "" {
+		pushName = naming.DefaultPushSecretName
+	}
+	if ref == pushName || ref == naming.DefaultPushSecretName || strings.HasPrefix(ref, naming.JobAuthSecretPrefix) {
+		return fmt.Errorf("%s %q cannot reference a push or job auth Secret", field, ref)
+	}
+	return nil
+}
+
+func validateGitSource(g *v1.GitSource, pushSecretRef string) error {
 	if err := validateHTTPSURL("git.url", g.URL); err != nil {
 		return err
 	}
 	if err := validateGitRevision(g.Revision); err != nil {
 		return err
 	}
-	if ref := strings.TrimSpace(g.CredentialsSecretRef); ref != "" {
-		if errs := validation.IsDNS1123Subdomain(ref); len(errs) > 0 {
-			return fmt.Errorf("git.credentialsSecretRef %q is invalid: %s", ref, strings.Join(errs, "; "))
-		}
-		if strings.HasPrefix(ref, naming.JobAuthSecretPrefix) {
-			return fmt.Errorf("git.credentialsSecretRef %q cannot reference a managed job auth Secret", ref)
-		}
+	if err := validateSourceCredentialsRef("git.credentialsSecretRef", g.CredentialsSecretRef, pushSecretRef); err != nil {
+		return err
 	}
 	if g.Depth != nil && *g.Depth < 0 {
 		return fmt.Errorf("git.depth %d must not be negative", *g.Depth)
@@ -195,20 +245,17 @@ func validateGitSource(g *v1.GitSource) error {
 	return nil
 }
 
-func validateArchiveSource(a *v1.ArchiveSource) error {
+func validateArchiveSource(a *v1.ArchiveSource, pushSecretRef string) error {
 	if err := validateHTTPSURL("archive.url", a.URL); err != nil {
 		return err
 	}
 	if !sha256Pattern.MatchString(strings.ToLower(strings.TrimSpace(a.SHA256))) {
 		return fmt.Errorf("archive.sha256 must be 64 lowercase hex characters")
 	}
-	if ref := strings.TrimSpace(a.CredentialsSecretRef); ref != "" {
-		if errs := validation.IsDNS1123Subdomain(ref); len(errs) > 0 {
-			return fmt.Errorf("archive.credentialsSecretRef %q is invalid: %s", ref, strings.Join(errs, "; "))
-		}
-		if strings.HasPrefix(ref, naming.JobAuthSecretPrefix) {
-			return fmt.Errorf("archive.credentialsSecretRef %q cannot reference a managed job auth Secret", ref)
-		}
+	if err := validateSourceCredentialsRef(
+		"archive.credentialsSecretRef", a.CredentialsSecretRef, pushSecretRef,
+	); err != nil {
+		return err
 	}
 	if a.StripComponents < 0 || a.StripComponents > 16 {
 		return fmt.Errorf("archive.stripComponents %d must be between 0 and 16", a.StripComponents)
@@ -216,12 +263,13 @@ func validateArchiveSource(a *v1.ArchiveSource) error {
 	return nil
 }
 
-func validateImageSource(img *v1.ImageSource, pushSecretRef string, cfg Config) error {
+func validateImageSource(img *v1.ImageSource, pushSecretRef string, allowedPrefixes []string) error {
 	ref := strings.TrimSpace(img.Ref)
 	if ref == "" {
 		return fmt.Errorf("source.image.ref is required")
 	}
-	if hasControlOrSpace(ref) || strings.Contains(ref, "://") || strings.HasPrefix(ref, "-") {
+	if hasControlOrSpace(ref) || strings.Contains(ref, "://") ||
+		strings.HasPrefix(ref, "-") || hasInvalidImageRefPath(ref) {
 		return fmt.Errorf("source.image.ref %q is invalid", img.Ref)
 	}
 	first, _, hasSlash := strings.Cut(ref, "/")
@@ -230,37 +278,52 @@ func validateImageSource(img *v1.ImageSource, pushSecretRef string, cfg Config) 
 			return fmt.Errorf("source.image.ref host %q is not allowed", first)
 		}
 	}
-	if len(cfg.AllowedBaseImagePrefixes) > 0 && !matchesAllowedBasePrefix(ref, cfg.AllowedBaseImagePrefixes) {
+	if len(allowedPrefixes) > 0 && !matchesAllowedBasePrefix(ref, allowedPrefixes) {
 		return fmt.Errorf("source.image.ref %q is not allowed by allowed-base-image-prefix policy", ref)
 	}
-	if cred := strings.TrimSpace(img.CredentialsSecretRef); cred != "" {
-		if errs := validation.IsDNS1123Subdomain(cred); len(errs) > 0 {
-			return fmt.Errorf("image.credentialsSecretRef %q is invalid: %s", cred, strings.Join(errs, "; "))
-		}
-		pushName := strings.TrimSpace(pushSecretRef)
-		if pushName == "" {
-			pushName = naming.DefaultPushSecretName
-		}
-		if cred == pushName || cred == naming.DefaultPushSecretName || strings.HasPrefix(cred, naming.JobAuthSecretPrefix) {
-			return fmt.Errorf("image.credentialsSecretRef %q cannot reference a push or job auth Secret", cred)
-		}
+	if err := validateSourceCredentialsRef(
+		"image.credentialsSecretRef", img.CredentialsSecretRef, pushSecretRef,
+	); err != nil {
+		return err
 	}
 	return nil
 }
 
+func stripImageTagAndDigest(imageRef string) string {
+	noDigest, _, _ := strings.Cut(imageRef, "@")
+	lastSlash := strings.LastIndex(noDigest, "/")
+	if colon := strings.Index(noDigest[lastSlash+1:], ":"); colon >= 0 {
+		return noDigest[:lastSlash+1+colon]
+	}
+	return noDigest
+}
+
+func hasInvalidImageRefPath(imageRef string) bool {
+	repo := stripImageTagAndDigest(strings.TrimSpace(imageRef))
+	if repo == "" || strings.HasPrefix(repo, "/") || strings.HasSuffix(repo, "/") || strings.Contains(repo, "//") {
+		return true
+	}
+	for seg := range strings.SplitSeq(repo, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
 func matchesAllowedBasePrefix(imageRef string, prefixes []string) bool {
 	img := strings.ToLower(strings.TrimSpace(imageRef))
-	imgNoTag := img
-	if i := strings.IndexAny(imgNoTag, "@:"); i > strings.LastIndex(imgNoTag, "/") {
-		imgNoTag = imgNoTag[:i]
+	if hasInvalidImageRefPath(img) {
+		return false
 	}
+	imgNoTag := stripImageTagAndDigest(img)
 	for _, raw := range prefixes {
 		p := strings.ToLower(strings.TrimSpace(raw))
 		if p == "" {
 			continue
 		}
 		trimmed := strings.TrimSuffix(p, "/")
-		if imgNoTag == trimmed || strings.HasPrefix(img, trimmed+"/") {
+		if imgNoTag == trimmed || strings.HasPrefix(imgNoTag, trimmed+"/") {
 			return true
 		}
 	}
@@ -342,7 +405,7 @@ func validateBuildOptions(b *v1.ImageBuildOptions, pushSecretRef string) error {
 	return nil
 }
 
-func validateCacheOptions(c *v1.ImageBuildCache) error {
+func validateCacheOptions(c *v1.ImageBuildCache, allowedPrefixes []string) error {
 	if c == nil {
 		return nil
 	}
@@ -353,12 +416,19 @@ func validateCacheOptions(c *v1.ImageBuildCache) error {
 		return fmt.Errorf("cache.extraSources exceeds maximum of 4 items")
 	}
 	for _, src := range c.ExtraSources {
-		if strings.TrimSpace(src) == "" || hasControlOrSpace(src) {
+		trimmed := strings.TrimSpace(src)
+		if trimmed == "" || hasControlOrSpace(trimmed) || strings.Contains(trimmed, "://") ||
+			strings.HasPrefix(trimmed, "-") || hasInvalidImageRefPath(trimmed) {
 			return fmt.Errorf("cache.extraSources entry %q is invalid", src)
 		}
-		host, _, _ := strings.Cut(src, "/")
-		if netguard.IsBlockedHostname(host) {
-			return fmt.Errorf("cache.extraSources host %q is not allowed", host)
+		first, _, hasSlash := strings.Cut(trimmed, "/")
+		if hasSlash && (strings.ContainsAny(first, ".:") || strings.EqualFold(first, "localhost")) {
+			if netguard.IsBlockedHostname(first) {
+				return fmt.Errorf("cache.extraSources host %q is not allowed", first)
+			}
+		}
+		if len(allowedPrefixes) > 0 && !matchesAllowedBasePrefix(trimmed, allowedPrefixes) {
+			return fmt.Errorf("cache.extraSources %q is not allowed by allowed-base-image-prefix policy", src)
 		}
 	}
 	return nil

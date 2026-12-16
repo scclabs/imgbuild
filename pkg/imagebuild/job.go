@@ -220,7 +220,7 @@ func validateJobOptions(o Options) (string, error) {
 		return "", fmt.Errorf("source namespace %q cannot form a valid build namespace (exceeds %d chars)",
 			o.SourceNamespace, naming.MaxNamespaceLength)
 	}
-	if err := ValidateWithConfig(o.Name, o.Spec, o.Config); err != nil {
+	if err := ValidateInNamespace(o.SourceNamespace, o.Name, o.Spec, o.Config); err != nil {
 		return "", err
 	}
 	if strings.TrimSpace(o.PushSecretName) == "" {
@@ -322,10 +322,8 @@ func appendBuildConfigFlags(o Options, cfg Config, buildArgs []string) []string 
 	if targetPlatform := string(o.Spec.Platform); targetPlatform != "" {
 		buildArgs = append(buildArgs, "--platform="+targetPlatform)
 	}
-	for _, prefix := range cfg.AllowedBaseImagePrefixes {
-		if p := strings.TrimSpace(prefix); p != "" {
-			buildArgs = append(buildArgs, "--allowed-base-image-prefix="+p)
-		}
+	for _, prefix := range cfg.effectiveAllowedBasePrefixes(o.SourceNamespace, o.Spec.Destination) {
+		buildArgs = append(buildArgs, "--allowed-base-image-prefix="+prefix)
 	}
 	return buildArgs
 }
@@ -364,7 +362,7 @@ func Job(o Options) (*batchv1.Job, error) {
 		"--workdir=" + workspaceWork,
 	}
 	if hasExternalCtx {
-		buildArgs = append(buildArgs, "--meta-dir="+workspaceMeta)
+		buildArgs = append(buildArgs, "--context-root="+workspaceSrc, "--meta-dir="+workspaceMeta)
 	}
 	for _, dir := range pullDirs {
 		buildArgs = append(buildArgs, "--auth-dir="+dir)
@@ -494,10 +492,8 @@ func renderCopyJob(o Options, refs []string) *batchv1.Job {
 	if o.Spec.Platform != "" {
 		copyArgs = append(copyArgs, "--platform="+string(o.Spec.Platform))
 	}
-	for _, prefix := range cfg.AllowedBaseImagePrefixes {
-		if p := strings.TrimSpace(prefix); p != "" {
-			copyArgs = append(copyArgs, "--allowed-base-image-prefix="+p)
-		}
+	for _, prefix := range cfg.effectiveAllowedBasePrefixes(o.SourceNamespace, o.Spec.Destination) {
+		copyArgs = append(copyArgs, "--allowed-base-image-prefix="+prefix)
 	}
 	if !cfg.MaxImageSize.IsZero() {
 		copyArgs = append(copyArgs, "--max-image-bytes="+strconv.FormatInt(cfg.MaxImageSize.Value(), 10))

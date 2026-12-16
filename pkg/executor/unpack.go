@@ -367,7 +367,27 @@ func unpackTarEntry(
 			return fmt.Errorf("resolve hardlink target %q: %w", cleanLink, err)
 		}
 		meta.Linkname = targetRel
-		if _, err := os.Lstat(targetHost); errors.Is(err, fs.ErrNotExist) {
+		if targetMeta, ok := ms.Get(targetRel); ok {
+			meta = targetMeta
+		}
+		targetInfo, err := os.Lstat(targetHost)
+		if errors.Is(err, fs.ErrNotExist) {
+			ms.Set(destRel, meta)
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("stat hardlink target %q: %w", targetRel, err)
+		}
+		if targetInfo.IsDir() {
+			return fmt.Errorf("hardlink %q target %q is a directory", destRel, targetRel)
+		}
+		// Self-hardlink (e.g. bin/perl -> usr/bin/perl on merged-/usr where /bin -> usr/bin):
+		// replacing destHost would delete targetHost before os.Link runs.
+		if filepath.Clean(destHost) == filepath.Clean(targetHost) {
+			ms.Set(destRel, meta)
+			return nil
+		}
+		if destInfo, derr := os.Lstat(destHost); derr == nil && os.SameFile(destInfo, targetInfo) {
 			ms.Set(destRel, meta)
 			return nil
 		}

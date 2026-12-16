@@ -21,6 +21,8 @@ import (
 	"compress/bzip2"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -37,6 +39,7 @@ import (
 	"time"
 
 	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/moby/buildkit/frontend/dockerfile/instructions"
 )
 
 type copySink interface {
@@ -124,21 +127,41 @@ func (b *fastLayerBuilder) ensureDir(relPath string, uid, gid int, mode int64, e
 		existing, exists := b.entries[cur]
 		if !exists {
 			dirMode := int64(defaultDirPerm)
+			dirUID, dirGID := 0, 0
 			if isFinal {
 				dirMode = mode
+				if explicit {
+					dirUID, dirGID = uid, gid
+				}
 			}
 			b.entries[cur] = fastEntry{
 				relPath:  cur,
 				isDir:    true,
 				implicit: !isFinal || !explicit,
-				uid:      uid,
-				gid:      gid,
+				uid:      dirUID,
+				gid:      dirGID,
 				mode:     dirMode,
 				modTime:  b.now,
 			}
 			continue
 		}
-		if existing.isDir && isFinal && explicit {
+		if !existing.isDir {
+			if !isFinal {
+				return fmt.Errorf("destination parent %q exists and is not a directory", cur)
+			}
+			b.dropTemp(cur, sourceFile{})
+			b.entries[cur] = fastEntry{
+				relPath:  cur,
+				isDir:    true,
+				implicit: !explicit,
+				uid:      uid,
+				gid:      gid,
+				mode:     mode,
+				modTime:  b.now,
+			}
+			continue
+		}
+		if isFinal && explicit {
 			existing.uid = uid
 			existing.gid = gid
 			existing.mode = mode
@@ -165,10 +188,11 @@ func (b *fastLayerBuilder) WriteFile(
 		return fmt.Errorf("cannot overwrite root directory with file")
 	}
 	if parent := path.Dir(norm); parent != "." && parent != "" {
-		if err := b.ensureDir(parent, uid, gid, defaultDirPerm, false); err != nil {
+		if err := b.ensureDir(parent, 0, 0, defaultDirPerm, false); err != nil {
 			return err
 		}
 	}
+	b.dropSubtree(norm)
 	b.dropTemp(norm, src)
 	if modTime.IsZero() {
 		modTime = b.now
@@ -192,6 +216,20 @@ func (b *fastLayerBuilder) dropTemp(norm string, next sourceFile) {
 	}
 }
 
+// dropSubtree removes any buffered descendants under norm when a directory is
+// overwritten by a regular file or symlink.
+func (b *fastLayerBuilder) dropSubtree(norm string) {
+	prefix := norm + "/"
+	for k, e := range b.entries {
+		if strings.HasPrefix(k, prefix) {
+			if e.src.temp != "" {
+				_ = os.Remove(e.src.temp)
+			}
+			delete(b.entries, k)
+		}
+	}
+}
+
 func (b *fastLayerBuilder) WriteSymlink(relPath, target string, uid, gid int, modTime time.Time) error {
 	norm, err := b.key(relPath)
 	if err != nil {
@@ -201,10 +239,11 @@ func (b *fastLayerBuilder) WriteSymlink(relPath, target string, uid, gid int, mo
 		return fmt.Errorf("cannot overwrite root directory with symlink")
 	}
 	if parent := path.Dir(norm); parent != "." && parent != "" {
-		if err := b.ensureDir(parent, uid, gid, defaultDirPerm, false); err != nil {
+		if err := b.ensureDir(parent, 0, 0, defaultDirPerm, false); err != nil {
 			return err
 		}
 	}
+	b.dropSubtree(norm)
 	b.dropTemp(norm, sourceFile{})
 	if modTime.IsZero() {
 		modTime = b.now
@@ -358,15 +397,19 @@ func (s *rootfsCopySink) EnsureDir(relPath string, uid, gid int, mode int64, exp
 		info, lerr := os.Lstat(hostPath)
 		if errors.Is(lerr, fs.ErrNotExist) {
 			dirMode := int64(defaultDirPerm)
+			dirUID, dirGID := 0, 0
 			if isFinal {
 				dirMode = mode
+				if explicitOwner {
+					dirUID, dirGID = uid, gid
+				}
 			}
 			if merr := os.Mkdir(hostPath, diskDirMode(dirMode)); merr != nil {
 				return fmt.Errorf("mkdir %q: %w", resolvedRel, merr)
 			}
 			s.ms.Set(resolvedRel, FileMeta{
-				UID:     uid,
-				GID:     gid,
+				UID:     dirUID,
+				GID:     dirGID,
 				Mode:    dirMode,
 				Type:    tar.TypeDir,
 				ModTime: s.now,
@@ -561,7 +604,8 @@ func extractArchiveToRootfs(
 		ms.markRemoved()
 	}
 
-	for rel, meta := range tempMS.entries {
+	for _, rel := range slices.Sorted(maps.Keys(tempMS.entries)) {
+		meta := tempMS.entries[rel]
 		if chownUID != nil && chownGID != nil {
 			meta.UID = *chownUID
 			meta.GID = *chownGID
@@ -569,7 +613,11 @@ func extractArchiveToRootfs(
 		if chmodMode != nil && meta.Type != tar.TypeSymlink {
 			meta.Mode = *chmodMode
 		}
-		ms.Set(joinRel(resolvedDest, rel), meta)
+		fullRel := joinRel(resolvedDest, rel)
+		if meta.Type != tar.TypeDir {
+			ms.DeleteTree(fullRel)
+		}
+		ms.Set(fullRel, meta)
 	}
 	return nil
 }
@@ -647,6 +695,25 @@ func copySourcesToSink(
 		allMatches = append(allMatches, matches...)
 	}
 
+	return copyMatchedSourcesToSink(
+		allMatches, rawDest, curWorkDir, srcRoot, srcMeta, plan, respectIgnore,
+		sink, uid, gid, explicitOwner, chmodMode,
+	)
+}
+
+func copyMatchedSourcesToSink(
+	allMatches []matchedSource,
+	rawDest string,
+	curWorkDir string,
+	srcRoot string,
+	srcMeta *MetaStore,
+	plan *PlannedDockerfile,
+	respectIgnore bool,
+	sink copySink,
+	uid, gid int,
+	explicitOwner bool,
+	chmodMode *int64,
+) error {
 	destRel, trailingSlash := resolveDestPath(curWorkDir, rawDest)
 	destIsDir := trailingSlash || len(allMatches) > 1 || sink.IsDir(destRel)
 	if destIsDir && destRel != "" {
@@ -675,6 +742,101 @@ func copySourcesToSink(
 		); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func copyInlineSourcesToSink(
+	contents []instructions.SourceContent,
+	totalSources int,
+	rawDest, curWorkDir, tmpDir string,
+	sink copySink,
+	uid, gid int,
+	explicitOwner bool,
+	chmodMode *int64,
+	now time.Time,
+) error {
+	if len(contents) == 0 {
+		return nil
+	}
+	if err := os.MkdirAll(tmpDir, defaultDirPerm); err != nil {
+		return err
+	}
+	destRel, trailingSlash := resolveDestPath(curWorkDir, rawDest)
+	destIsDir := trailingSlash || totalSources > 1 || sink.IsDir(destRel)
+	if destIsDir && destRel != "" {
+		if err := sink.EnsureDir(destRel, uid, gid, defaultDirPerm, explicitOwner); err != nil {
+			return err
+		}
+	}
+	mode := int64(0o644)
+	if chmodMode != nil {
+		mode = *chmodMode
+	}
+	for _, sc := range contents {
+		cleanedName, err := CleanTarPath(sc.Path)
+		if err != nil || cleanedName == "" {
+			return fmt.Errorf("invalid inline heredoc path %q", sc.Path)
+		}
+		targetRel := destRel
+		if destIsDir {
+			targetRel = joinRel(destRel, cleanedName)
+		}
+		tmpFile, err := os.CreateTemp(tmpDir, "copy-heredoc-*")
+		if err != nil {
+			return err
+		}
+		_, writeErr := io.WriteString(tmpFile, sc.Data)
+		closeErr := tmpFile.Close()
+		if writeErr != nil || closeErr != nil {
+			_ = os.Remove(tmpFile.Name())
+			if writeErr != nil {
+				return writeErr
+			}
+			return closeErr
+		}
+		if err := sink.WriteFile(
+			targetRel, sourceFile{temp: tmpFile.Name()}, int64(len(sc.Data)), uid, gid, mode, now,
+		); err != nil {
+			_ = os.Remove(tmpFile.Name())
+			return err
+		}
+	}
+	return nil
+}
+
+func parseAddChecksum(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	algo, hexDigest, ok := strings.Cut(trimmed, ":")
+	if !ok || !strings.EqualFold(algo, "sha256") || len(hexDigest) != sha256.Size*2 {
+		return "", fmt.Errorf("invalid ADD --checksum %q (expected sha256:<64-hex>)", raw)
+	}
+	decoded, err := hex.DecodeString(hexDigest)
+	if err != nil || len(decoded) != sha256.Size {
+		return "", fmt.Errorf("invalid ADD --checksum %q (expected sha256:<64-hex>)", raw)
+	}
+	return strings.ToLower(hexDigest), nil
+}
+
+func verifySourceChecksum(src sourceFile, expectedSHA256 string) error {
+	if expectedSHA256 == "" {
+		return nil
+	}
+	f, err := src.open()
+	if err != nil {
+		return fmt.Errorf("open source for checksum verification: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return fmt.Errorf("hash source for checksum verification: %w", err)
+	}
+	actual := hex.EncodeToString(h.Sum(nil))
+	if actual != expectedSHA256 {
+		return fmt.Errorf("ADD --checksum mismatch: got sha256:%s, want sha256:%s", actual, expectedSHA256)
 	}
 	return nil
 }

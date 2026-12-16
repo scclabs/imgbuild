@@ -454,3 +454,29 @@ RUN --mount=type=bind,from=0,source=/b,target=/mnt2 ls /mnt2
 		t.Fatalf("ExtractAllowedBaseReposWithMirrors = %v, want %v", got, want)
 	}
 }
+
+func TestExtractAllowedBaseReposForPlatformAndUndeclaredArgs(t *testing.T) {
+	df := `
+ARG REG=registry.example.com
+FROM ${REG}/public/${TARGETARCH}-base:v1
+FROM ${REG}/team-a/${UNDECLARED_GLOBAL:-safe}:v1
+`
+	got := ExtractAllowedBaseReposForPlatform(
+		"registry.example.com",
+		"team-a/",
+		"public/",
+		"linux/arm64",
+		df,
+		map[string]string{
+			"UNDECLARED_GLOBAL": "poisoned-without-arg",
+		},
+		nil,
+	)
+	want := []string{
+		"public/arm64-base",
+		"team-a/safe",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("ExtractAllowedBaseReposForPlatform = %v, want %v", got, want)
+	}
+}

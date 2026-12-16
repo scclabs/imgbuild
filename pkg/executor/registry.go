@@ -481,24 +481,35 @@ func (c *RegistryClient) parseReference(raw string) (name.Reference, bool, error
 // mirror first and falling back to the upstream registry. The repository that
 // served each layer is recorded for Sources.
 func (c *RegistryClient) Pull(ctx context.Context, rawRef string) (v1.Image, error) {
+	img, _, err := c.PullWithRepo(ctx, rawRef)
+	return img, err
+}
+
+// PullWithRepo behaves like Pull and also returns the canonical repository
+// (mirror or upstream) that actually served the image manifest.
+func (c *RegistryClient) PullWithRepo(ctx context.Context, rawRef string) (v1.Image, string, error) {
 	origRef, insecure, err := c.parseReference(rawRef)
 	if err != nil {
-		return nil, fmt.Errorf("parse image reference %q: %w", rawRef, err)
+		return nil, "", fmt.Errorf("parse image reference %q: %w", rawRef, err)
 	}
 	regHost := strings.ToLower(origRef.Context().RegistryStr())
 	if mirrorSpec, ok := c.mirrors[regHost]; ok {
-		img, merr := c.pullFromMirror(ctx, origRef, mirrorSpec)
+		mirrorRef, mirrorInsecure, merr := c.parseMirrorRef(origRef, mirrorSpec)
 		if merr == nil {
-			return img, nil
+			img, perr := c.pullParsed(ctx, mirrorRef, mirrorInsecure)
+			if perr == nil {
+				return img, mirrorRef.Context().Name(), nil
+			}
+			merr = perr
 		}
 		c.logger("Mirror pull failed, falling back to upstream registry image=%s mirror=%s err=%v",
 			origRef.Name(), mirrorSpec, merr)
 	}
 	img, err := c.pullParsed(ctx, origRef, insecure)
 	if err != nil {
-		return nil, fmt.Errorf("pull image %q: %w", rawRef, err)
+		return nil, "", fmt.Errorf("pull image %q: %w", rawRef, err)
 	}
-	return img, nil
+	return img, origRef.Context().Name(), nil
 }
 
 func (c *RegistryClient) parseMirrorRef(origRef name.Reference, mirrorSpec string) (name.Reference, bool, error) {
@@ -522,18 +533,6 @@ func (c *RegistryClient) parseMirrorRef(origRef name.Reference, mirrorSpec strin
 		ref, err = name.ParseReference(refStr)
 	}
 	return ref, insecure, err
-}
-
-func (c *RegistryClient) pullFromMirror(
-	ctx context.Context,
-	origRef name.Reference,
-	mirrorSpec string,
-) (v1.Image, error) {
-	ref, insecure, err := c.parseMirrorRef(origRef, mirrorSpec)
-	if err != nil {
-		return nil, err
-	}
-	return c.pullParsed(ctx, ref, insecure)
 }
 
 func buildMirrorRef(cleanMirror string, origRef name.Reference) string {

@@ -55,6 +55,17 @@ func (r *ImageBuildReconciler) ensureActiveSeeded(ctx context.Context) error {
 	if err := r.List(ctx, jobs); err != nil {
 		return err
 	}
+	builds := &v1.ImageBuildList{}
+	if err := r.List(ctx, builds); err != nil {
+		return err
+	}
+	terminalBuilds := make(map[string]bool, len(builds.Items))
+	for i := range builds.Items {
+		ib := &builds.Items[i]
+		if !ib.DeletionTimestamp.IsZero() || isTerminalPhase(ib.Status.Phase) {
+			terminalBuilds[naming.BuildNamespace(ib.Namespace)+"/"+ib.Name] = true
+		}
+	}
 
 	r.concurrencyMu.Lock()
 	defer r.concurrencyMu.Unlock()
@@ -80,11 +91,20 @@ func (r *ImageBuildReconciler) ensureActiveSeeded(ctx context.Context) error {
 			continue
 		}
 		key := j.Namespace + "/" + bn
+		if terminalBuilds[key] {
+			continue
+		}
+		if r.releasedBeforeSeed != nil {
+			if _, released := r.releasedBeforeSeed[key]; released {
+				continue
+			}
+		}
 		if _, exists := r.activeBuilds[key]; !exists {
 			r.activeBuilds[key] = j.Namespace
 			r.activeByNS[j.Namespace]++
 		}
 	}
+	r.releasedBeforeSeed = nil
 	r.activeSeeded = true
 	metrics.SetActiveBuilds(string(v1.ImageBuildRunning), len(r.activeBuilds))
 	return nil
@@ -133,11 +153,27 @@ func (r *ImageBuildReconciler) tryAcquireConcurrencySlot(ctx context.Context, bn
 }
 
 func (r *ImageBuildReconciler) releaseConcurrencySlot(bns, buildName string) {
+	r.releaseSlot(bns, buildName, true)
+}
+
+func (r *ImageBuildReconciler) releaseSlotKeepPending(bns, buildName string) {
+	r.releaseSlot(bns, buildName, false)
+}
+
+func (r *ImageBuildReconciler) releaseSlot(bns, buildName string, clearPending bool) {
 	r.concurrencyMu.Lock()
 	key := bns + "/" + buildName
+	if !r.activeSeeded {
+		if r.releasedBeforeSeed == nil {
+			r.releasedBeforeSeed = make(map[string]struct{})
+		}
+		r.releasedBeforeSeed[key] = struct{}{}
+	}
 	nn := types.NamespacedName{Namespace: naming.SourceOfBuildNamespace(bns), Name: buildName}
 	r.dequeueLocked(nn)
-	r.setPendingLocked(key, false)
+	if clearPending {
+		r.setPendingLocked(key, false)
+	}
 
 	var wakeTargets []types.NamespacedName
 	if _, ok := r.activeBuilds[key]; ok {

@@ -22,7 +22,7 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -69,7 +69,22 @@ func (g *guardedClient) isProtected(ns string) bool {
 	return naming.IsProtectedNamespace(ns, g.operatorNamespace)
 }
 
+func (g *guardedClient) objectKind(obj client.Object) string {
+	if gvk := obj.GetObjectKind().GroupVersionKind(); gvk.Kind != "" {
+		return gvk.Kind
+	}
+	if g.Client != nil && g.Scheme() != nil {
+		if gvks, _, err := g.Scheme().ObjectKinds(obj); err == nil && len(gvks) > 0 {
+			return gvks[0].Kind
+		}
+	}
+	return ""
+}
+
 func (g *guardedClient) checkOp(obj client.Object, isDelete bool) error {
+	if _, isUnstructured := obj.(*unstructured.Unstructured); isUnstructured {
+		return fmt.Errorf("%w: unstructured writes are not permitted", ErrWriteOutsideBuildNamespace)
+	}
 	switch obj.(type) {
 	case *v1.ImageBuild:
 		if g.isProtected(obj.GetNamespace()) {
@@ -84,17 +99,21 @@ func (g *guardedClient) checkOp(obj client.Object, isDelete bool) error {
 		return nil
 	case *corev1.Secret:
 		return g.checkSecret(obj, isDelete)
-	case *metav1.PartialObjectMetadata:
-		switch obj.GetObjectKind().GroupVersionKind().Kind {
-		case "Namespace":
-			ns := obj.GetName()
-			if !naming.IsBuildNamespace(ns) || g.isProtected(ns) {
-				return fmt.Errorf("%w: %T %s", ErrWriteOutsideBuildNamespace, obj, ns)
-			}
-			return nil
-		case "Secret":
-			return g.checkSecret(obj, isDelete)
+	}
+	switch g.objectKind(obj) {
+	case "ImageBuild":
+		if g.isProtected(obj.GetNamespace()) {
+			return fmt.Errorf("%w: protected namespace %s", ErrWriteOutsideBuildNamespace, obj.GetNamespace())
 		}
+		return nil
+	case "Namespace":
+		ns := obj.GetName()
+		if !naming.IsBuildNamespace(ns) || g.isProtected(ns) {
+			return fmt.Errorf("%w: %T %s", ErrWriteOutsideBuildNamespace, obj, ns)
+		}
+		return nil
+	case "Secret":
+		return g.checkSecret(obj, isDelete)
 	}
 	ns := obj.GetNamespace()
 	if ns == "" || !naming.IsBuildNamespace(ns) || g.isProtected(ns) {

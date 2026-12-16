@@ -418,6 +418,17 @@ func resolveLayoutLayers(
 		if err != nil {
 			return nil, fmt.Errorf("reference layer %s from %s: %w", desc.Digest, src.Repository, err)
 		}
+		// Verify pull authorization and exact blob size via pullReg BEFORE handing any
+		// MountableLayer to pushReg, preventing cross-tenant mount privilege escalation
+		// and manifest size spoofing against --max-image-bytes.
+		gotSize, serr := layer.Size()
+		if serr != nil {
+			return nil, fmt.Errorf("verify remote layer %s in %s: %w", desc.Digest, src.Repository, serr)
+		}
+		if gotSize != desc.Size {
+			return nil, fmt.Errorf("remote layer %s in %s has size %d, manifest declares %d",
+				desc.Digest, src.Repository, gotSize, desc.Size)
+		}
 		layers = append(layers, layer)
 	}
 	return layers, nil

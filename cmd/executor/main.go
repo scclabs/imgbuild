@@ -276,6 +276,7 @@ func parseBuild(args []string) (executor.Options, error) {
 		prootNoSeccomp    = prootNoSeccompFlag(executor.PRootNoSeccompAuto)
 	)
 	fs.StringVar(&o.ContextDir, "context", "", "Build context directory (required)")
+	fs.StringVar(&o.ContextRoot, "context-root", "", "Optional workspace root bounding --context and --dockerfile")
 	fs.StringVar(&o.DockerfilePath, "dockerfile", "", "Full path to Dockerfile (required)")
 	fs.StringVar(&o.OCILayout, "oci-layout", executor.DefaultOCILayout, "OCI image layout directory to write")
 	fs.StringVar(&o.WorkDir, "workdir", executor.DefaultWorkDir,
