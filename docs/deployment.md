@@ -258,3 +258,35 @@ EOF
 | `imgbuild_build_duration_seconds` | Histogram | `phase` | 构建端到端耗时（秒） |
 | `imgbuild_stage_duration_seconds` | Histogram | `stage` | 单阶段（`clone`、`build`、`push`、`copy`）耗时（秒） |
 | `imgbuild_active_builds` | Gauge | `phase` | 当前活跃构建数（`Pending`、`Running`、`Queued`） |
+
+### 抓取前置条件
+
+- **`ServiceMonitor` 渲染条件**：仅当 `metrics.enabled=true` 且 `metrics.serviceMonitor.enabled=true` 同时成立时才会渲染。只开其中一项不会报错，也不会生成 `ServiceMonitor`，需要自行核对。
+- **`metrics.secure=true` 时需手动授予抓取权限**：chart 只创建算子自身所需的 `TokenReview`/`SubjectAccessReview` 权限（`metrics-auth-rbac.yaml`），不会给 Prometheus 抓取账号授权。Prometheus 使用的 ServiceAccount 必须有 `/metrics` 的 `get` 非资源权限，否则返回 403。示例（占位值请替换）：
+
+  ```yaml
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: ClusterRole
+  metadata:
+    name: imgbuild-metrics-reader
+  rules:
+    - nonResourceURLs: ["/metrics"]
+      verbs: ["get"]
+  ---
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: ClusterRoleBinding
+  metadata:
+    name: imgbuild-metrics-reader
+  roleRef:
+    apiGroup: rbac.authorization.k8s.io
+    kind: ClusterRole
+    name: imgbuild-metrics-reader
+  subjects:
+    - kind: ServiceAccount
+      name: <prometheus-service-account>
+      namespace: <prometheus-namespace>
+  ```
+
+- **TLS 默认不校验证书**：`metrics.secure=true` 且未设置 `metrics.serviceMonitor.tlsConfig` 时，`ServiceMonitor` 使用 `insecureSkipVerify: true` 并携带 bearer token。生产环境应通过 `tlsConfig` 指定 CA。
+
+> 上述 401/403 行为来自 controller-runtime 指标过滤器：无 token 返回 401，token 无 `/metrics` 的 `get` 权限返回 403。
