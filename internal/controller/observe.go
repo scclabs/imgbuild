@@ -106,6 +106,7 @@ func (r *ImageBuildReconciler) observeBuild(ctx context.Context, b *v1.ImageBuil
 		if c.Reason == "DeadlineExceeded" {
 			reason = "Timeout"
 		}
+		msg = withoutExitStatusNote(msg, pod)
 		failBuildWithReason(b, reason, truncate(msg, maxMessageBytes))
 		b.Status.CompletionTime = job.Status.CompletionTime
 		return ctrl.Result{}
@@ -226,6 +227,18 @@ func failureReasonForContainer(container string) string {
 	default:
 		return reasonBuildFailed
 	}
+}
+
+// withoutExitStatusNote adds an explanation when the Job failed but no build
+// container reported an exit status. This happens when the build pod was deleted,
+// evicted, or preempted, and the Job only reports "backoff limit".
+func withoutExitStatusNote(msg string, pod *corev1.Pod) string {
+	if pod != nil {
+		if _, container := failureDetailWithContainer(pod); container != "" {
+			return msg
+		}
+	}
+	return msg + "; the build pod ended without a container exit status (deleted, evicted, or preempted)"
 }
 
 // completionRefTime picks the most accurate timestamp for when a Job finished

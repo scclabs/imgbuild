@@ -19,7 +19,10 @@ package controller
 import (
 	"testing"
 
+	corev1 "k8s.io/api/core/v1"
+
 	v1 "github.com/scclabs/imgbuild/api/v1alpha1"
+	"github.com/scclabs/imgbuild/pkg/imagebuild"
 )
 
 // The failure Event reason must match the Ready condition reason, so a failed
@@ -40,5 +43,20 @@ func TestFailureEventReasonMatchesReadyCondition(t *testing.T) {
 	none := &v1.ImageBuild{}
 	if got := failureEventReason(none); got != reasonBuildFailed {
 		t.Fatalf("expected fallback %q, got %q", reasonBuildFailed, got)
+	}
+}
+
+// A failed Job whose pod left no exit status must say why, not only "backoff limit".
+func TestWithoutExitStatusNoteExplainsMissingExitStatus(t *testing.T) {
+	const base = "Job has reached the specified backoff limit"
+	if got := withoutExitStatusNote(base, nil); got == base {
+		t.Fatalf("expected a note when the pod is gone, got %q", got)
+	}
+	exited := &corev1.Pod{Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
+		Name:  imagebuild.ContainerBuild,
+		State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1}},
+	}}}}
+	if got := withoutExitStatusNote(base, exited); got != base {
+		t.Fatalf("expected no note when a container exited, got %q", got)
 	}
 }
