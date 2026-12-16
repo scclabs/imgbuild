@@ -143,7 +143,7 @@ EOF
 | `config.pushAuthMode` | `build-namespace-secret` | 推送鉴权模式（`build-namespace-secret` 或 `token-exchange`）；仅 `token-exchange` 渲染 `token-exchange-rbac.yaml` |
 | `config.systemPushCredentialsSecret` / `.systemPushCredentialsKey` | `""` / `.dockerconfigjson` | 发布命名空间中保存 System Robot `dockerconfigjson` 的 Secret（`token-exchange` 模式必填，只读挂载进控制器 Pod） |
 | `config.tokenExchangeCASecret` / `.tokenExchangeCAKey` | `""` / `ca.crt` | 可选发布命名空间中保存自定义 PEM CA 的 Secret（供 OCI Token Exchange 校验 TLS） |
-| `config.tokenExchangePublicPrefix` | `public/` | `token-exchange` 模式下允许换取只读 pull Token 的公共仓库前缀（支持逗号分隔多前缀，如 `public/,proxy/`） |
+| `config.tokenExchangePublicPrefix` | `public/` | `token-exchange` 模式下允许换取只读 pull Token 的公共仓库前缀（支持逗号分隔多前缀，如 `public/,proxy/`）。前缀与 registry 主机之后的完整仓库路径比较，**不是**相对 `config.registry` 路径：`registry` 为 `host/base/scclabs` 时，`public/` 匹配 `host/public/...`，要匹配 `host/base/scclabs/public/...` 需写 `base/scclabs/public/`。以代码为准（`pkg/ocitoken/exchange.go` `FilterAllowedRepos`） |
 | `config.tokenExchangeMaxTTL` | `""` | 可选仓库 Bearer Token 有效期提示（如 `1h`），用于校验 `spec.timeout` |
 | `rbac.aggregateToDefaultRoles` | `true` | 是否把 `imgbuild-edit`、`imgbuild-view` 聚合到内置角色 |
 | `rbac.extraEditAggregationLabels` / `rbac.extraViewAggregationLabels` | `{}` / `{}` | 可选附加到 `imgbuild-edit` / `imgbuild-view` 的自定义聚合标签映射 |
@@ -201,7 +201,7 @@ EOF
 | `--push-auth-mode` | `build-namespace-secret` | 推送鉴权模式：`build-namespace-secret`（默认）或 `token-exchange` |
 | `--system-push-credentials-file` | `""` | 存放 System Robot `dockerconfigjson` 的只读挂载文件路径（`--push-auth-mode=token-exchange` 时必填） |
 | `--token-exchange-ca-file` | `""` | 可选 OCI Token Exchange 自定义 PEM Root CA 证书文件路径 |
-| `--token-exchange-public-prefix` | `public/` | `token-exchange` 模式下允许换取只读 pull Token 的公共仓库前缀（支持逗号分隔多前缀，如 `public/,proxy/`） |
+| `--token-exchange-public-prefix` | `public/` | `token-exchange` 模式下允许换取只读 pull Token 的公共仓库前缀（支持逗号分隔多前缀，如 `public/,proxy/`）。同 `config.tokenExchangePublicPrefix`：匹配 host 之后的完整仓库路径，不是相对 registry 路径 |
 | `--token-exchange-max-ttl` | `0s` | 可选仓库 Bearer Token 有效期提示（如 `1h`），超过该值的 `spec.timeout` 将被拒绝（除非显式指定 `credentialsSecretRef`） |
 
 `cmd/main_test.go` 中的 `TestHelmValuesAndCLIFlagsParity` 检查三处是否一致：每个构建参数都由 Chart 渲染、都在本文档中出现，Chart 也不渲染未知参数。

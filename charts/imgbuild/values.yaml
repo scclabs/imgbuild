@@ -191,6 +191,11 @@ config:
   tokenExchangeCAKey: ca.crt
   # Optional comma-separated repository prefixes on config.registry allowed for
   # read-only pull tokens in token-exchange mode (default: "public/", e.g. "public/,proxy/").
+  # Each prefix is matched against the full repository path after the registry host, so it
+  # is NOT relative to the registry path (unlike the tenant prefix). With registry
+  # "host.example/base/scclabs", "public/" matches host.example/public/... and not
+  # host.example/base/scclabs/public/...; use "base/scclabs/public/" for the latter.
+  # Code reference: pkg/ocitoken/exchange.go (FilterAllowedRepos).
   tokenExchangePublicPrefix: public/
   # Optional registry Bearer token lifetime hint (e.g. "1h", "2h") used to validate
   # ImageBuild spec.timeout in token-exchange mode (empty disables).
