@@ -399,9 +399,6 @@ func (r *ImageBuildReconciler) prepareBuildPrerequisites(
 		res := ctrl.Result{RequeueAfter: maxWaitInterval}
 		return "", nil, &res, nil
 	}
-	setBuildCondition(&b.Status.Conditions, b.Generation, v1.ConditionQueued,
-		metav1.ConditionFalse, "Scheduled", "build slot acquired")
-
 	releaseOnReturn := true
 	defer func() {
 		if releaseOnReturn {
@@ -476,6 +473,10 @@ func (r *ImageBuildReconciler) prepareBuildPrerequisites(
 	if err != nil {
 		return "", nil, nil, err
 	}
+	// Report the slot as acquired only once every prerequisite has passed, so a
+	// build waiting for credentials does not claim it is scheduled.
+	setBuildCondition(&b.Status.Conditions, b.Generation, v1.ConditionQueued,
+		metav1.ConditionFalse, "Scheduled", "build slot acquired")
 	releaseOnReturn = false
 	return pushName, pulls, nil, nil
 }
