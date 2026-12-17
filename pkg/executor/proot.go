@@ -76,8 +76,13 @@ func (e *PRootRunError) Unwrap() error {
 type DefaultPRootRunner struct{}
 
 // Run executes spec using the host proot binary and an isolated child environment.
+// A refused command returns ErrOptionLikeCommand as a bare error before PRoot starts;
+// every other failure is a *PRootRunError carrying captured stderr.
 func (DefaultPRootRunner) Run(ctx context.Context, spec PRootExecSpec) error {
-	args := BuildPRootArgs(spec)
+	args, err := BuildPRootArgs(spec)
+	if err != nil {
+		return err
+	}
 	cmd := exec.CommandContext(ctx, spec.PRootBin, args...)
 	cmd.Env = slices.Clone(spec.Env)
 	if spec.Stdin != nil {
@@ -120,8 +125,22 @@ func (l *limitedBuffer) String() string {
 	return l.buf.String()
 }
 
+// ErrOptionLikeCommand reports a PRoot command whose first token would be parsed
+// as a PRoot option instead of being executed.
+var ErrOptionLikeCommand = errors.New("RUN/SHELL command must start with an executable path, not an option")
+
 // BuildPRootArgs constructs the proot command-line arguments matching the runtime contract.
-func BuildPRootArgs(spec PRootExecSpec) []string {
+// It refuses commands that PRoot would parse as options: PRoot 5.4.0 stops option
+// parsing only at the first token that does not start with '-' (verified: a dash
+// token placed after the command reaches it as an argument) and rejects "--" as
+// an unknown option ("proot error: unknown option '--'"), so there is no separator
+// that could make such a command safe. Command[0] is the only command token that
+// can land in an option position; every option imgbuild emits before it takes a
+// value, so dash tokens further along can only be command arguments.
+func BuildPRootArgs(spec PRootExecSpec) ([]string, error) {
+	if len(spec.Command) > 0 && strings.HasPrefix(spec.Command[0], "-") {
+		return nil, fmt.Errorf("%w: %q", ErrOptionLikeCommand, spec.Command[0])
+	}
 	workDir := spec.WorkDir
 	if workDir == "" {
 		workDir = "/"
@@ -157,7 +176,7 @@ func BuildPRootArgs(spec PRootExecSpec) []string {
 		}
 	}
 	args = append(args, cmd...)
-	return args
+	return args, nil
 }
 
 func resolveGuestEnvBinary(rootfs string) string {
@@ -397,6 +416,11 @@ func executePRootWithFallback(
 	err := runner.Run(ctx, spec)
 	if err == nil {
 		return nil
+	}
+	// The rejected command text is attacker-controlled, so a refusal must never be
+	// re-classified as a seccomp failure and retried.
+	if errors.Is(err, ErrOptionLikeCommand) {
+		return err
 	}
 	if noSeccompMode != PRootNoSeccompAuto || useNoSeccomp {
 		return err

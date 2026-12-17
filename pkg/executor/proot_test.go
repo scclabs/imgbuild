@@ -19,21 +19,27 @@ package executor
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/moby/buildkit/frontend/dockerfile/instructions"
 )
 
 func TestBuildPRootArgs(t *testing.T) {
-	rootArgs := BuildPRootArgs(PRootExecSpec{
+	rootArgs, err := BuildPRootArgs(PRootExecSpec{
 		Rootfs:  "/work/rootfs",
 		UID:     0,
 		GID:     0,
 		WorkDir: "/app",
 		Command: []string{"/bin/sh", "-c", "echo hi"},
 	})
+	if err != nil {
+		t.Fatalf("BuildPRootArgs: %v", err)
+	}
 	wantRoot := []string{
 		"-r", "/work/rootfs",
 		"-0",
@@ -49,13 +55,16 @@ func TestBuildPRootArgs(t *testing.T) {
 		t.Errorf("root args = %v, want %v", rootArgs, wantRoot)
 	}
 
-	userArgs := BuildPRootArgs(PRootExecSpec{
+	userArgs, err := BuildPRootArgs(PRootExecSpec{
 		Rootfs:  "/work/rootfs",
 		UID:     1000,
 		GID:     2000,
 		WorkDir: "",
 		Command: []string{"/usr/bin/id"},
 	})
+	if err != nil {
+		t.Fatalf("BuildPRootArgs: %v", err)
+	}
 	wantUser := []string{
 		"-r", "/work/rootfs",
 		"-i", "1000:2000",
@@ -263,14 +272,156 @@ func TestBuildChildEnvBlocksHostDynamicLinkerAndPRootInjection(t *testing.T) {
 		}
 	}
 
-	args := BuildPRootArgs(PRootExecSpec{
+	args, err := BuildPRootArgs(PRootExecSpec{
 		Rootfs:    "/work/rootfs",
 		WorkDir:   "/",
 		Command:   []string{"/bin/sh", "-c", "true"},
 		ExtraEnv:  []string{"LD_PRELOAD=/skip.so"},
 		NoSeccomp: false,
 	})
+	if err != nil {
+		t.Fatalf("BuildPRootArgs: %v", err)
+	}
 	if slices.Contains(args, "LD_PRELOAD=/skip.so") {
 		t.Fatalf("LD_PRELOAD must not be injected via ExtraEnv: %v", args)
+	}
+}
+
+// PRoot 5.4.0 stops option parsing only at the first token that does not start
+// with '-' and rejects "--" as an unknown option, so a RUN command whose first
+// token starts with '-' would be executed as PRoot options (e.g. "-b /" bind
+// mounts the executor root and exposes /var/run/imgbuild/pull/*.json).
+func TestDefaultPRootRunnerRejectsOptionLikeCommand(t *testing.T) {
+	tmp := t.TempDir()
+	marker := filepath.Join(tmp, "proot-invoked")
+	script := filepath.Join(tmp, "fake-proot.sh")
+	writeTestFile(t, script, "#!/bin/sh\n: > \""+marker+"\"\nexit 0\n", 0o755)
+
+	err := DefaultPRootRunner{}.Run(context.Background(), PRootExecSpec{
+		PRootBin: script,
+		Rootfs:   "/work/rootfs",
+		UID:      1000,
+		GID:      1000,
+		Command:  []string{"-b", "/:/mnt", "/bin/sh", "-c", "cat /mnt/var/run/imgbuild/pull/000-secret.json"},
+	})
+	if err == nil {
+		t.Fatalf("expected a RUN command starting with '-' to be refused, got nil error")
+	}
+	if !errors.Is(err, ErrOptionLikeCommand) {
+		t.Errorf("expected ErrOptionLikeCommand, got %v", err)
+	}
+	if _, statErr := os.Stat(marker); statErr == nil {
+		t.Fatalf("PRoot must not be launched for an option-like RUN command, err=%v", err)
+	}
+}
+
+// The same guard must hold for the exec-form and shell-form command lines the
+// executor actually assembles, including a Dockerfile SHELL directive.
+func TestBuildPRootArgsRefusesOptionLikeCommands(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		command []string
+	}{
+		{"exec form bind injection", []string{"-b", "/:/mnt", "/bin/sh", "-c", "cat /mnt/var/run/imgbuild/pull/000-secret.json"}},
+		{"bare separator", []string{"--", "/bin/sh", "-c", "true"}},
+		{"identity switch", []string{"-0", "/bin/sh"}},
+		{"verbose flag", []string{"-v", "3", "/bin/sh"}},
+		{"bare dash", []string{"-"}},
+		{"dash with empty payload", []string{"-", ""}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args, err := BuildPRootArgs(PRootExecSpec{Rootfs: "/work/rootfs", UID: 1000, GID: 1000, Command: tc.command})
+			if !errors.Is(err, ErrOptionLikeCommand) {
+				t.Fatalf("expected ErrOptionLikeCommand for %v, got args=%v err=%v", tc.command, args, err)
+			}
+			if args != nil {
+				t.Errorf("expected no args on refusal, got %v", args)
+			}
+		})
+	}
+
+	// Shell form: the executor prepends SHELL to the RUN line, so a dash-prefixed
+	// SHELL["-b", "/:/mnt", "/bin/sh", "-c"] lands as the first PRoot token too.
+	shellInjected := resolveCmdLine(
+		[]string{"-b", "/:/mnt", "/bin/sh", "-c"},
+		instructions.ShellDependantCmdLine{PrependShell: true, CmdLine: []string{"cat /mnt/var/run/imgbuild/pull/000-secret.json"}},
+	)
+	if _, err := BuildPRootArgs(PRootExecSpec{Rootfs: "/work/rootfs", UID: 1000, GID: 1000, Command: shellInjected}); !errors.Is(err, ErrOptionLikeCommand) {
+		t.Fatalf("expected dash-prefixed SHELL to be refused, got %v (command=%v)", err, shellInjected)
+	}
+
+	// Dash tokens after the first one are data, not options: /bin/sh -c "..." must stay allowed.
+	allowed, err := BuildPRootArgs(PRootExecSpec{Rootfs: "/work/rootfs", UID: 1000, GID: 1000, Command: []string{"/bin/sh", "-c", "echo -x -v"}})
+	if err != nil {
+		t.Fatalf("ordinary shell-form RUN must stay allowed: %v", err)
+	}
+	if !slices.Contains(allowed, "echo -x -v") {
+		t.Errorf("unexpected args: %v", allowed)
+	}
+}
+
+// A refusal must not be re-classified as a seccomp failure: the rejected token is
+// attacker-controlled, so a retry would re-run PRoot with PROOT_NO_SECCOMP=1.
+func TestExecutePRootDoesNotRetryRefusedCommand(t *testing.T) {
+	runner := &stubPRootRunner{
+		fn: func(_ int, _ PRootExecSpec) error {
+			return &PRootRunError{
+				Err:    fmt.Errorf("%w: %q", ErrOptionLikeCommand, "-b"),
+				Stderr: "proot error: ptrace(TRACEME): Operation not permitted\nTo workaround it, set PROOT_NO_SECCOMP=1",
+			}
+		},
+	}
+
+	sticky := false
+	err := executePRootWithFallback(
+		context.Background(),
+		runner,
+		PRootExecSpec{PRootBin: "proot", Rootfs: "/r", Command: []string{"-b", "/:/mnt", "/bin/sh"}},
+		nil, nil, "/root", PRootNoSeccompAuto, &sticky, nil,
+	)
+	if !errors.Is(err, ErrOptionLikeCommand) {
+		t.Fatalf("expected ErrOptionLikeCommand, got %v", err)
+	}
+	if len(runner.calls) != 1 {
+		t.Errorf("expected 1 PRoot call (no seccomp retry), got %d", len(runner.calls))
+	}
+	if sticky {
+		t.Errorf("refusal must not mark the build as needing PROOT_NO_SECCOMP=1")
+	}
+}
+
+// Production shape of the same guarantee: DefaultPRootRunner surfaces the refusal
+// as a bare ErrOptionLikeCommand (not a *PRootRunError, so no stderr classification
+// can see it), PRoot is never launched, and no seccomp retry follows.
+func TestExecutePRootFallbackRefusesBeforeLaunchingPRoot(t *testing.T) {
+	tmp := t.TempDir()
+	marker := filepath.Join(tmp, "proot-invoked")
+	script := filepath.Join(tmp, "fake-proot.sh")
+	writeTestFile(t, script, "#!/bin/sh\n: > \""+marker+"\"\necho 'proot error: ptrace(TRACEME): Operation not permitted\nTo workaround it, set PROOT_NO_SECCOMP=1' >&2\nexit 1\n", 0o755)
+
+	sticky := false
+	err := executePRootWithFallback(
+		context.Background(),
+		DefaultPRootRunner{},
+		PRootExecSpec{
+			PRootBin: script,
+			Rootfs:   "/work/rootfs",
+			UID:      1000,
+			GID:      1000,
+			Command:  []string{"-b", "/:/mnt", "/bin/sh", "-c", "cat /mnt/var/run/imgbuild/pull/000-secret.json"},
+		},
+		nil, nil, "/root", PRootNoSeccompAuto, &sticky, nil,
+	)
+	if !errors.Is(err, ErrOptionLikeCommand) {
+		t.Fatalf("expected ErrOptionLikeCommand, got %v", err)
+	}
+	if runErr, ok := errors.AsType[*PRootRunError](err); ok {
+		t.Errorf("refusal must not be reported as a PRootRunError (stderr would be classified): %v", runErr)
+	}
+	if _, statErr := os.Stat(marker); statErr == nil {
+		t.Fatalf("PRoot must not run for a refused command, err=%v", err)
+	}
+	if sticky {
+		t.Errorf("refusal must not mark the build as needing PROOT_NO_SECCOMP=1")
 	}
 }

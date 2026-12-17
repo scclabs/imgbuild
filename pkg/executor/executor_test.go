@@ -507,7 +507,10 @@ func TestPRootMultiStageWithFakeRunnerAndDockerConfigIsolation(t *testing.T) {
 		t.Fatalf("expected 1 PRoot RUN invocation, got %d", len(recordedSpecs))
 	}
 
-	args := BuildPRootArgs(recordedSpecs[0])
+	args, err := BuildPRootArgs(recordedSpecs[0])
+	if err != nil {
+		t.Fatalf("BuildPRootArgs: %v", err)
+	}
 	if !slices.Contains(args, "-0") || !slices.Contains(args, "/etc/resolv.conf") {
 		t.Errorf("unexpected PRoot args: %v", args)
 	}
