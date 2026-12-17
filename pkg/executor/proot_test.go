@@ -326,6 +326,8 @@ func TestBuildPRootArgsRefusesOptionLikeCommands(t *testing.T) {
 		{"bare separator", []string{"--", "/bin/sh", "-c", "true"}},
 		{"identity switch", []string{"-0", "/bin/sh"}},
 		{"verbose flag", []string{"-v", "3", "/bin/sh"}},
+		{"bare dash", []string{"-"}},
+		{"dash with empty payload", []string{"-", ""}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			args, err := BuildPRootArgs(PRootExecSpec{Rootfs: "/work/rootfs", UID: 1000, GID: 1000, Command: tc.command})
@@ -382,6 +384,43 @@ func TestExecutePRootDoesNotRetryRefusedCommand(t *testing.T) {
 	}
 	if len(runner.calls) != 1 {
 		t.Errorf("expected 1 PRoot call (no seccomp retry), got %d", len(runner.calls))
+	}
+	if sticky {
+		t.Errorf("refusal must not mark the build as needing PROOT_NO_SECCOMP=1")
+	}
+}
+
+// Production shape of the same guarantee: DefaultPRootRunner surfaces the refusal
+// as a bare ErrOptionLikeCommand (not a *PRootRunError, so no stderr classification
+// can see it), PRoot is never launched, and no seccomp retry follows.
+func TestExecutePRootFallbackRefusesBeforeLaunchingPRoot(t *testing.T) {
+	tmp := t.TempDir()
+	marker := filepath.Join(tmp, "proot-invoked")
+	script := filepath.Join(tmp, "fake-proot.sh")
+	writeTestFile(t, script, "#!/bin/sh\n: > \""+marker+"\"\necho 'proot error: ptrace(TRACEME): Operation not permitted\nTo workaround it, set PROOT_NO_SECCOMP=1' >&2\nexit 1\n", 0o755)
+
+	sticky := false
+	err := executePRootWithFallback(
+		context.Background(),
+		DefaultPRootRunner{},
+		PRootExecSpec{
+			PRootBin: script,
+			Rootfs:   "/work/rootfs",
+			UID:      1000,
+			GID:      1000,
+			Command:  []string{"-b", "/:/mnt", "/bin/sh", "-c", "cat /mnt/var/run/imgbuild/pull/000-secret.json"},
+		},
+		nil, nil, "/root", PRootNoSeccompAuto, &sticky, nil,
+	)
+	if !errors.Is(err, ErrOptionLikeCommand) {
+		t.Fatalf("expected ErrOptionLikeCommand, got %v", err)
+	}
+	var runErr *PRootRunError
+	if errors.As(err, &runErr) {
+		t.Errorf("refusal must not be reported as a PRootRunError (stderr would be classified): %v", runErr)
+	}
+	if _, statErr := os.Stat(marker); statErr == nil {
+		t.Fatalf("PRoot must not run for a refused command, err=%v", err)
 	}
 	if sticky {
 		t.Errorf("refusal must not mark the build as needing PROOT_NO_SECCOMP=1")
