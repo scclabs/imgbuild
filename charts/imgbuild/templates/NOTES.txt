@@ -24,6 +24,16 @@ imgbuild.scclabs.dev/pull-secret=true to pull private base images.
 The registry is not set: every build fails until config.registry is set.
 {{- end }}
 
+{{- if not .Values.config.buildNetworkPolicy.enabled }}
+
+WARNING: config.buildNetworkPolicy.enabled is false, so the build namespaces
+have no NetworkPolicy and an untrusted RUN step can reach other cluster
+services and private ranges and exfiltrate data. Set
+config.buildNetworkPolicy.enabled=true (allow an in-cluster registry with
+config.buildNetworkPolicy.allowedNamespaces) to add the network-level
+backstop. See docs/deployment.md, "Network access control".
+{{- end }}
+
 Check the operator:
 
   kubectl -n {{ .Release.Namespace }} get deployment {{ include "imgbuild.fullname" . }}

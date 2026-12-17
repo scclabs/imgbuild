@@ -409,6 +409,10 @@ func main() {
 			setupLog.Error(err, "Invalid build network policy configuration")
 			os.Exit(1)
 		}
+	} else {
+		setupLog.Info("Build NetworkPolicy is disabled, so RUN steps have no network-level egress restriction",
+			"flag", "--build-network-policy",
+			"detail", "executor egress checks cover only imgbuild-originated traffic, not connections opened by RUN")
 	}
 	if mf.shardTotal < 0 || (mf.shardTotal > 1 && (mf.shardIndex < 0 || mf.shardIndex >= mf.shardTotal)) {
 		setupLog.Error(
