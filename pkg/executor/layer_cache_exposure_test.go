@@ -47,10 +47,7 @@ func layerStoreExposure(binds []string, cacheDir string) error {
 
 // bindSource splits a "source:target" PRoot bind spec, returning the source.
 func bindSource(b string) string {
-	src := b
-	if i := strings.Index(b, ":"); i >= 0 {
-		src = b[:i]
-	}
+	src, _, _ := strings.Cut(b, ":")
 	return filepath.Clean(src)
 }
 
