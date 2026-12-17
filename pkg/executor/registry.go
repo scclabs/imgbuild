@@ -179,6 +179,13 @@ func (c *atomicLayerCache) Put(l v1.Layer) (v1.Layer, error) {
 	}, nil
 }
 
+// Get returns a cached layer for h, trusting the blob's file name to state its
+// content digest. That trust is safe only because two properties hold: the sole
+// writer into blobsDir is commit, which hashes the stream and renames the
+// temporary file into place only when the digest matches, and blobsDir is never
+// reachable from the guest (see TestRunCacheMountsNeverExposeLayerCacheStore).
+// A change that lets untrusted code write blobsDir, or that binds it into the
+// guest, must make Get verify content before serving it.
 func (c *atomicLayerCache) Get(h v1.Hash) (v1.Layer, error) {
 	if !validCacheHash(h) {
 		return nil, cache.ErrNotFound
