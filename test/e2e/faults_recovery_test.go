@@ -37,8 +37,11 @@ var _ = Describe("imgbuild faults and recovery e2e", Ordered, ContinueOnFailure,
 		ctx.setupNamespace()
 		if ctx.ownNamespace {
 			// Ensure build namespace exists before creating push Secret in build-namespace-secret mode.
+			// The trigger must yield an image with at least one layer: a bare "FROM scratch" produces a
+			// zero-layer image, which expectSucceeded rejects (LayerCount >= 1). Embed the content in the
+			// Dockerfile with a heredoc COPY so no build context is needed.
 			triggerName := ctx.name("init-ns")
-			ctx.applyBuild(triggerName, ctx.inlineSpec("init-ns", "FROM scratch\n", "v1"), nil)
+			ctx.applyBuild(triggerName, ctx.inlineSpec("init-ns", "FROM scratch\nCOPY <<EOF /init-ns\nok\nEOF\n", "v1"), nil)
 			Eventually(func() string {
 				return jsonpath("", "namespace", ctx.bns, "{.metadata.name}")
 			}, shortTimeout, time.Second).Should(Equal(ctx.bns))
