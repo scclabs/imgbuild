@@ -48,7 +48,10 @@ func TestBuildPRootArgsDefaultBindSurface(t *testing.T) {
 		WorkDir: "/",
 		Command: []string{"/bin/sh", "-c", "true"},
 	}
-	args := BuildPRootArgs(spec)
+	args, err := BuildPRootArgs(spec)
+	if err != nil {
+		t.Fatalf("BuildPRootArgs: %v", err)
+	}
 	want := []string{"/dev", "/proc", "/sys", "/etc/resolv.conf", "/etc/hosts"}
 	got := bindArgs(args)
 	if !slices.Equal(got, want) {
@@ -80,7 +83,10 @@ func TestBuildPRootArgsPassesMountBindsAfterDefaults(t *testing.T) {
 		ExtraBinds: []string{"/workspace/cache/mounts/0123456789abcdef:/root/.cache", "   "},
 		Command:    []string{"/bin/sh", "-c", "true"},
 	}
-	args := BuildPRootArgs(spec)
+	args, err := BuildPRootArgs(spec)
+	if err != nil {
+		t.Fatalf("BuildPRootArgs: %v", err)
+	}
 	got := bindArgs(args)
 	if len(got) != 6 {
 		t.Fatalf("binds = %v, want 6 (5 runtime binds plus the non-blank extra bind)", got)
