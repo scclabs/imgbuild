@@ -415,8 +415,7 @@ func TestExecutePRootFallbackRefusesBeforeLaunchingPRoot(t *testing.T) {
 	if !errors.Is(err, ErrOptionLikeCommand) {
 		t.Fatalf("expected ErrOptionLikeCommand, got %v", err)
 	}
-	var runErr *PRootRunError
-	if errors.As(err, &runErr) {
+	if runErr, ok := errors.AsType[*PRootRunError](err); ok {
 		t.Errorf("refusal must not be reported as a PRootRunError (stderr would be classified): %v", runErr)
 	}
 	if _, statErr := os.Stat(marker); statErr == nil {
