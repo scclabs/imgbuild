@@ -354,6 +354,11 @@ func prepareGitAskPass(home, selfBin string) (scriptPath string, cleanup func(),
 	return scriptPath, func() { _ = os.Remove(scriptPath) }, nil
 }
 
+// redactionMarker replaces every occurrence of a secret in emitted build output.
+// It is a single definition so that the tests asserting the redaction hold for
+// every input and chunking cannot drift from what the writer emits.
+const redactionMarker = "[REDACTED]"
+
 type redactingWriter struct {
 	w      io.Writer
 	secret []byte
@@ -371,7 +376,7 @@ func (r *redactingWriter) Write(p []byte) (int, error) {
 	buf := make([]byte, 0, len(r.tail)+len(p))
 	buf = append(buf, r.tail...)
 	buf = append(buf, p...)
-	buf = bytes.ReplaceAll(buf, r.secret, []byte("[REDACTED]"))
+	buf = bytes.ReplaceAll(buf, r.secret, []byte(redactionMarker))
 	keep := min(len(r.secret)-1, len(buf))
 	emit := buf[:len(buf)-keep]
 	r.tail = append(r.tail[:0], buf[len(buf)-keep:]...)
@@ -387,7 +392,7 @@ func (r *redactingWriter) Flush() {
 	if len(r.tail) == 0 {
 		return
 	}
-	redacted := bytes.ReplaceAll(r.tail, r.secret, []byte("[REDACTED]"))
+	redacted := bytes.ReplaceAll(r.tail, r.secret, []byte(redactionMarker))
 	_, _ = r.w.Write(redacted)
 	r.tail = nil
 }
@@ -400,7 +405,7 @@ func redactSecret(err error, secret string) error {
 	if !strings.Contains(msg, secret) {
 		return err
 	}
-	return fmt.Errorf("%s", strings.ReplaceAll(msg, secret, "[REDACTED]"))
+	return fmt.Errorf("%s", strings.ReplaceAll(msg, secret, redactionMarker))
 }
 
 // Clone fetches one revision of a git repository into Dest. Git runs without a
