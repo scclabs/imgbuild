@@ -18,6 +18,7 @@
 - **AI/GPU 大镜像适配**：
   - 支持 Kubernetes Generic Ephemeral Volume 作为大镜像构建临时盘（`--build-scratch-storage-class`）、可配置 `/tmp` 上限、总镜像体积硬限（默认 `50Gi`）、平台构建期加速源环境注入（`--build-run-env`，不污染最终镜像 `ENV`）、`baseImage` 保留原 `USER` + 结构化 `apt`/`pip`/`conda` 依赖安装及非阻塞 GPU 驱动库冲突静态提示。
 - **SSRF 与网络防护**：在 IP 层逐连接校验，覆盖 DNS rebinding、代理路由与重定向。始终拒绝 loopback、link-local 与云元数据地址；私有网段仅对配置的仓库、镜像代理和白名单主机放行。可选为每个构建命名空间创建 NetworkPolicy（默认拒绝 RFC1918/CGNAT/ULA/link-local）。
+  - **⚠️ 默认关闭**：`config.buildNetworkPolicy.enabled` 默认为 `false`，此时 `<ns>-build` 中没有任何 NetworkPolicy。上述 IP 层校验只作用于**执行器自身**发起的连接，**不覆盖 `RUN` 子进程自己发起的连接**：默认配置下不可信的 `RUN` 可以直连集群内其他服务与私网地址并外带数据。生产环境建议设为 `true`，并用 `config.buildNetworkPolicy.allowedNamespaces` 放行集群内 registry；如 registry 位于私网段，还需按 [docs/deployment.md](./docs/deployment.md) 调整 `deniedCIDRs`。详见「[网络访问控制](./docs/deployment.md#网络访问控制)」。
 - **凭据**：
   - 默认模式（`--push-auth-mode=build-namespace-secret`）：推送 Secret `imgbuild-registry`（或 `credentialsSecretRef`）放在 `<ns>-build` 中，算子对 Secret 保持纯只读。
   - 平台免常驻推送凭据模式（`--push-auth-mode=token-exchange`）：算子仅在自身系统命名空间持有只读挂载的最小权限 System Robot，按需通过标准 OCI Distribution v2 Bearer Token Exchange 为每次构建换取单仓库短效 JWT 写入 `<ns>-build` 临时 Secret（`imgbuild-job-*`），Job 终态立即删除，零具体仓库厂商私有 API 依赖。

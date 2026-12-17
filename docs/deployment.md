@@ -80,6 +80,8 @@ kubectl -n team-a-build create secret docker-registry imgbuild-registry \
   - 目标地址落在 `config.allowedCIDRs` 中。
 - `config.registryInsecure` 只对 `config.registry` 主机放开 HTTP 或不校验证书的 TLS，其他仓库始终校验 TLS。
 
+> **⚠️ 默认关闭（`config.buildNetworkPolicy.enabled: false`）**：默认安装下 `<ns>-build` 中**没有** NetworkPolicy。上文那套 IP 层出站校验只作用于**执行器自身**发起的连接（拉取、推送、代理、重定向），**不覆盖不可信 `RUN` 子进程自己发起的连接** —— 也就是说，默认配置下 `RUN` 可以直连集群内其他服务与私网地址，并把数据外带出去。只有满足下面任一条件，这一层才有兜底：设 `config.buildNetworkPolicy.enabled: true`；或集群侧另有等价策略（默认拒绝出网的 CNI、全局 NetworkPolicy 等，**本基线未在集群中验证过其实际效果**）。生产环境建议开启。
+
 开启 `config.buildNetworkPolicy.enabled` 后，算子会在每个 `<ns>-build` 中创建 NetworkPolicy `imgbuild-build`，作为网络层兜底：
 
 - 拒绝所有入站。

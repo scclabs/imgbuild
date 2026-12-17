@@ -169,6 +169,15 @@ config:
   # Create a NetworkPolicy in every build namespace that denies ingress,
   # denies in-cluster pod egress except allowedNamespaces, and denies egress
   # to deniedCIDRs as a network-level backstop to the executor checks.
+  #
+  # WARNING: disabled by default. With enabled: false the build namespaces have
+  # no NetworkPolicy, so nothing at the network layer stops an untrusted RUN
+  # step from reaching other cluster services and private ranges and
+  # exfiltrating data. The executor's per-connection egress checks only cover
+  # connections the executor itself opens (pulls, pushes, proxies); they do not
+  # cover connections opened by the RUN child process. Set enabled: true in
+  # production, allow an in-cluster registry with allowedNamespaces, and see
+  # docs/deployment.md (Network access control) before changing deniedCIDRs.
   buildNetworkPolicy:
     enabled: false
     allowedNamespaces: []
