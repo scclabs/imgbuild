@@ -266,7 +266,7 @@ func FuzzExtractZip(f *testing.F) {
 // the writer's output for it is byte-for-byte what a correct redactor would emit,
 // so no oracle over the output can tell the two apart.
 func redactingWriterLeak(emitted, secret string) bool {
-	for _, run := range strings.Split(emitted, redactionMarker) {
+	for run := range strings.SplitSeq(emitted, redactionMarker) {
 		if strings.Contains(run, secret) {
 			return true
 		}
