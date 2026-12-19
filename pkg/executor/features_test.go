@@ -26,7 +26,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
+	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -761,4 +764,260 @@ func TestBlobRetryTransport(t *testing.T) {
 	if emptyCalls != 1 {
 		t.Fatalf("empty blob digest should not retry, got %d calls", emptyCalls)
 	}
+}
+
+func TestBlobRetryTransportCappedBackoffAndDefaults(t *testing.T) {
+	const blobURL = "https://mirror.example/v2/proxy/docker.io/vllm/vllm-openai/blobs/sha256:658b8def00000000000000000000000000000000000000000000000000000000"
+
+	var logs []string
+	raw := newBlobRetryTransport(roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			ContentLength: 0,
+			Body:          io.NopCloser(strings.NewReader("")),
+		}, nil
+	}), func(format string, args ...any) {
+		logs = append(logs, fmt.Sprintf(format, args...))
+	})
+
+	tr, ok := raw.(*blobRetryTransport)
+	if !ok {
+		t.Fatalf("expected *blobRetryTransport, got %T", raw)
+	}
+	if tr.maxAttempts != defaultBlobRetryMaxAttempts ||
+		tr.baseDelay != defaultBlobRetryBaseDelay ||
+		tr.maxDelay != defaultBlobRetryMaxDelay {
+		t.Fatalf("unexpected defaults: maxAttempts=%d baseDelay=%s maxDelay=%s",
+			tr.maxAttempts, tr.baseDelay, tr.maxDelay)
+	}
+
+	calls := 0
+	tr.base = roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		calls++
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			ContentLength: 0,
+			Body:          io.NopCloser(strings.NewReader("")),
+		}, nil
+	})
+	var delays []time.Duration
+	tr.sleep = func(_ context.Context, d time.Duration) error {
+		delays = append(delays, d)
+		return nil
+	}
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, blobURL, nil)
+	if err != nil {
+		t.Fatalf("NewRequestWithContext: %v", err)
+	}
+	resp, err := tr.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("RoundTrip: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	if calls != defaultBlobRetryMaxAttempts {
+		t.Fatalf("expected %d attempts, got %d", defaultBlobRetryMaxAttempts, calls)
+	}
+	wantDelays := []time.Duration{
+		2 * time.Second,
+		4 * time.Second,
+		8 * time.Second,
+		16 * time.Second,
+		20 * time.Second,
+		20 * time.Second,
+		20 * time.Second,
+		20 * time.Second,
+		20 * time.Second,
+		20 * time.Second,
+		20 * time.Second,
+		20 * time.Second,
+		20 * time.Second,
+		20 * time.Second,
+		20 * time.Second,
+		20 * time.Second,
+		20 * time.Second,
+	}
+	if !slices.Equal(delays, wantDelays) {
+		t.Fatalf("unexpected backoff sequence:\ngot:  %v\nwant: %v", delays, wantDelays)
+	}
+	var total time.Duration
+	for _, d := range delays {
+		total += d
+	}
+	if total != 290*time.Second {
+		t.Fatalf("expected total retry window 290s, got %s", total)
+	}
+	if len(logs) != len(wantDelays) {
+		t.Fatalf("expected %d retry logs, got %d", len(wantDelays), len(logs))
+	}
+	for _, wantSubstr := range []string{
+		"attempt=1/18 retry_in=2s",
+		"attempt=4/18 retry_in=16s",
+		"attempt=5/18 retry_in=20s",
+		"attempt=17/18 retry_in=20s",
+	} {
+		found := false
+		for _, line := range logs {
+			if strings.Contains(line, wantSubstr) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("expected retry log containing %q, got %v", wantSubstr, logs)
+		}
+	}
+
+	// Verify maxDelay caps baseDelay even when baseDelay > maxDelay.
+	var capped []time.Duration
+	trCap := &blobRetryTransport{
+		base: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				ContentLength: 0,
+				Body:          io.NopCloser(strings.NewReader("")),
+			}, nil
+		}),
+		maxAttempts: 4,
+		baseDelay:   10 * time.Second,
+		maxDelay:    3 * time.Second,
+		sleep: func(_ context.Context, d time.Duration) error {
+			capped = append(capped, d)
+			return nil
+		},
+	}
+	respCap, err := trCap.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("RoundTrip(cap): %v", err)
+	}
+	_ = respCap.Body.Close()
+	if !slices.Equal(capped, []time.Duration{3 * time.Second, 3 * time.Second, 3 * time.Second}) {
+		t.Fatalf("expected all delays capped at 3s, got %v", capped)
+	}
+
+	// Verify nextBlobRetryDelay does not overflow near math.MaxInt64.
+	huge := time.Duration(math.MaxInt64 - 1)
+	if got := nextBlobRetryDelay(huge-5, huge); got != huge {
+		t.Fatalf("expected overflow-safe cap %v, got %v", huge, got)
+	}
+}
+
+func TestBlobRetryTransportContextCancellation(t *testing.T) {
+	const blobURL = "https://mirror.example/v2/proxy/docker.io/vllm/vllm-openai/blobs/sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+	t.Run("cancel during backoff stops immediately", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		calls := 0
+		tr := &blobRetryTransport{
+			base: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				calls++
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					ContentLength: 0,
+					Body:          io.NopCloser(strings.NewReader("")),
+				}, nil
+			}),
+			maxAttempts: 5,
+			baseDelay:   time.Minute,
+			maxDelay:    time.Minute,
+		}
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, blobURL, nil)
+		if err != nil {
+			t.Fatalf("NewRequestWithContext: %v", err)
+		}
+		go func() {
+			time.Sleep(25 * time.Millisecond)
+			cancel()
+		}()
+
+		start := time.Now()
+		resp, err := tr.RoundTrip(req)
+		elapsed := time.Since(start)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if calls != 1 {
+			t.Fatalf("expected 1 attempt before cancel, got %d", calls)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("expected prompt cancellation, waited %s", elapsed)
+		}
+	})
+
+	t.Run("already canceled context skips retry and log", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		logged := false
+		tr := &blobRetryTransport{
+			base: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					ContentLength: 0,
+					Body:          io.NopCloser(strings.NewReader("")),
+				}, nil
+			}),
+			logger:      func(string, ...any) { logged = true },
+			maxAttempts: 5,
+			baseDelay:   time.Minute,
+			maxDelay:    time.Minute,
+		}
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, blobURL, nil)
+		if err != nil {
+			t.Fatalf("NewRequestWithContext: %v", err)
+		}
+		resp, err := tr.RoundTrip(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if logged {
+			t.Fatalf("expected no retry log when context is already canceled")
+		}
+	})
+
+	t.Run("deadline exceeded during backoff", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+		defer cancel()
+
+		calls := 0
+		tr := &blobRetryTransport{
+			base: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				calls++
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					ContentLength: 0,
+					Body:          io.NopCloser(strings.NewReader("")),
+				}, nil
+			}),
+			maxAttempts: 5,
+			baseDelay:   time.Minute,
+			maxDelay:    time.Minute,
+		}
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, blobURL, nil)
+		if err != nil {
+			t.Fatalf("NewRequestWithContext: %v", err)
+		}
+		resp, err := tr.RoundTrip(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+		}
+		if calls != 1 {
+			t.Fatalf("expected 1 attempt before deadline exceeded, got %d", calls)
+		}
+	})
 }
