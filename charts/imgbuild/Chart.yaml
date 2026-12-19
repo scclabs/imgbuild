@@ -5,8 +5,8 @@ home: https://github.com/scclabs/imgbuild
 sources:
   - https://github.com/scclabs/imgbuild
 type: application
-version: 0.6.2
-appVersion: "0.6.2"
+version: 0.6.3
+appVersion: "0.6.3"
 keywords:
   - kubernetes
   - operator
