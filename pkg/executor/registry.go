@@ -389,6 +389,15 @@ const (
 	// emptyBlobSHA256 is the digest of a zero-byte blob; any other sha256 blob
 	// returning HTTP 200 with Content-Length: 0 indicates a truncated proxy response.
 	emptyBlobSHA256 = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+	// defaultBlobRetryMaxAttempts, defaultBlobRetryBaseDelay and defaultBlobRetryMaxDelay
+	// configure capped exponential backoff when a pull-through proxy cache (such as
+	// Harbor) returns an empty 200 OK while asynchronously warming a cold blob from
+	// upstream. With 18 attempts, 2s base and 20s cap (2+4+8+16 + 13*20 = 290s, ~5m),
+	// multi-GB ML/CUDA layers have enough time to finish warming without hanging forever.
+	defaultBlobRetryMaxAttempts = 18
+	defaultBlobRetryBaseDelay   = 2 * time.Second
+	defaultBlobRetryMaxDelay    = 20 * time.Second
 )
 
 type blobRetryTransport struct {
@@ -396,14 +405,17 @@ type blobRetryTransport struct {
 	logger      func(format string, args ...any)
 	maxAttempts int
 	baseDelay   time.Duration
+	maxDelay    time.Duration
+	sleep       func(ctx context.Context, d time.Duration) error
 }
 
 func newBlobRetryTransport(base http.RoundTripper, logger func(format string, args ...any)) http.RoundTripper {
 	return &blobRetryTransport{
 		base:        base,
 		logger:      logger,
-		maxAttempts: 4,
-		baseDelay:   time.Second,
+		maxAttempts: defaultBlobRetryMaxAttempts,
+		baseDelay:   defaultBlobRetryBaseDelay,
+		maxDelay:    defaultBlobRetryMaxDelay,
 	}
 }
 
@@ -416,6 +428,30 @@ func isNonEmptySHA256BlobPath(p string) bool {
 	return digest != emptyBlobSHA256
 }
 
+func nextBlobRetryDelay(cur, maxDelay time.Duration) time.Duration {
+	if cur >= maxDelay || cur > maxDelay/2 {
+		return maxDelay
+	}
+	return cur * 2
+}
+
+func (t *blobRetryTransport) wait(ctx context.Context, d time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if t.sleep != nil {
+		return t.sleep(ctx, d)
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 func (t *blobRetryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req.Method != http.MethodGet || req.URL == nil || !isNonEmptySHA256BlobPath(req.URL.Path) {
 		return t.base.RoundTrip(req)
@@ -423,7 +459,13 @@ func (t *blobRetryTransport) RoundTrip(req *http.Request) (*http.Response, error
 	attempts := max(t.maxAttempts, 1)
 	delay := t.baseDelay
 	if delay <= 0 {
-		delay = time.Second
+		delay = defaultBlobRetryBaseDelay
+	}
+	maxDelay := t.maxDelay
+	if maxDelay <= 0 {
+		maxDelay = max(defaultBlobRetryMaxDelay, delay)
+	} else if delay > maxDelay {
+		delay = maxDelay
 	}
 	var resp *http.Response
 	var err error
@@ -440,18 +482,17 @@ func (t *blobRetryTransport) RoundTrip(req *http.Request) (*http.Response, error
 			return resp, nil
 		}
 		_ = resp.Body.Close()
+		if err := req.Context().Err(); err != nil {
+			return nil, err
+		}
 		if t.logger != nil {
-			t.logger("Registry returned empty 200 blob response, retrying host=%s path=%s attempt=%d/%d",
-				req.URL.Host, req.URL.Path, attempt, attempts)
+			t.logger("Registry returned empty 200 blob response, retrying host=%s path=%s attempt=%d/%d retry_in=%s",
+				req.URL.Host, req.URL.Path, attempt, attempts, delay)
 		}
-		timer := time.NewTimer(delay)
-		select {
-		case <-req.Context().Done():
-			timer.Stop()
-			return nil, req.Context().Err()
-		case <-timer.C:
+		if err := t.wait(req.Context(), delay); err != nil {
+			return nil, err
 		}
-		delay *= 2
+		delay = nextBlobRetryDelay(delay, maxDelay)
 	}
 	return resp, err
 }
