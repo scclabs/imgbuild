@@ -26,6 +26,7 @@
 - **高性能与大规模扩展**：
   - **执行器侧**：基础镜像层跨仓库挂载、多 tag 并发推送、OCI 1.1 `zstd` 压缩、按步前缀远端层缓存（`v2` 元数据，向后兼容 `v1`）、`O(subtree)` 目录索引 `MetaStore`、中间阶段 rootfs 用完即毁、原子 flock 安全真 LRU 本地缓存。
   - **控制面侧**：终态 `ImageBuild` 调谐零 API 读写、水平分片 Informer 内存隔离（`O(N/K)`）、`O(1)` 并发限流与事件驱动排队即时唤醒。
+- **精简算子 RBAC**：Helm Chart 仅安装算子自身运行所需 RBAC，不内置租户成员 `ClusterRole` 或 `aggregate-to-*` 聚合规则；租户对 `ImageBuild` 与 `<ns>-build` 构建日志的访问权限由外部配置（例如通过 `workspace` Chart 的 `rbac.extraAggregatedRoles`）。
 
 ## CRD 概览
 
