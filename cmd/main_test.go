@@ -17,14 +17,19 @@ limitations under the License.
 package main
 
 import (
+	"bufio"
+	"errors"
 	"flag"
+	"io"
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 )
 
 // TestHelmValuesAndCLIFlagsParity keeps the chart, the manager flags and the
@@ -234,6 +239,88 @@ func TestHelmChartTemplateModes(t *testing.T) {
 		}
 		if !strings.Contains(svcBlock, "control-plane: controller-manager") {
 			t.Fatalf("metrics Service must carry control-plane: controller-manager label to match ServiceMonitor selector:\n%s", svcBlock)
+		}
+	})
+
+	t.Run("renders zero tenant member ClusterRoles and zero aggregate-to labels", func(t *testing.T) {
+		type manifestMeta struct {
+			Kind     string `json:"kind"`
+			Metadata struct {
+				Name   string            `json:"name"`
+				Labels map[string]string `json:"labels"`
+			} `json:"metadata"`
+		}
+		parseClusterRoles := func(rendered string) ([]string, map[string]string) {
+			t.Helper()
+			var roles []string
+			aggLabels := map[string]string{}
+			reader := utilyaml.NewYAMLReader(bufio.NewReader(strings.NewReader(rendered)))
+			for {
+				doc, err := reader.Read()
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				if err != nil {
+					t.Fatalf("read YAML document: %v", err)
+				}
+				if strings.TrimSpace(string(doc)) == "" {
+					continue
+				}
+				var m manifestMeta
+				if err := utilyaml.Unmarshal(doc, &m); err != nil {
+					t.Fatalf("unmarshal YAML document: %v\n%s", err, string(doc))
+				}
+				if m.Kind == "ClusterRole" {
+					roles = append(roles, m.Metadata.Name)
+				}
+				for k, v := range m.Metadata.Labels {
+					if strings.Contains(k, "aggregate-to-") {
+						aggLabels[m.Metadata.Name+"/"+k] = v
+					}
+				}
+			}
+			slices.Sort(roles)
+			return roles, aggLabels
+		}
+
+		cases := []struct {
+			name      string
+			setArgs   []string
+			wantRoles []string
+		}{
+			{
+				name:      "default",
+				wantRoles: []string{"imgbuild"},
+			},
+			{
+				name: "all optional operator features enabled",
+				setArgs: []string{
+					"--set", "config.registry=registry.example.com",
+					"--set", "config.pushAuthMode=token-exchange",
+					"--set", "config.systemPushCredentialsSecret=sys-push",
+					"--set", "metrics.enabled=true",
+					"--set", "metrics.secure=true",
+					"--set", "leaderElection=true",
+					"--set", "operatorNetworkPolicy.enabled=true",
+				},
+				wantRoles: []string{"imgbuild", "imgbuild-metrics-auth", "imgbuild-token-exchange"},
+			},
+		}
+
+		for _, tc := range cases {
+			out := render(tc.setArgs...)
+			for _, forbidden := range []string{"imgbuild-edit", "imgbuild-view", "imgbuild-build-view", "aggregate-to-"} {
+				if strings.Contains(out, forbidden) {
+					t.Errorf("%s: rendered chart must not contain %q", tc.name, forbidden)
+				}
+			}
+			gotRoles, aggLabels := parseClusterRoles(out)
+			if !slices.Equal(gotRoles, tc.wantRoles) {
+				t.Errorf("%s: rendered ClusterRoles = %v, want %v", tc.name, gotRoles, tc.wantRoles)
+			}
+			if len(aggLabels) != 0 {
+				t.Errorf("%s: unexpected RBAC aggregation labels: %v", tc.name, aggLabels)
+			}
 		}
 	})
 }

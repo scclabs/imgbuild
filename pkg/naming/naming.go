@@ -55,9 +55,6 @@ const (
 	// written into <ns>-build under token-exchange mode.
 	JobAuthSecretPrefix = "imgbuild-job-"
 
-	// BuildViewRole is the ClusterRole that grants read access to the Jobs, pods
-	// and logs of the builds in a build namespace, without registry credentials.
-	BuildViewRole = "imgbuild-build-view"
 	// BuildNamespaceSuffix names the build namespace of a namespace.
 	BuildNamespaceSuffix = "-build"
 	// MaxNamespaceLength is the Kubernetes DNS-1123 label length limit for namespaces.

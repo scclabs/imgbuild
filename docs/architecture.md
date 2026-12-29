@@ -85,8 +85,8 @@
   - `events`：create、patch。
 - `<fullname>-token-exchange`：仅当 Helm `config.pushAuthMode=token-exchange` 时由 `templates/token-exchange-rbac.yaml` 渲染，授予 `secrets` 的 `create`、`patch`、`delete`（配合 `guardedClient` 严格限定为 `*-build` 下的 `imgbuild-job-*` 临时 Secret）。
 - `<fullname>-metrics-auth`：仅当 Helm `metrics.enabled=true` 且 `metrics.secure=true` 时由 `templates/metrics-auth-rbac.yaml` 渲染，授予 `authentication.k8s.io/tokenreviews` 与 `authorization.k8s.io/subjectaccessreviews` 的 `create` 权限以支持 HTTPS 指标鉴权。
-- `imgbuild-edit` / `imgbuild-view`：`ImageBuild` 的读写和只读权限，默认聚合到内置 `admin`/`edit`/`view` 角色（`rbac.aggregateToDefaultRoles`），支持通过 `rbac.extraEditAggregationLabels` / `rbac.extraViewAggregationLabels` 扩展自定义聚合标签。
-- `imgbuild-build-view`：在 `<ns>-build` 中绑定给需要查看构建日志的用户，只读 `jobs`、`pods` 与 `pods/log`，不含 Secret。
+
+Chart 仅安装算子自身运行所需的 RBAC，不捆绑租户成员 `ClusterRole` 或 `aggregate-to-*` 聚合规则。租户对 `ImageBuild` 的读写权限以及对 `<ns>-build` 中 `jobs`/`pods`/`pods/log` 的只读权限（不含 `secrets`）由外部平台或集群管理员统一配置（例如在多租户平台中通过 `workspace` Chart 的 `rbac.extraAggregatedRoles` 配置）。
 
 ## 相关文档
 

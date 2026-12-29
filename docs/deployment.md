@@ -11,11 +11,10 @@ helm install imgbuild oci://ghcr.io/scclabs/charts/imgbuild \
 Chart 会安装以下资源：
 
 - `ImageBuild` CRD。
-- 算子的 ClusterRole/Binding（由 `make manifests` 从 `config/rbac/role.yaml` 生成）。
-- 用户角色：
-  - `imgbuild-edit` 与 `imgbuild-view`：默认聚合到内置 `admin`/`edit`/`view`。
-  - `imgbuild-build-view`：构建命名空间只读角色。
+- 算子的 ClusterRole/Binding（由 `make manifests` 从 `config/rbac/role.yaml` 生成），以及按需渲染的算子自身辅助 RBAC（`token-exchange`、`metrics-auth`、`leader-election`）。
 - ServiceAccount 与算子 Deployment。
+
+Chart 不内置租户成员 `ClusterRole` 或 `aggregate-to-*` 聚合规则；租户对 `ImageBuild` 的读写权限以及对 `<ns>-build` 构建日志的只读权限由外部统一配置（例如通过 `workspace` Chart 的 `rbac.extraAggregatedRoles`）。
 
 若未设置 `config.registry`，且 `ImageBuild` 未单独指定 `spec.destination.registry`，构建会立即失败。
 
@@ -65,7 +64,7 @@ kubectl -n team-a-build create secret docker-registry imgbuild-registry \
 - **源凭据 Secret**：`<ns>-build` 中带 `imgbuild.scclabs.dev/source-secret=true` 标签的 Secret，用于私有 Git、HTTPS 归档拉取（向 `clone` 容器仅投影 `username`/`password`/`token` 白名单键）或外部私有 OCI 镜像导入 `source.image`（`kubernetes.io/dockerconfigjson` 类型，仅挂载给 `copy` 容器）。
 - **构建密钥 Secret**：`<ns>-build` 中带 `imgbuild.scclabs.dev/build-secret=true` 标签的 Secret，通过 `spec.build.secrets` 与 `RUN --mount=type=secret` 只读挂载到 `build` 容器。
 - **拉取 Secret**：`<ns>-build` 中带 `imgbuild.scclabs.dev/pull-secret=true` 标签的 `dockerconfigjson` Secret，会以只读方式挂载到 `build` 与 `push` 容器，用于拉取私有基础镜像；在 `token-exchange` 模式下，还会为同租户前缀及 `tokenExchangePublicPrefix` 下的私有 `FROM` 基础镜像自动换取只读短效 pull Token。
-- 仅拥有 `<ns>` 中 `pods/exec` 等权限的普通成员无法接触 `<ns>-build` 中的凭据。如需让他们查看构建日志，可在 `<ns>-build` 中绑定 `imgbuild-build-view`。该角色不含 Secret 读权限。
+- 仅拥有 `<ns>` 中 `pods/exec` 等权限的普通成员无法接触 `<ns>-build` 中的凭据。如需让他们查看构建日志，可在外部为 `<ns>-build` 授予仅限 `batch/jobs`、`pods` 与 `pods/log`（不含 `secrets`）的只读 RBAC 角色（例如通过 `workspace` Chart 的 `rbac.extraAggregatedRoles` 或独立 `RoleBinding`）。
 
 删除业务命名空间 `<ns>` 时，算子会回收由它创建的 `<ns>-build`，其中的 Job、Pod 与 Secret 一并删除。不带 `app.kubernetes.io/managed-by=imgbuild` 标签的同名命名空间不会被删除。
 
@@ -189,8 +188,6 @@ EOF
 | `config.tokenExchangeCASecret` / `.tokenExchangeCAKey` | `""` / `ca.crt` | 可选发布命名空间中保存自定义 PEM CA 的 Secret（供 OCI Token Exchange 校验 TLS） |
 | `config.tokenExchangePublicPrefix` | `public/` | `token-exchange` 模式下允许换取只读 pull Token 的公共仓库前缀（支持逗号分隔多前缀，如 `public/,proxy/`）。前缀与 registry 主机之后的完整仓库路径比较，**不是**相对 `config.registry` 路径：`registry` 为 `host/base/scclabs` 时，`public/` 匹配 `host/public/...`，要匹配 `host/base/scclabs/public/...` 需写 `base/scclabs/public/`。以代码为准（`pkg/ocitoken/exchange.go` `FilterAllowedRepos`） |
 | `config.tokenExchangeMaxTTL` | `""` | 可选仓库 Bearer Token 有效期提示（如 `1h`），用于校验 `spec.timeout` |
-| `rbac.aggregateToDefaultRoles` | `true` | 是否把 `imgbuild-edit`、`imgbuild-view` 聚合到内置角色 |
-| `rbac.extraEditAggregationLabels` / `rbac.extraViewAggregationLabels` | `{}` / `{}` | 可选附加到 `imgbuild-edit` / `imgbuild-view` 的自定义聚合标签映射 |
 | `resources` | requests `50m`/`128Mi`，limits `512Mi` | 算子资源 |
 | `imagePullSecrets`、`nodeSelector`、`tolerations`、`affinity`、`podAnnotations`、`podLabels` | 空 | 算子 Pod 调度与元数据 |
 | `nameOverride` / `fullnameOverride` | `""` | 资源命名 |
